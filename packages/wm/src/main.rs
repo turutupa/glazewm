@@ -27,9 +27,9 @@ use wm_common::{
 use wm_platform::DispatcherExtMacOs;
 use wm_platform::{
   Dispatcher, DisplayListener, DragModifier, EventLoop,
-  KeybindingListener, MouseDragEvent, MouseDragHook, MouseEventKind,
-  MouseListener, PlatformEvent, SingleInstance, WindowEvent,
-  WindowEventNotification, WindowListener,
+  KeybindingListener, MouseDragEvent, MouseDragHook, MouseDragOptions,
+  MouseEventKind, MouseListener, PlatformEvent, SingleInstance,
+  WindowEvent, WindowEventNotification, WindowId, WindowListener,
 };
 
 use crate::{
@@ -43,6 +43,86 @@ fn drag_modifier(modifier: &GrabAndMoveModifier) -> DragModifier {
   match modifier {
     GrabAndMoveModifier::Alt => DragModifier::Alt,
     GrabAndMoveModifier::Win => DragModifier::Win,
+  }
+}
+
+/// Builds the grab-and-move hook options from the user config. The hook
+/// is disabled while the WM is paused.
+fn mouse_drag_options(
+  config: &UserConfig,
+  is_paused: bool,
+) -> MouseDragOptions {
+  let grab_and_move = &config.value.general.grab_and_move;
+
+  MouseDragOptions {
+    enabled: grab_and_move.enabled && !is_paused,
+    modifier: drag_modifier(&grab_and_move.modifier),
+    resize_enabled: grab_and_move.resize,
+  }
+}
+
+/// Installs, updates or removes the grab-and-move hook. Failures are
+/// logged and leave the feature off, rather than stopping the WM.
+fn sync_mouse_drag_hook(
+  hook: &mut MouseDragHook,
+  options: MouseDragOptions,
+  reinstall: bool,
+) {
+  let result = if reinstall {
+    hook.reinstall(options)
+  } else {
+    hook.configure(options)
+  };
+
+  if let Err(err) = result {
+    tracing::warn!("Failed to set up grab-and-move: {err}");
+  }
+}
+
+/// Gets the IDs of all windows managed by the WM.
+fn managed_window_ids(wm: &WindowManager) -> Vec<WindowId> {
+  wm.state
+    .windows()
+    .iter()
+    .map(|window| window.native().id())
+    .collect()
+}
+
+/// Handles a grab-and-move drag lifecycle event by feeding it through
+/// the same path as a native interactive move/resize, so `active_drag`
+/// and tiling reflow behave identically to a title-bar or border drag.
+fn process_mouse_drag_event(
+  wm: &mut WindowManager,
+  config: &mut UserConfig,
+  event: MouseDragEvent,
+) -> anyhow::Result<()> {
+  tracing::debug!("Received mouse drag event: {:?}", event);
+
+  let (window_id, is_start) = match event {
+    MouseDragEvent::Started { window_id } => (window_id, true),
+    MouseDragEvent::Ended { window_id } => (window_id, false),
+  };
+
+  // The hook only starts drags on managed windows, but the window can
+  // be unmanaged by the time the event is processed.
+  let native_window = wm
+    .state
+    .windows()
+    .iter()
+    .find(|window| window.native().id() == window_id)
+    .map(|window| window.native().clone());
+
+  match native_window {
+    Some(native_window) => wm.process_event(
+      PlatformEvent::Window(WindowEvent::MovedOrResized {
+        window: native_window,
+        is_interactive_start: is_start,
+        is_interactive_end: !is_start,
+        notification: WindowEventNotification(None),
+      }),
+      config,
+    ),
+    None => Ok(()),
   }
 }
 
@@ -183,12 +263,15 @@ async fn start_wm(
     dispatcher,
   )?;
 
-  let mut mouse_drag_hook = MouseDragHook::new(
-    drag_modifier(&config.value.general.grab_and_move.modifier),
-    config.value.general.grab_and_move.enabled,
-    config.value.general.grab_and_move.resize,
-    dispatcher,
-  )?;
+  // The grab-and-move hook is only installed while the feature is on;
+  // failing to install it is not fatal.
+  let mut mouse_drag_hook = MouseDragHook::new(dispatcher);
+  mouse_drag_hook.update_managed_windows(&managed_window_ids(&wm));
+  sync_mouse_drag_hook(
+    &mut mouse_drag_hook,
+    mouse_drag_options(&config, wm.state.is_paused),
+    false,
+  );
 
   // Run user's startup commands.
   if let Err(err) = wm.process_commands(
@@ -224,40 +307,20 @@ async fn start_wm(
         wm.process_event(PlatformEvent::Mouse(event), &mut config)
       },
       Some(event) = mouse_drag_hook.next_event() => {
-        tracing::debug!("Received mouse drag event: {:?}", event);
-
-        let (window_id, is_start) = match event {
-          MouseDragEvent::Started { window_id } => (window_id, true),
-          MouseDragEvent::Ended { window_id } => (window_id, false),
-        };
-
-        // Look up the dragged window among managed windows; the hook
-        // only starts drags on managed windows, but the window can be
-        // unmanaged by the time the event is processed.
-        let native_window = wm
-          .state
-          .windows()
-          .iter()
-          .find(|window| window.native().id() == window_id)
-          .map(|window| window.native().clone());
-
-        // Feed the drag through the same path as a native interactive
-        // move/resize, so `active_drag` and tiling reflow behave
-        // identically to a title-bar or border drag.
-        match native_window {
-          Some(native_window) => wm.process_event(
-            PlatformEvent::Window(WindowEvent::MovedOrResized {
-              window: native_window,
-              is_interactive_start: is_start,
-              is_interactive_end: !is_start,
-              notification: WindowEventNotification(None),
-            }),
-            &mut config,
-          ),
-          None => Ok(()),
-        }
+        process_mouse_drag_event(&mut wm, &mut config, event)
       },
       Some(event) = window_listener.next_event() => {
+        // Handle queued drag events first: a drag's `Started` is sent
+        // before its first move, but `select!` may pick the move's
+        // window event first, which would then not count as a drag.
+        while let Some(drag_event) = mouse_drag_hook.try_next_event() {
+          if let Err(err) =
+            process_mouse_drag_event(&mut wm, &mut config, drag_event)
+          {
+            tracing::error!("{:?}", err);
+          }
+        }
+
         tracing::debug!("Received window event: {:?}", event);
         wm.process_event(PlatformEvent::Window(event), &mut config)
       },
@@ -301,21 +364,11 @@ async fn start_wm(
         // Keep the grab-and-move hook's set of managed windows fresh.
         // Manage/unmanage always emit WM events, so this can't go
         // stale; the update is diff-checked internally.
-        mouse_drag_hook.update_managed_windows(
-          &wm
-            .state
-            .windows()
-            .iter()
-            .map(|window| window.native().id())
-            .collect::<Vec<_>>(),
-        );
+        mouse_drag_hook.update_managed_windows(&managed_window_ids(&wm));
 
         // Disable mouse listener when the WM is paused.
         if let WmEvent::PauseChanged { is_paused } = wm_event {
           let _ = mouse_listener.enable(!is_paused);
-          mouse_drag_hook.set_enabled(
-            !is_paused && config.value.general.grab_and_move.enabled,
-          );
         }
 
         // Update keybinding and mouse listeners on config changes.
@@ -340,12 +393,13 @@ async fn start_wm(
             },
           )?;
 
-          let grab_and_move = &config.value.general.grab_and_move;
-          mouse_drag_hook
-            .set_modifier(drag_modifier(&grab_and_move.modifier));
-          mouse_drag_hook.set_resize_enabled(grab_and_move.resize);
-          mouse_drag_hook.set_enabled(
-            !wm.state.is_paused && grab_and_move.enabled,
+          // Install or remove the grab-and-move hook. A config reload
+          // installs a fresh one, which also recovers a hook that
+          // Windows removed for being too slow.
+          sync_mouse_drag_hook(
+            &mut mouse_drag_hook,
+            mouse_drag_options(&config, wm.state.is_paused),
+            matches!(wm_event, WmEvent::UserConfigChanged { .. }),
           );
         }
 

@@ -5,35 +5,53 @@ use crate::{platform_impl, Dispatcher, WindowId};
 /// Modifier key that activates a grab-and-move drag.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DragModifier {
-  /// Either Alt key.
+  /// Either Alt key (but not `AltGr`, i.e. Ctrl+Alt).
   Alt,
 
   /// Either Windows key.
   Win,
 }
 
+/// Options for [`MouseDragHook::configure`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MouseDragOptions {
+  /// Whether the hook is installed at all.
+  pub enabled: bool,
+
+  /// Modifier key that activates a drag.
+  pub modifier: DragModifier,
+
+  /// Whether modifier + right-drag resizes windows.
+  pub resize_enabled: bool,
+}
+
 /// Lifecycle events for a hook-driven window drag.
 #[derive(Clone, Copy, Debug)]
 pub enum MouseDragEvent {
-  /// A drag session started on the given window.
+  /// A drag began on the given window (the cursor left the system drag
+  /// threshold with the button held).
   Started { window_id: WindowId },
 
-  /// The drag session on the given window ended (button released,
-  /// release lost, another button pressed, or the hook was disabled
-  /// mid-drag). Every `Started` is followed by exactly one `Ended`, and
-  /// the window is no longer moved after it.
+  /// The drag on the given window ended (button released, release
+  /// lost, another button pressed, Esc, the window refused to move, or
+  /// the hook was uninstalled mid-drag). Every `Started` is followed by
+  /// exactly one `Ended`.
   Ended { window_id: WindowId },
 }
 
-/// A hook for grab-and-move: holding a modifier key and left-clicking
-/// anywhere on a managed window starts a drag that moves the window
-/// with the cursor until the button is released. With resizing enabled,
-/// right-clicking instead resizes the window from the nearest edge or
-/// corner (picked from a 3x3 grid of the window).
+/// A hook for grab-and-move: holding a modifier key and left-dragging
+/// anywhere on a managed window moves it. With resizing enabled,
+/// right-dragging instead resizes the window from the nearest edge or
+/// corner (picked from a 3x3 grid of the window). A modifier+click that
+/// doesn't turn into a drag reaches the application unchanged.
 ///
 /// Resize drags produce the same lifecycle events; the WM tells moves
 /// and resizes apart by whether the window's size changed, as for native
 /// drags.
+///
+/// The underlying system hook is only installed while the feature is
+/// enabled (see [`MouseDragHook::configure`]), since every mouse click
+/// on the system goes through it.
 ///
 /// The WM keeps the hook's set of managed window handles up to date;
 /// unmanaged/ignored windows pass clicks through untouched, so window
@@ -48,35 +66,102 @@ pub enum MouseDragEvent {
 /// events.
 #[derive(Debug)]
 pub struct MouseDragHook {
+  /// Sender handed to each installed hook. Kept here so the receiver
+  /// never closes while no hook is installed.
+  event_tx: mpsc::UnboundedSender<MouseDragEvent>,
+
   /// Receiver for outgoing drag lifecycle events.
   event_rx: mpsc::UnboundedReceiver<MouseDragEvent>,
 
-  /// Inner platform-specific hook.
-  inner: platform_impl::MouseDragHook,
+  /// Dispatcher to install hooks on.
+  dispatcher: Dispatcher,
+
+  /// Latest set of managed window IDs, handed to newly installed hooks.
+  managed_windows: Vec<WindowId>,
+
+  /// Installed platform-specific hook, if enabled.
+  inner: Option<platform_impl::MouseDragHook>,
 }
 
 impl MouseDragHook {
-  /// Creates a new [`MouseDragHook`].
-  ///
-  /// Returns an error if a mouse drag hook is already registered on the
-  /// dispatcher's thread, or if the hook can't be installed.
-  pub fn new(
-    modifier: DragModifier,
-    enabled: bool,
-    resize_enabled: bool,
-    dispatcher: &Dispatcher,
-  ) -> crate::Result<Self> {
+  /// Creates a new [`MouseDragHook`] without installing anything; call
+  /// [`MouseDragHook::configure`] to enable it.
+  #[must_use]
+  pub fn new(dispatcher: &Dispatcher) -> Self {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
 
-    let inner = platform_impl::MouseDragHook::new(
-      modifier,
-      enabled,
-      resize_enabled,
+    Self {
       event_tx,
-      dispatcher,
+      event_rx,
+      dispatcher: dispatcher.clone(),
+      managed_windows: Vec::new(),
+      inner: None,
+    }
+  }
+
+  /// Applies the options: installs the system hook when enabled and not
+  /// yet installed, uninstalls it when disabled (ending any drag), and
+  /// otherwise updates the installed hook in place.
+  ///
+  /// Returns an error if the hook can't be installed or uninstalled; the
+  /// hook is then left uninstalled.
+  pub fn configure(
+    &mut self,
+    options: MouseDragOptions,
+  ) -> crate::Result<()> {
+    if !options.enabled {
+      return self.uninstall();
+    }
+
+    match &self.inner {
+      Some(inner) => {
+        inner.set_options(options);
+        Ok(())
+      }
+      None => self.install(options),
+    }
+  }
+
+  /// Like [`MouseDragHook::configure`], but always installs a fresh
+  /// system hook when enabled. Recovers from Windows silently removing
+  /// a hook that exceeded `LowLevelHooksTimeout`.
+  pub fn reinstall(
+    &mut self,
+    options: MouseDragOptions,
+  ) -> crate::Result<()> {
+    if let Err(err) = self.uninstall() {
+      tracing::warn!("Failed to uninstall mouse drag hook: {err}");
+    }
+
+    self.configure(options)
+  }
+
+  /// Gets whether the system hook is currently installed.
+  #[must_use]
+  pub fn is_installed(&self) -> bool {
+    self.inner.is_some()
+  }
+
+  /// Installs a new platform hook.
+  fn install(&mut self, options: MouseDragOptions) -> crate::Result<()> {
+    let inner = platform_impl::MouseDragHook::new(
+      options,
+      self.event_tx.clone(),
+      &self.dispatcher,
     )?;
 
-    Ok(Self { event_rx, inner })
+    inner.update_managed_windows(&self.managed_windows);
+    self.inner = Some(inner);
+
+    Ok(())
+  }
+
+  /// Uninstalls the platform hook, if installed.
+  fn uninstall(&mut self) -> crate::Result<()> {
+    match self.inner.take() {
+      Some(mut inner) => inner.terminate(),
+      None => Ok(()),
+    }
   }
 
   /// Returns the next drag lifecycle event from the hook.
@@ -86,29 +171,23 @@ impl MouseDragHook {
     self.event_rx.recv().await
   }
 
-  /// Enables or disables drag interception.
-  pub fn set_enabled(&self, enabled: bool) {
-    self.inner.set_enabled(enabled);
-  }
-
-  /// Updates the modifier key that activates a drag.
-  pub fn set_modifier(&self, modifier: DragModifier) {
-    self.inner.set_modifier(modifier);
-  }
-
-  /// Enables or disables resizing with modifier + right-drag. Only
-  /// affects drags that start afterwards.
-  pub fn set_resize_enabled(&self, resize_enabled: bool) {
-    self.inner.set_resize_enabled(resize_enabled);
+  /// Returns the next drag lifecycle event if one is already queued.
+  pub fn try_next_event(&mut self) -> Option<MouseDragEvent> {
+    self.event_rx.try_recv().ok()
   }
 
   /// Replaces the set of managed window IDs.
-  pub fn update_managed_windows(&self, handles: &[WindowId]) {
-    self.inner.update_managed_windows(handles);
+  pub fn update_managed_windows(&mut self, handles: &[WindowId]) {
+    self.managed_windows.clear();
+    self.managed_windows.extend_from_slice(handles);
+
+    if let Some(inner) = &self.inner {
+      inner.update_managed_windows(handles);
+    }
   }
 
-  /// Terminates the hook. Idempotent.
+  /// Uninstalls the hook. Idempotent.
   pub fn terminate(&mut self) -> crate::Result<()> {
-    self.inner.terminate()
+    self.uninstall()
   }
 }
