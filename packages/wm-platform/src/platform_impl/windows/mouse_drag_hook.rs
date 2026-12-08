@@ -22,17 +22,17 @@ use windows::Win32::{
       CallNextHookEx, GetAncestor, GetSystemMetrics, GetWindowRect,
       IsZoomed, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx,
       WindowFromPoint, GA_ROOT, HC_ACTION, HHOOK, MSLLHOOKSTRUCT,
-      SET_WINDOW_POS_FLAGS, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE,
-      SWP_NOZORDER, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
-      WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-      WM_XBUTTONDOWN,
+      SET_WINDOW_POS_FLAGS, SM_CXMINTRACK, SM_CYMINTRACK, SM_SWAPBUTTON,
+      SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WH_MOUSE_LL,
+      WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+      WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
     },
   },
 };
 
 use super::mouse_drag_session::{
-  DragButton, MoverCommand, MoverFilter, MoverQueue, SessionStart,
-  SessionTracker,
+  resize_edges_at, DragButton, DragKind, MinSize, MoverCommand,
+  MoverFilter, MoverQueue, SessionStart, SessionTracker,
 };
 use crate::{
   Dispatcher, DragModifier, MouseDragEvent, Point, Rect, WindowId,
@@ -48,6 +48,11 @@ const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 /// detaching it (e.g. when it's blocked on a hung window).
 const MOVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Lower bound for the minimum size of a resized window, in physical
+/// pixels. Used when the system minimum tracking size is unavailable or
+/// smaller.
+const MIN_RESIZE_FLOOR_PX: i32 = 32;
+
 thread_local! {
   /// Stores the shared state for the hook procedure on the current
   /// thread (i.e. the dispatcher's thread).
@@ -62,6 +67,9 @@ struct HookOptions {
 
   /// Modifier key that activates a drag.
   modifier: DragModifier,
+
+  /// Whether modifier + right-drag resizes windows.
+  resize_enabled: bool,
 }
 
 /// Hook-side state, guarded by a single mutex.
@@ -167,7 +175,13 @@ impl Drop for MoverExitGuard<'_> {
 /// A system-wide low-level mouse hook for grab-and-move: holding a
 /// modifier key and left-clicking anywhere on a managed window starts a
 /// drag that moves the window with the cursor until the button is
-/// released.
+/// released. Right-clicking instead resizes the window (when enabled):
+/// the edges that move are picked from where the click lands on a 3x3
+/// grid of the window, AltSnap-style (see `resize_edges_at`).
+///
+/// Resizing is clamped to the system minimum tracking size (and
+/// `MIN_RESIZE_FLOOR_PX`), since `SetWindowPos` bypasses the
+/// application's own `WM_GETMINMAXINFO` limits.
 ///
 /// The window is moved manually via `SetWindowPos`. Delegating to the
 /// native modal move loop (posting `WM_NCLBUTTONDOWN`/`HTCAPTION` or
@@ -214,12 +228,17 @@ impl MouseDragHook {
   pub fn new(
     modifier: DragModifier,
     enabled: bool,
+    resize_enabled: bool,
     event_tx: mpsc::UnboundedSender<MouseDragEvent>,
     dispatcher: &Dispatcher,
   ) -> crate::Result<Self> {
     let shared = Arc::new(SharedState {
       hook: Mutex::new(HookState {
-        options: HookOptions { enabled, modifier },
+        options: HookOptions {
+          enabled,
+          modifier,
+          resize_enabled,
+        },
         tracker: SessionTracker::default(),
       }),
       dragging: AtomicBool::new(false),
@@ -315,6 +334,12 @@ impl MouseDragHook {
   /// Updates the modifier key that activates a drag.
   pub fn set_modifier(&self, modifier: DragModifier) {
     self.shared.lock_hook().options.modifier = modifier;
+  }
+
+  /// Enables or disables resizing with modifier + right-drag. Only
+  /// affects drags that start afterwards.
+  pub fn set_resize_enabled(&self, resize_enabled: bool) {
+    self.shared.lock_hook().options.resize_enabled = resize_enabled;
   }
 
   /// Replaces the set of managed window IDs. Skips the write lock when
@@ -458,11 +483,13 @@ impl MouseDragHook {
           generation,
           window_id,
           rect,
+          kind,
         } => {
           if !is_shutdown {
             Self::apply_rect(
               window_id,
               &rect,
+              kind,
               generation,
               &mut failed_generation,
             );
@@ -475,15 +502,19 @@ impl MouseDragHook {
     }
   }
 
-  /// Moves the window to the given rect, logging failures.
+  /// Moves (and for resizes, sizes) the window to the given rect,
+  /// logging failures.
   fn apply_rect(
     window_id: WindowId,
     rect: &Rect,
+    kind: DragKind,
     generation: u64,
     failed_generation: &mut Option<u64>,
   ) {
-    let flags: SET_WINDOW_POS_FLAGS =
-      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+    let flags: SET_WINDOW_POS_FLAGS = match kind {
+      DragKind::Move => SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+      DragKind::Resize(_) => SWP_NOZORDER | SWP_NOACTIVATE,
+    };
 
     // SAFETY: `SetWindowPos` has no memory-safety preconditions. A stale
     // handle (e.g. the window closed mid-drag) makes it return an error.
@@ -600,8 +631,27 @@ impl MouseDragHook {
     }
   }
 
+  /// Gets the minimum window size for resizes: the system minimum
+  /// tracking size, but at least `MIN_RESIZE_FLOOR_PX` per axis.
+  fn min_resize_size() -> MinSize {
+    // SAFETY: `GetSystemMetrics` has no preconditions; it returns 0 for
+    // unavailable metrics.
+    let (width, height) = unsafe {
+      (
+        GetSystemMetrics(SM_CXMINTRACK),
+        GetSystemMetrics(SM_CYMINTRACK),
+      )
+    };
+
+    MinSize {
+      width: width.max(MIN_RESIZE_FLOOR_PX),
+      height: height.max(MIN_RESIZE_FLOOR_PX),
+    }
+  }
+
   /// Resolves the managed top-level window under the cursor and builds
-  /// the parameters for a drag session on it.
+  /// the parameters for a drag session on it. Left-drags move the
+  /// window; right-drags resize it from the grid cell under the cursor.
   ///
   /// Returns `None` if there's no window, it isn't managed, or it's
   /// maximized.
@@ -647,19 +697,28 @@ impl MouseDragHook {
     // SAFETY: `rect` is a valid, writable `RECT` for the whole call.
     unsafe { GetWindowRect(root, &raw mut rect) }.ok()?;
 
+    let initial_rect =
+      Rect::from_ltrb(rect.left, rect.top, rect.right, rect.bottom);
+
+    let grab_point = Point {
+      x: point.x,
+      y: point.y,
+    };
+
+    let kind = match button {
+      DragButton::Left => DragKind::Move,
+      DragButton::Right => {
+        DragKind::Resize(resize_edges_at(&initial_rect, &grab_point))
+      }
+    };
+
     Some(SessionStart {
       window_id,
       button,
-      initial_rect: Rect::from_ltrb(
-        rect.left,
-        rect.top,
-        rect.right,
-        rect.bottom,
-      ),
-      grab_point: Point {
-        x: point.x,
-        y: point.y,
-      },
+      kind,
+      initial_rect,
+      grab_point,
+      min_size: Self::min_resize_size(),
     })
   }
 
@@ -687,8 +746,13 @@ impl MouseDragHook {
       return false;
     };
 
+    let is_button_enabled = match button {
+      DragButton::Left => true,
+      DragButton::Right => hook.options.resize_enabled,
+    };
+
     if !hook.options.enabled
-      || button != DragButton::Left
+      || !is_button_enabled
       || !Self::is_modifier_down(hook.options.modifier)
     {
       return false;

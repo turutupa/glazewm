@@ -27,7 +27,13 @@ pub enum MouseDragEvent {
 
 /// A hook for grab-and-move: holding a modifier key and left-clicking
 /// anywhere on a managed window starts a drag that moves the window
-/// with the cursor until the button is released.
+/// with the cursor until the button is released. With resizing enabled,
+/// right-clicking instead resizes the window from the nearest edge or
+/// corner (picked from a 3x3 grid of the window).
+///
+/// Resize drags produce the same lifecycle events; the WM tells moves
+/// and resizes apart by whether the window's size changed, as for native
+/// drags.
 ///
 /// The WM keeps the hook's set of managed window handles up to date;
 /// unmanaged/ignored windows pass clicks through untouched, so window
@@ -57,12 +63,17 @@ impl MouseDragHook {
   pub fn new(
     modifier: DragModifier,
     enabled: bool,
+    resize_enabled: bool,
     dispatcher: &Dispatcher,
   ) -> crate::Result<Self> {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
 
     let inner = platform_impl::MouseDragHook::new(
-      modifier, enabled, event_tx, dispatcher,
+      modifier,
+      enabled,
+      resize_enabled,
+      event_tx,
+      dispatcher,
     )?;
 
     Ok(Self { event_rx, inner })
@@ -83,6 +94,12 @@ impl MouseDragHook {
   /// Updates the modifier key that activates a drag.
   pub fn set_modifier(&self, modifier: DragModifier) {
     self.inner.set_modifier(modifier);
+  }
+
+  /// Enables or disables resizing with modifier + right-drag. Only
+  /// affects drags that start afterwards.
+  pub fn set_resize_enabled(&self, resize_enabled: bool) {
+    self.inner.set_resize_enabled(resize_enabled);
   }
 
   /// Replaces the set of managed window IDs.

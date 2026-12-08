@@ -19,6 +19,7 @@ impl MouseDragHook {
   pub fn new(
     _modifier: DragModifier,
     _enabled: bool,
+    _resize_enabled: bool,
     event_tx: mpsc::UnboundedSender<MouseDragEvent>,
     _dispatcher: &Dispatcher,
   ) -> crate::Result<Self> {
@@ -32,6 +33,9 @@ impl MouseDragHook {
 
   /// Implements [`crate::MouseDragHook::set_modifier`].
   pub fn set_modifier(&self, _modifier: DragModifier) {}
+
+  /// Implements [`crate::MouseDragHook::set_resize_enabled`].
+  pub fn set_resize_enabled(&self, _resize_enabled: bool) {}
 
   /// Implements [`crate::MouseDragHook::update_managed_windows`].
   pub fn update_managed_windows(&self, _handles: &[WindowId]) {}

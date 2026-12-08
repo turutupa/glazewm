@@ -184,6 +184,7 @@ async fn start_wm(
   let mut mouse_drag_hook = MouseDragHook::new(
     drag_modifier(&config.value.general.grab_and_move.modifier),
     config.value.general.grab_and_move.enabled,
+    config.value.general.grab_and_move.resize,
     dispatcher,
   )?;
 
@@ -340,6 +341,7 @@ async fn start_wm(
           let grab_and_move = &config.value.general.grab_and_move;
           mouse_drag_hook
             .set_modifier(drag_modifier(&grab_and_move.modifier));
+          mouse_drag_hook.set_resize_enabled(grab_and_move.resize);
           mouse_drag_hook.set_enabled(
             !wm.state.is_paused && grab_and_move.enabled,
           );

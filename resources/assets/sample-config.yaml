@@ -38,6 +38,13 @@ general:
     # Modifier key that activates a drag: 'alt' or 'win'.
     modifier: 'alt'
 
+    # Whether holding the modifier and dragging with the right mouse
+    # button resizes the window. The edge or corner nearest to the click
+    # follows the cursor (the window is split into a 3x3 grid; the center
+    # picks the nearest corner). Tiling windows take their new size on
+    # release.
+    resize: true
+
   # How windows should be hidden when switching workspaces.
   # - 'cloak': (Windows-only) Recommended option for Windows.
   # - 'hide': (Windows-only) Legacy option for Windows. Has stability issues with some apps.

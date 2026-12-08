@@ -1,7 +1,7 @@
 //! Platform-agnostic state and geometry for grab-and-move drags.
 //!
 //! Everything here is pure (no Win32 calls), so the drag lifecycle and
-//! the move math can be unit-tested without a live hook.
+//! the move/resize math can be unit-tested without a live hook.
 
 use std::collections::VecDeque;
 
@@ -16,7 +16,7 @@ pub(crate) enum DragButton {
   /// Primary button; drags move the window.
   Left,
 
-  /// Secondary button.
+  /// Secondary button; drags resize the window.
   Right,
 }
 
@@ -27,6 +27,124 @@ impl DragButton {
       Self::Left => 0,
       Self::Right => 1,
     }
+  }
+}
+
+/// Horizontal edge of a window that follows the cursor during a resize.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HorizontalEdge {
+  Left,
+  Right,
+}
+
+/// Vertical edge of a window that follows the cursor during a resize.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VerticalEdge {
+  Top,
+  Bottom,
+}
+
+/// Edges of a window that follow the cursor during a resize. Edges that
+/// are `None` stay put, as do the edges opposite to the moving ones.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ResizeEdges {
+  pub horizontal: Option<HorizontalEdge>,
+  pub vertical: Option<VerticalEdge>,
+}
+
+/// Kind of operation performed by a drag session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DragKind {
+  /// The window follows the cursor without changing size.
+  Move,
+
+  /// The given edges follow the cursor.
+  Resize(ResizeEdges),
+}
+
+/// Minimum window size enforced while resizing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MinSize {
+  pub width: i32,
+  pub height: i32,
+}
+
+/// One third of a window along a single axis.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GridBand {
+  Start,
+  Middle,
+  End,
+}
+
+/// Gets which third of the span `[start, start + length)` contains
+/// `pos`. Positions outside the span are clamped to the nearest band.
+fn grid_band(start: i32, length: i32, pos: i32) -> GridBand {
+  if length <= 0 {
+    return GridBand::Middle;
+  }
+
+  let offset = i64::from(pos) - i64::from(start);
+  let length = i64::from(length);
+
+  if offset * 3 < length {
+    GridBand::Start
+  } else if offset * 3 < length * 2 {
+    GridBand::Middle
+  } else {
+    GridBand::End
+  }
+}
+
+/// Gets whether `pos` lies in the first half of the span
+/// `[start, start + length)`.
+fn is_in_first_half(start: i32, length: i32, pos: i32) -> bool {
+  (i64::from(pos) - i64::from(start)) * 2 < i64::from(length)
+}
+
+/// Picks the edges to resize from where a click lands on a window,
+/// AltSnap-style: the window is split into a 3x3 grid, corner cells map
+/// to that corner, edge cells to that edge, and the center cell to the
+/// nearest corner.
+pub(crate) fn resize_edges_at(rect: &Rect, point: &Point) -> ResizeEdges {
+  let column = grid_band(rect.left, rect.width(), point.x);
+  let row = grid_band(rect.top, rect.height(), point.y);
+
+  let horizontal = match column {
+    GridBand::Start => Some(HorizontalEdge::Left),
+    GridBand::End => Some(HorizontalEdge::Right),
+    GridBand::Middle => None,
+  };
+
+  let vertical = match row {
+    GridBand::Start => Some(VerticalEdge::Top),
+    GridBand::End => Some(VerticalEdge::Bottom),
+    GridBand::Middle => None,
+  };
+
+  if column != GridBand::Middle || row != GridBand::Middle {
+    return ResizeEdges {
+      horizontal,
+      vertical,
+    };
+  }
+
+  // Center cell: resize from the nearest corner.
+  ResizeEdges {
+    horizontal: Some(
+      if is_in_first_half(rect.left, rect.width(), point.x) {
+        HorizontalEdge::Left
+      } else {
+        HorizontalEdge::Right
+      },
+    ),
+    vertical: Some(
+      if is_in_first_half(rect.top, rect.height(), point.y) {
+        VerticalEdge::Top
+      } else {
+        VerticalEdge::Bottom
+      },
+    ),
   }
 }
 
@@ -45,6 +163,53 @@ pub(crate) fn moved_rect(
   )
 }
 
+/// Computes the window rect for a resize. The moving edges follow the
+/// cursor; the opposite edges stay put.
+///
+/// The result never gets smaller than `min_size` (or the initial size,
+/// if that is already smaller), so dragging past the opposite edge stops
+/// the window at its minimum size instead of flipping it.
+pub(crate) fn resized_rect(
+  initial: &Rect,
+  edges: ResizeEdges,
+  grab_point: &Point,
+  cursor: &Point,
+  min_size: MinSize,
+) -> Rect {
+  let delta_x = cursor.x - grab_point.x;
+  let delta_y = cursor.y - grab_point.y;
+
+  // A window that is already smaller than the minimum keeps its size
+  // floor, rather than jumping to the minimum on the first move.
+  let min_width = min_size.width.min(initial.width()).max(0);
+  let min_height = min_size.height.min(initial.height()).max(0);
+
+  let mut rect = initial.clone();
+
+  match edges.horizontal {
+    Some(HorizontalEdge::Left) => {
+      rect.left = (initial.left + delta_x).min(initial.right - min_width);
+    }
+    Some(HorizontalEdge::Right) => {
+      rect.right = (initial.right + delta_x).max(initial.left + min_width);
+    }
+    None => {}
+  }
+
+  match edges.vertical {
+    Some(VerticalEdge::Top) => {
+      rect.top = (initial.top + delta_y).min(initial.bottom - min_height);
+    }
+    Some(VerticalEdge::Bottom) => {
+      rect.bottom =
+        (initial.bottom + delta_y).max(initial.top + min_height);
+    }
+    None => {}
+  }
+
+  rect
+}
+
 /// Parameters for starting a drag session.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionStart {
@@ -54,11 +219,17 @@ pub(crate) struct SessionStart {
   /// Button that drives the drag.
   pub button: DragButton,
 
+  /// Operation to perform.
+  pub kind: DragKind,
+
   /// Window rect at grab time.
   pub initial_rect: Rect,
 
   /// Cursor position at grab time.
   pub grab_point: Point,
+
+  /// Minimum window size while resizing.
+  pub min_size: MinSize,
 }
 
 /// An in-progress drag session.
@@ -83,7 +254,20 @@ struct DragSession {
 impl DragSession {
   /// Computes the window rect for the given cursor position.
   fn target_rect(&self, cursor: &Point) -> Rect {
-    moved_rect(&self.start.initial_rect, &self.start.grab_point, cursor)
+    let start = &self.start;
+
+    match start.kind {
+      DragKind::Move => {
+        moved_rect(&start.initial_rect, &start.grab_point, cursor)
+      }
+      DragKind::Resize(edges) => resized_rect(
+        &start.initial_rect,
+        edges,
+        &start.grab_point,
+        cursor,
+        start.min_size,
+      ),
+    }
   }
 
   /// Builds the command that ends this session.
@@ -109,6 +293,7 @@ pub(crate) enum MoverCommand {
     generation: u64,
     window_id: WindowId,
     rect: Rect,
+    kind: DragKind,
   },
 
   /// A session ended: notify the WM.
@@ -265,6 +450,7 @@ impl SessionTracker {
       generation: session.generation,
       window_id: session.start.window_id,
       rect,
+      kind: session.start.kind,
     })
   }
 }
@@ -357,9 +543,21 @@ impl MoverFilter {
 mod tests {
   use super::*;
 
-  /// Window rect used throughout the tests.
+  /// Window rect used throughout the tests: 300x300 at (100, 100), so
+  /// each grid cell is 100x100.
   fn window_rect() -> Rect {
     Rect::from_xy(100, 100, 300, 300)
+  }
+
+  /// Shorthand for building `ResizeEdges`.
+  fn edges(
+    horizontal: Option<HorizontalEdge>,
+    vertical: Option<VerticalEdge>,
+  ) -> ResizeEdges {
+    ResizeEdges {
+      horizontal,
+      vertical,
+    }
   }
 
   /// Shorthand for building a `Point`.
@@ -367,14 +565,122 @@ mod tests {
     Point { x, y }
   }
 
+  /// Minimum size used throughout the tests.
+  const MIN: MinSize = MinSize {
+    width: 50,
+    height: 40,
+  };
+
   /// Session parameters for window 42, grabbed at (150, 150).
-  fn session_start(button: DragButton) -> SessionStart {
+  fn session_start(button: DragButton, kind: DragKind) -> SessionStart {
     SessionStart {
       window_id: WindowId(42),
       button,
+      kind,
       initial_rect: window_rect(),
       grab_point: point(150, 150),
+      min_size: MIN,
     }
+  }
+
+  #[test]
+  fn grid_corner_cells_select_corners() {
+    let rect = window_rect();
+
+    assert_eq!(
+      resize_edges_at(&rect, &point(110, 110)),
+      edges(Some(HorizontalEdge::Left), Some(VerticalEdge::Top))
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(390, 110)),
+      edges(Some(HorizontalEdge::Right), Some(VerticalEdge::Top))
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(110, 390)),
+      edges(Some(HorizontalEdge::Left), Some(VerticalEdge::Bottom))
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(390, 390)),
+      edges(Some(HorizontalEdge::Right), Some(VerticalEdge::Bottom))
+    );
+  }
+
+  #[test]
+  fn grid_edge_cells_select_single_edges() {
+    let rect = window_rect();
+
+    assert_eq!(
+      resize_edges_at(&rect, &point(250, 110)),
+      edges(None, Some(VerticalEdge::Top))
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(250, 390)),
+      edges(None, Some(VerticalEdge::Bottom))
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(110, 250)),
+      edges(Some(HorizontalEdge::Left), None)
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(390, 250)),
+      edges(Some(HorizontalEdge::Right), None)
+    );
+  }
+
+  #[test]
+  fn grid_center_cell_selects_nearest_corner() {
+    let rect = window_rect();
+
+    assert_eq!(
+      resize_edges_at(&rect, &point(240, 240)),
+      edges(Some(HorizontalEdge::Left), Some(VerticalEdge::Top))
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(260, 240)),
+      edges(Some(HorizontalEdge::Right), Some(VerticalEdge::Top))
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(240, 260)),
+      edges(Some(HorizontalEdge::Left), Some(VerticalEdge::Bottom))
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(260, 260)),
+      edges(Some(HorizontalEdge::Right), Some(VerticalEdge::Bottom))
+    );
+  }
+
+  #[test]
+  fn grid_cell_boundaries_and_outside_points() {
+    let rect = window_rect();
+
+    // Exactly one third in is the center cell; exactly halfway down
+    // picks the lower half.
+    assert_eq!(
+      resize_edges_at(&rect, &point(200, 250)),
+      edges(Some(HorizontalEdge::Left), Some(VerticalEdge::Bottom))
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(199, 250)),
+      edges(Some(HorizontalEdge::Left), None)
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(300, 250)),
+      edges(Some(HorizontalEdge::Right), None)
+    );
+
+    // Points outside the rect clamp to the nearest band.
+    assert_eq!(
+      resize_edges_at(&rect, &point(0, 0)),
+      edges(Some(HorizontalEdge::Left), Some(VerticalEdge::Top))
+    );
+    assert_eq!(
+      resize_edges_at(&rect, &point(1000, 1000)),
+      edges(Some(HorizontalEdge::Right), Some(VerticalEdge::Bottom))
+    );
+
+    // Degenerate rects don't panic.
+    let empty = Rect::from_xy(0, 0, 0, 0);
+    let _ = resize_edges_at(&empty, &point(0, 0));
   }
 
   #[test]
@@ -385,10 +691,160 @@ mod tests {
   }
 
   #[test]
+  fn resize_each_single_edge() {
+    let grab = point(150, 150);
+    let cursor = point(160, 130);
+    let initial = window_rect();
+
+    assert_eq!(
+      resized_rect(
+        &initial,
+        edges(Some(HorizontalEdge::Left), None),
+        &grab,
+        &cursor,
+        MIN
+      ),
+      Rect::from_ltrb(110, 100, 400, 400)
+    );
+    assert_eq!(
+      resized_rect(
+        &initial,
+        edges(Some(HorizontalEdge::Right), None),
+        &grab,
+        &cursor,
+        MIN
+      ),
+      Rect::from_ltrb(100, 100, 410, 400)
+    );
+    assert_eq!(
+      resized_rect(
+        &initial,
+        edges(None, Some(VerticalEdge::Top)),
+        &grab,
+        &cursor,
+        MIN
+      ),
+      Rect::from_ltrb(100, 80, 400, 400)
+    );
+    assert_eq!(
+      resized_rect(
+        &initial,
+        edges(None, Some(VerticalEdge::Bottom)),
+        &grab,
+        &cursor,
+        MIN
+      ),
+      Rect::from_ltrb(100, 100, 400, 380)
+    );
+  }
+
+  #[test]
+  fn resize_each_corner() {
+    let grab = point(150, 150);
+    let cursor = point(140, 170);
+    let initial = window_rect();
+
+    assert_eq!(
+      resized_rect(
+        &initial,
+        edges(Some(HorizontalEdge::Left), Some(VerticalEdge::Top)),
+        &grab,
+        &cursor,
+        MIN
+      ),
+      Rect::from_ltrb(90, 120, 400, 400)
+    );
+    assert_eq!(
+      resized_rect(
+        &initial,
+        edges(Some(HorizontalEdge::Right), Some(VerticalEdge::Top)),
+        &grab,
+        &cursor,
+        MIN
+      ),
+      Rect::from_ltrb(100, 120, 390, 400)
+    );
+    assert_eq!(
+      resized_rect(
+        &initial,
+        edges(Some(HorizontalEdge::Left), Some(VerticalEdge::Bottom)),
+        &grab,
+        &cursor,
+        MIN
+      ),
+      Rect::from_ltrb(90, 100, 400, 420)
+    );
+    assert_eq!(
+      resized_rect(
+        &initial,
+        edges(Some(HorizontalEdge::Right), Some(VerticalEdge::Bottom)),
+        &grab,
+        &cursor,
+        MIN
+      ),
+      Rect::from_ltrb(100, 100, 390, 420)
+    );
+  }
+
+  #[test]
+  fn resize_clamps_to_min_size_without_flipping() {
+    let grab = point(150, 150);
+    let initial = window_rect();
+
+    // Drag the top-left corner far past the bottom-right corner.
+    let rect = resized_rect(
+      &initial,
+      edges(Some(HorizontalEdge::Left), Some(VerticalEdge::Top)),
+      &grab,
+      &point(2000, 2000),
+      MIN,
+    );
+    assert_eq!(rect, Rect::from_ltrb(350, 360, 400, 400));
+
+    // Drag the bottom-right corner far past the top-left corner.
+    let rect = resized_rect(
+      &initial,
+      edges(Some(HorizontalEdge::Right), Some(VerticalEdge::Bottom)),
+      &grab,
+      &point(-2000, -2000),
+      MIN,
+    );
+    assert_eq!(rect, Rect::from_ltrb(100, 100, 150, 140));
+  }
+
+  #[test]
+  fn resize_of_undersized_window_does_not_jump() {
+    let initial = Rect::from_xy(0, 0, 30, 20);
+    let grab = point(5, 5);
+
+    // No cursor movement: the rect is unchanged even though it's below
+    // the minimum size.
+    let rect = resized_rect(
+      &initial,
+      edges(Some(HorizontalEdge::Left), Some(VerticalEdge::Top)),
+      &grab,
+      &grab,
+      MIN,
+    );
+    assert_eq!(rect, initial);
+
+    // Shrinking further is not possible.
+    let rect = resized_rect(
+      &initial,
+      edges(Some(HorizontalEdge::Left), Some(VerticalEdge::Top)),
+      &grab,
+      &point(100, 100),
+      MIN,
+    );
+    assert_eq!(rect, initial);
+  }
+
+  #[test]
   fn session_start_move_and_release() {
     let mut tracker = SessionTracker::default();
 
-    let (ended, started) = tracker.start(session_start(DragButton::Left));
+    let (ended, started) =
+      tracker.start(session_start(DragButton::Left, DragKind::Move));
     assert_eq!(ended, None);
     assert_eq!(
       started,
@@ -406,6 +862,7 @@ mod tests {
         generation: 1,
         window_id: WindowId(42),
         rect: Rect::from_xy(110, 120, 300, 300),
+        kind: DragKind::Move,
       })
     );
 
@@ -434,9 +891,35 @@ mod tests {
   }
 
   #[test]
+  fn session_resize_applies_resized_rect() {
+    let mut tracker = SessionTracker::default();
+    let resize = DragKind::Resize(edges(
+      Some(HorizontalEdge::Right),
+      Some(VerticalEdge::Bottom),
+    ));
+
+    let _ = tracker.start(session_start(DragButton::Right, resize));
+
+    assert_eq!(
+      tracker.on_move(&point(170, 160), true),
+      Some(MoverCommand::Apply {
+        generation: 1,
+        window_id: WindowId(42),
+        rect: Rect::from_ltrb(100, 100, 420, 410),
+        kind: resize,
+      })
+    );
+
+    assert!(
+      tracker.on_button_up(DragButton::Right).1,
+      "the right-button release must be swallowed (no context menu)"
+    );
+  }
+
+  #[test]
   fn session_ends_when_button_is_lost() {
     let mut tracker = SessionTracker::default();
-    let _ = tracker.start(session_start(DragButton::Left));
+    let _ = tracker.start(session_start(DragButton::Left, DragKind::Move));
 
     // Button not yet observed down: keep going (state not trusted yet).
     assert!(matches!(
@@ -470,7 +953,7 @@ mod tests {
   #[test]
   fn second_button_down_ends_session() {
     let mut tracker = SessionTracker::default();
-    let _ = tracker.start(session_start(DragButton::Left));
+    let _ = tracker.start(session_start(DragButton::Left, DragKind::Move));
 
     // A right press mid-drag ends the session.
     assert_eq!(
@@ -493,7 +976,7 @@ mod tests {
   #[test]
   fn repeated_press_of_driving_button_does_not_swallow_later_release() {
     let mut tracker = SessionTracker::default();
-    let _ = tracker.start(session_start(DragButton::Left));
+    let _ = tracker.start(session_start(DragButton::Left, DragKind::Move));
 
     // Left pressed again without a release (the release was lost).
     assert!(tracker.on_button_down(Some(DragButton::Left)).is_some());
@@ -506,20 +989,22 @@ mod tests {
   #[test]
   fn other_button_press_ends_session() {
     let mut tracker = SessionTracker::default();
-    let _ = tracker.start(session_start(DragButton::Left));
+    let _ =
+      tracker.start(session_start(DragButton::Right, DragKind::Move));
 
     // Middle/X buttons aren't drag buttons but still end the session.
     assert!(tracker.on_button_down(None).is_some());
     assert!(!tracker.is_active());
-    assert_eq!(tracker.on_button_up(DragButton::Left), (None, true));
+    assert_eq!(tracker.on_button_up(DragButton::Right), (None, true));
   }
 
   #[test]
   fn start_while_active_ends_previous_session() {
     let mut tracker = SessionTracker::default();
-    let _ = tracker.start(session_start(DragButton::Left));
+    let _ = tracker.start(session_start(DragButton::Left, DragKind::Move));
 
-    let (ended, started) = tracker.start(session_start(DragButton::Left));
+    let (ended, started) =
+      tracker.start(session_start(DragButton::Right, DragKind::Move));
 
     assert_eq!(
       ended,
@@ -542,7 +1027,7 @@ mod tests {
     let mut tracker = SessionTracker::default();
     assert_eq!(tracker.end_active(), None);
 
-    let _ = tracker.start(session_start(DragButton::Left));
+    let _ = tracker.start(session_start(DragButton::Left, DragKind::Move));
     assert!(tracker.end_active().is_some());
     assert_eq!(tracker.end_active(), None);
 
@@ -550,12 +1035,13 @@ mod tests {
     assert_eq!(tracker.on_button_up(DragButton::Left), (None, true));
   }
 
-  /// Builds an `Apply` command for window 42.
+  /// Builds a move `Apply` command for window 42.
   fn apply(generation: u64, x: i32) -> MoverCommand {
     MoverCommand::Apply {
       generation,
       window_id: WindowId(42),
       rect: Rect::from_xy(x, 0, 10, 10),
+      kind: DragKind::Move,
     }
   }
 
