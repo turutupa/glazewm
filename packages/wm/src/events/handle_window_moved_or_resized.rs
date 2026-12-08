@@ -10,6 +10,7 @@ use wm_platform::{LengthValue, MouseButton, RectDelta};
 use wm_platform::{NativeWindow, Rect};
 
 use crate::{
+  animations::AnimationKind,
   commands::{
     container::{flatten_split_container, move_container_within_tree},
     window::update_window_state,
@@ -169,6 +170,11 @@ pub fn handle_window_moved_or_resized(
 
     if is_drag_start {
       tracing::info!("Window started dragging: {window}");
+
+      // Stop sliding the window so that it follows the user's drag.
+      state
+        .animations
+        .cancel(window.native().id(), AnimationKind::Move);
 
       window.set_active_drag(Some(ActiveDrag {
         operation: None,

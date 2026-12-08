@@ -1,3 +1,6 @@
+#[cfg(target_os = "windows")]
+use std::time::Duration;
+
 use anyhow::Context;
 #[cfg(target_os = "windows")]
 use wm_common::WindowEffectConfig;
@@ -11,7 +14,12 @@ use wm_platform::NativeWindowWindowsExt;
 use wm_platform::{CornerStyle, OpacityValue};
 use wm_platform::{Rect, WindowZOrder};
 
+#[cfg(target_os = "windows")]
+use crate::animations::{
+  focus_animation, move_animation_steps, AnimationKind, FocusAnimation,
+};
 use crate::{
+  animations::WindowAnimations,
   models::{Container, WindowContainer},
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
@@ -49,7 +57,11 @@ pub fn platform_sync(
     let prev_effects_window = state.prev_effects_window.clone();
 
     if let Ok(window) = focused_container.as_window_container() {
-      apply_window_effects(&window, true, config);
+      let has_focus_changed = prev_effects_window
+        .as_ref()
+        .is_none_or(|prev_window| prev_window.id() != window.id());
+
+      apply_focused_window_effects(&window, has_focus_changed, state, config);
       state.prev_effects_window = Some(window.clone());
     } else {
       state.prev_effects_window = None;
@@ -69,7 +81,13 @@ pub fn platform_sync(
       .filter(|window| window.id() != focused_container.id());
 
     for window in unfocused_windows {
-      apply_window_effects(&window, false, config);
+      apply_window_effects(
+        &window,
+        false,
+        AnimatedEffects::default(),
+        &mut state.animations,
+        config,
+      );
     }
   }
 
@@ -285,9 +303,14 @@ fn redraw_containers(
       DisplayState::Showing | DisplayState::Shown
     );
 
-    if let Err(err) =
-      reposition_window(window, *hide_corner, &z_order, is_visible, config)
-    {
+    if let Err(err) = reposition_window(
+      window,
+      *hide_corner,
+      &z_order,
+      is_visible,
+      &mut state.animations,
+      config,
+    ) {
       tracing::warn!("Failed to set window position: {}", err);
     }
 
@@ -342,8 +365,16 @@ fn reposition_window(
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   z_order: &WindowZOrder,
   is_visible: bool,
+  // LINT: `animations` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  animations: &mut WindowAnimations,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
+  // The window is about to be positioned, so an ongoing move animation
+  // would otherwise fight it.
+  #[cfg(target_os = "windows")]
+  animations.cancel(window.native().id(), AnimationKind::Move);
+
   let rect = window
     .to_rect()?
     .apply_delta(&window.total_border_delta()?, None);
@@ -445,13 +476,36 @@ fn reposition_window(
         _ => {
           swp_flags |= SWP_FRAMECHANGED;
 
-          window.native().set_window_pos(z_order, &rect, swp_flags)?;
+          // When animated, the window is resized in place first, and then
+          // slides to its target position.
+          let move_from =
+            move_animation_start(window, &rect, should_restore, config);
 
-          // When there's a mismatch between the DPI of the monitor and the
-          // window, the window might be sized incorrectly after the first
-          // move. If we set the position twice, inconsistencies after the
-          // first move are resolved.
-          if window.has_pending_dpi_adjustment() {
+          window.native().set_window_pos(
+            z_order,
+            move_from.as_ref().unwrap_or(&rect),
+            swp_flags,
+          )?;
+
+          if let Some(move_from) = move_from {
+            let move_config = &config.value.animations.window_move;
+
+            animations.start(
+              window.native().id(),
+              AnimationKind::Move,
+              Duration::from_millis(u64::from(move_config.duration_ms)),
+              move_config.easing,
+              move_animation_steps(
+                window.native().clone(),
+                move_from,
+                rect.clone(),
+              ),
+            );
+          } else if window.has_pending_dpi_adjustment() {
+            // When there's a mismatch between the DPI of the monitor and
+            // the window, the window might be sized incorrectly after the
+            // first move. If we set the position twice, inconsistencies
+            // after the first move are resolved.
             window.native().set_window_pos(z_order, &rect, swp_flags)?;
           }
         }
@@ -469,6 +523,49 @@ fn reposition_window(
   }
 
   Ok(())
+}
+
+/// Gets the outer frame that a window's move animation should start from.
+///
+/// Returns a rect with the size of `target` at the window's current
+/// position, or `None` if the move shouldn't be animated.
+#[cfg(target_os = "windows")]
+fn move_animation_start(
+  window: &WindowContainer,
+  target: &Rect,
+  should_restore: bool,
+  config: &UserConfig,
+) -> Option<Rect> {
+  // Only animate windows that are already shown and stay tiling or
+  // floating. Windows being shown, restored, dragged or moved between
+  // monitors with different DPIs are positioned right away.
+  let is_animatable = config.value.animations.window_move.enabled
+    && !should_restore
+    && window.active_drag().is_none()
+    && !window.has_pending_dpi_adjustment()
+    && matches!(window.display_state(), DisplayState::Shown)
+    && matches!(
+      window.state(),
+      WindowState::Tiling | WindowState::Floating(_)
+    );
+
+  if !is_animatable {
+    return None;
+  }
+
+  // Same coordinate space as `target`, which includes shadow borders.
+  let current = window.native().frame_with_shadows().ok()?;
+
+  if current.x() == target.x() && current.y() == target.y() {
+    return None;
+  }
+
+  Some(Rect::from_xy(
+    current.x(),
+    current.y(),
+    target.width(),
+    target.height(),
+  ))
 }
 
 fn jump_cursor(
@@ -508,13 +605,109 @@ fn jump_cursor(
   Ok(())
 }
 
+/// Window effects that a running animation sets, and that therefore
+/// shouldn't be applied directly.
+#[derive(Clone, Copy, Debug, Default)]
+struct AnimatedEffects {
+  border: bool,
+  transparency: bool,
+}
+
+/// Applies focus effects to the focused window, animating them if focus
+/// has moved to it and a focus animation is configured.
+fn apply_focused_window_effects(
+  window: &WindowContainer,
+  // LINT: `has_focus_changed` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  has_focus_changed: bool,
+  state: &mut WmState,
+  config: &UserConfig,
+) {
+  #[cfg(target_os = "windows")]
+  if has_focus_changed {
+    if let Some(animation) = focus_animation_for(window, config) {
+      let animated_effects = AnimatedEffects {
+        border: animation.animates_border,
+        transparency: animation.animates_transparency,
+      };
+
+      apply_window_effects(
+        window,
+        true,
+        animated_effects,
+        &mut state.animations,
+        config,
+      );
+
+      let animation_config = &config.value.animations.window_focus;
+
+      state.animations.start(
+        window.native().id(),
+        AnimationKind::Focus,
+        Duration::from_millis(u64::from(animation_config.duration_ms)),
+        animation_config.easing,
+        animation.steps,
+      );
+
+      return;
+    }
+  }
+
+  apply_window_effects(
+    window,
+    true,
+    AnimatedEffects::default(),
+    &mut state.animations,
+    config,
+  );
+}
+
+/// Builds the focus animation for a window that just gained focus, or
+/// returns `None` if it shouldn't be animated.
+#[cfg(target_os = "windows")]
+fn focus_animation_for(
+  window: &WindowContainer,
+  config: &UserConfig,
+) -> Option<FocusAnimation> {
+  let animation_config = &config.value.animations.window_focus;
+
+  let is_visible = matches!(
+    window.display_state(),
+    DisplayState::Shown | DisplayState::Showing
+  );
+
+  if !animation_config.enabled
+    || !is_visible
+    || matches!(window.state(), WindowState::Minimized)
+  {
+    return None;
+  }
+
+  focus_animation(
+    &window.native(),
+    animation_config,
+    &config.value.window_effects,
+  )
+}
+
 fn apply_window_effects(
   // LINT: `window` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   window: &WindowContainer,
   is_focused: bool,
+  // LINT: `animated_effects` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  animated_effects: AnimatedEffects,
+  // LINT: `animations` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  animations: &mut WindowAnimations,
   config: &UserConfig,
 ) {
+  // Finish any focus animation first, so that it can't overwrite the
+  // effects applied below.
+  #[cfg(target_os = "windows")]
+  animations.cancel(window.native().id(), AnimationKind::Focus);
+
   let window_effects = &config.value.window_effects;
 
   // LINT: `effect_config` is only used on Windows.
@@ -527,8 +720,9 @@ fn apply_window_effects(
 
   // Skip if both focused + non-focused window effects are disabled.
   #[cfg(target_os = "windows")]
-  if window_effects.focused_window.border.enabled
-    || window_effects.other_windows.border.enabled
+  if (window_effects.focused_window.border.enabled
+    || window_effects.other_windows.border.enabled)
+    && !animated_effects.border
   {
     apply_border_effect(window, effect_config);
   }
@@ -548,8 +742,9 @@ fn apply_window_effects(
   }
 
   #[cfg(target_os = "windows")]
-  if window_effects.focused_window.transparency.enabled
-    || window_effects.other_windows.transparency.enabled
+  if (window_effects.focused_window.transparency.enabled
+    || window_effects.other_windows.transparency.enabled)
+    && !animated_effects.transparency
   {
     apply_transparency_effect(window, effect_config);
   }

@@ -303,6 +303,37 @@ window_effects:
       color: "#d3d3d3"
 ```
 
+### Config: Animations
+
+Window animations are opt-in via the `animations` option. Pick the ones you like: moves can slide, and the window that gains focus can fade in, have its border glow, or both. Changes apply on `wm-reload-config`.
+
+> Note: Animations are exclusive to Windows. The `glow` effect needs Windows 11.
+
+```yaml
+animations:
+  # Slide windows to their new position, e.g. when moving a window or
+  # switching windows in an accordion.
+  window_move:
+    enabled: true
+    duration_ms: 150
+    # Allowed values: 'linear', 'ease_out_quad', 'ease_out_cubic',
+    # 'ease_in_out_cubic', 'ease_out_back' (overshoots like a spring).
+    easing: "ease_out_cubic"
+
+  # Animate the window that gains focus.
+  window_focus:
+    enabled: true
+    # Allowed values: 'fade', 'glow'. Effects can be combined.
+    effects: ["fade"]
+    duration_ms: 150
+    easing: "ease_out_quad"
+    # Opacity that 'fade' starts from.
+    fade_from: "60%"
+    # Border color that 'glow' starts from. It fades to the focused
+    # window's border color.
+    glow_color: "#ffffff"
+```
+
 ### Config: Window behavior
 
 The `window_behavior` config option exists to customize the states that a window can be in (`tiling`, `floating`, `minimized`, and `fullscreen`).

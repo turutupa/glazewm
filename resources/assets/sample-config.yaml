@@ -54,6 +54,30 @@ gaps:
     bottom: '20px'
     left: '20px'
 
+# Window animations. All are off by default; enable the ones you like.
+# ** Exclusive to Windows.
+animations:
+  # Slide windows to their new position (e.g. when moving a window).
+  window_move:
+    enabled: false
+    duration_ms: 150
+    # Allowed values: 'linear', 'ease_out_quad', 'ease_out_cubic',
+    # 'ease_in_out_cubic', 'ease_out_back' (overshoots like a spring).
+    easing: 'ease_out_cubic'
+
+  # Animate the window that gains focus.
+  window_focus:
+    enabled: false
+    # Allowed values: 'fade', 'glow'. Effects can be combined, like
+    # ['fade', 'glow']. 'glow' is exclusive to Windows 11.
+    effects: ['fade']
+    duration_ms: 150
+    easing: 'ease_out_quad'
+    # Opacity that 'fade' starts from.
+    fade_from: '60%'
+    # Border color that 'glow' starts from.
+    glow_color: '#ffffff'
+
 window_effects:
   # Visual effects to apply to the focused window.
   focused_window:

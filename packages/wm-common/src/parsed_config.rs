@@ -4,11 +4,12 @@ use wm_platform::{
   RectDelta,
 };
 
-use crate::app_command::InvokeCommand;
+use crate::{app_command::InvokeCommand, AnimationEasing};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
 pub struct ParsedConfig {
+  pub animations: AnimationsConfig,
   pub binding_modes: Vec<BindingModeConfig>,
   pub gaps: GapsConfig,
   pub general: GeneralConfig,
@@ -17,6 +18,90 @@ pub struct ParsedConfig {
   pub window_effects: WindowEffectsConfig,
   pub window_rules: Vec<WindowRuleConfig>,
   pub workspaces: Vec<WorkspaceConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct AnimationsConfig {
+  /// Animation of windows sliding to a new position.
+  pub window_move: WindowMoveAnimationConfig,
+
+  /// Animation of the window that gains focus.
+  pub window_focus: WindowFocusAnimationConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct WindowMoveAnimationConfig {
+  /// Whether to enable the animation.
+  pub enabled: bool,
+
+  /// Duration of the animation in milliseconds.
+  pub duration_ms: u32,
+
+  /// Easing curve of the animation.
+  pub easing: AnimationEasing,
+}
+
+impl Default for WindowMoveAnimationConfig {
+  fn default() -> Self {
+    WindowMoveAnimationConfig {
+      enabled: false,
+      duration_ms: 150,
+      easing: AnimationEasing::EaseOutCubic,
+    }
+  }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct WindowFocusAnimationConfig {
+  /// Whether to enable the animation.
+  pub enabled: bool,
+
+  /// Effects to animate. Effects can be combined.
+  pub effects: Vec<FocusAnimationEffect>,
+
+  /// Duration of the animation in milliseconds.
+  pub duration_ms: u32,
+
+  /// Easing curve of the animation.
+  pub easing: AnimationEasing,
+
+  /// Opacity that the `fade` effect starts from.
+  pub fade_from: OpacityValue,
+
+  /// Border color that the `glow` effect starts from.
+  pub glow_color: Color,
+}
+
+impl Default for WindowFocusAnimationConfig {
+  fn default() -> Self {
+    WindowFocusAnimationConfig {
+      enabled: false,
+      effects: vec![FocusAnimationEffect::Fade],
+      duration_ms: 150,
+      easing: AnimationEasing::EaseOutQuad,
+      fade_from: OpacityValue(0.6),
+      glow_color: Color {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+      },
+    }
+  }
+}
+
+/// Effect animated on the window that gains focus.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusAnimationEffect {
+  /// Fades the window in from `fade_from` opacity.
+  Fade,
+
+  /// Fades the window's border from `glow_color` to its focused color.
+  Glow,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
