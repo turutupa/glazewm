@@ -74,6 +74,18 @@ pub fn handle_window_moved_or_resized(
       return update_drag_state(&window, &frame_position, state, config);
     }
 
+    // Ignore events caused by the window's own move animation. Its
+    // in-between frames would otherwise be mistaken for the window being
+    // moved by the user or the app (e.g. a fullscreen window that's still
+    // growing would be restored from fullscreen).
+    if !is_interactive_start
+      && state
+        .animations
+        .is_animating(window.native().id(), AnimationKind::Move)
+    {
+      return Ok(());
+    }
+
     let old_is_maximized = window.native_properties().is_maximized;
     let is_maximized = try_warn!(window.native().is_maximized());
 

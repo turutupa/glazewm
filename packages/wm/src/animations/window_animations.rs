@@ -59,10 +59,18 @@ pub struct AnimationSteps {
 /// cancellation.
 type SharedSteps = Arc<Mutex<Option<AnimationSteps>>>;
 
+/// How long after an animation ends that it still counts as animating
+/// the window. Frames are applied asynchronously, so the window's events
+/// for them can arrive after the animation has ended.
+const SETTLE_TIME: Duration = Duration::from_millis(100);
+
 /// An animation running on the tokio runtime.
 struct RunningAnimation {
   steps: SharedSteps,
   handle: JoinHandle<()>,
+
+  /// When the animation ends, plus `SETTLE_TIME`.
+  settles_at: Instant,
 }
 
 impl RunningAnimation {
@@ -100,9 +108,11 @@ impl WindowAnimations {
     steps: AnimationSteps,
   ) {
     self.cancel(window_id, kind);
-    self
-      .running
-      .retain(|_, animation| !animation.handle.is_finished());
+
+    let now = Instant::now();
+    self.running.retain(|_, animation| {
+      !animation.handle.is_finished() || now < animation.settles_at
+    });
 
     let steps: SharedSteps = Arc::new(Mutex::new(Some(steps)));
 
@@ -113,9 +123,26 @@ impl WindowAnimations {
     let handle =
       tokio::spawn(run_animation(Arc::clone(&steps), duration, easing));
 
+    self.running.insert(
+      (window_id, kind),
+      RunningAnimation {
+        steps,
+        handle,
+        settles_at: now + duration + SETTLE_TIME,
+      },
+    );
+  }
+
+  /// Whether the window is running an animation of the given kind, or
+  /// finished one too recently for its effects to have settled.
+  ///
+  /// Used to tell the window's own events apart from changes made by the
+  /// user or the app.
+  pub fn is_animating(&self, window_id: WindowId, kind: AnimationKind) -> bool {
     self
       .running
-      .insert((window_id, kind), RunningAnimation { steps, handle });
+      .get(&(window_id, kind))
+      .is_some_and(|animation| Instant::now() < animation.settles_at)
   }
 
   /// Cancels the window's running animation of the given kind, if any.
@@ -283,6 +310,28 @@ mod tests {
     // Cancelling a completed animation doesn't finish it again.
     animations.cancel(WINDOW, AnimationKind::Focus);
     assert_eq!(calls.finish_count(), 1);
+  }
+
+  #[tokio::test]
+  async fn is_animating_until_settled() {
+    let mut animations = WindowAnimations::default();
+    let calls = Calls::default();
+
+    start(&mut animations, &calls, Duration::from_millis(30), false);
+    assert!(animations.is_animating(WINDOW, AnimationKind::Focus));
+    assert!(!animations.is_animating(WINDOW, AnimationKind::Move));
+
+    // Still settling right after the animation ends.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(calls.finish_count(), 1);
+    assert!(animations.is_animating(WINDOW, AnimationKind::Focus));
+
+    tokio::time::sleep(super::SETTLE_TIME).await;
+    assert!(!animations.is_animating(WINDOW, AnimationKind::Focus));
+
+    start(&mut animations, &calls, Duration::from_secs(10), false);
+    animations.cancel(WINDOW, AnimationKind::Focus);
+    assert!(!animations.is_animating(WINDOW, AnimationKind::Focus));
   }
 
   #[tokio::test]

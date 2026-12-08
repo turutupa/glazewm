@@ -57,7 +57,8 @@ gaps:
 # Window animations. All are off by default; enable the ones you like.
 # ** Exclusive to Windows.
 animations:
-  # Slide windows to their new position (e.g. when moving a window).
+  # Slide windows to their new position (e.g. when moving a window), and
+  # grow or shrink them when entering or leaving fullscreen.
   window_move:
     enabled: false
     duration_ms: 150

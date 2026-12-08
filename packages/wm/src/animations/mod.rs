@@ -17,7 +17,7 @@ pub use move_animation::*;
 pub use window_animations::*;
 // LINT: Only used by the Windows-specific animations.
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
-use wm_platform::Color;
+use wm_platform::{Color, Rect};
 
 /// Interpolates between two values. `eased` is `0.0` at `from` and `1.0`
 /// at `to`.
@@ -33,6 +33,17 @@ fn interpolate_i32(from: i32, to: i32, eased: f32) -> i32 {
   let value =
     interpolate_f32(from as f32, to as f32, eased).round() as i32;
   value
+}
+
+/// Interpolates between two rects edge by edge.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn interpolate_rect(from: &Rect, to: &Rect, eased: f32) -> Rect {
+  Rect::from_ltrb(
+    interpolate_i32(from.left, to.left, eased),
+    interpolate_i32(from.top, to.top, eased),
+    interpolate_i32(from.right, to.right, eased),
+    interpolate_i32(from.bottom, to.bottom, eased),
+  )
 }
 
 /// Interpolates between two colors channel by channel. Channels are
@@ -60,9 +71,22 @@ fn interpolate_color(from: &Color, to: &Color, eased: f32) -> Color {
 #[cfg(test)]
 mod tests {
   use wm_common::{AnimationEasing, FocusAnimationEffect, ParsedConfig};
-  use wm_platform::Color;
+  use wm_platform::{Color, Rect};
 
-  use super::{interpolate_color, interpolate_i32};
+  use super::{interpolate_color, interpolate_i32, interpolate_rect};
+
+  #[test]
+  fn interpolates_rects() {
+    let tile = Rect::from_ltrb(100, 100, 900, 700);
+    let screen = Rect::from_ltrb(0, 0, 1920, 1080);
+
+    assert_eq!(interpolate_rect(&tile, &screen, 0.0), tile);
+    assert_eq!(interpolate_rect(&tile, &screen, 1.0), screen);
+    assert_eq!(
+      interpolate_rect(&tile, &screen, 0.5),
+      Rect::from_ltrb(50, 50, 1410, 890)
+    );
+  }
 
   #[test]
   fn sample_config_has_animations_disabled() {

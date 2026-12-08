@@ -311,8 +311,8 @@ Window animations are opt-in via the `animations` option. Pick the ones you like
 
 ```yaml
 animations:
-  # Slide windows to their new position, e.g. when moving a window or
-  # switching windows in an accordion.
+  # Slide windows to their new position (e.g. when moving a window), and
+  # grow or shrink them when entering or leaving fullscreen.
   window_move:
     enabled: true
     duration_ms: 150

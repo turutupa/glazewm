@@ -481,18 +481,19 @@ fn reposition_window(
         _ => {
           swp_flags |= SWP_FRAMECHANGED;
 
-          // When animated, the window is resized in place first, and then
-          // slides to its target position.
-          let move_from =
+          // When animated, the window starts from where it currently is
+          // (resized in place to its target size, unless the size is
+          // animated too), and then moves to its target frame.
+          let move_start =
             move_animation_start(window, &rect, should_restore, config);
 
           window.native().set_window_pos(
             z_order,
-            move_from.as_ref().unwrap_or(&rect),
+            move_start.as_ref().map_or(&rect, |start| &start.from),
             swp_flags,
           )?;
 
-          if let Some(move_from) = move_from {
+          if let Some(move_start) = move_start {
             let move_config = &config.value.animations.window_move;
 
             animations.start(
@@ -502,8 +503,9 @@ fn reposition_window(
               move_config.easing,
               move_animation_steps(
                 window.native().clone(),
-                move_from,
+                move_start.from,
                 rect.clone(),
+                move_start.animate_size,
               ),
             );
           } else if window.has_pending_dpi_adjustment() {
@@ -530,29 +532,61 @@ fn reposition_window(
   Ok(())
 }
 
-/// Gets the outer frame that a window's move animation should start from.
+/// Where a window's move animation starts.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+struct MoveAnimationStart {
+  /// Outer frame to start from.
+  from: Rect,
+
+  /// Whether the size is animated along with the position.
+  animate_size: bool,
+}
+
+/// Gets where a window's move animation should start, or `None` if the
+/// move shouldn't be animated.
 ///
-/// Returns a rect with the size of `target` at the window's current
-/// position, or `None` if the move shouldn't be animated.
+/// Only the position is animated, except when the window enters or leaves
+/// fullscreen, where growing and shrinking is the point of the animation.
 #[cfg(target_os = "windows")]
 fn move_animation_start(
   window: &WindowContainer,
   target: &Rect,
   should_restore: bool,
   config: &UserConfig,
-) -> Option<Rect> {
-  // Only animate windows that are already shown and stay tiling or
-  // floating. Windows being shown, restored, dragged or moved between
-  // monitors with different DPIs are positioned right away.
+) -> Option<MoveAnimationStart> {
+  let is_fullscreen = matches!(
+    window.state(),
+    WindowState::Fullscreen(fullscreen) if !fullscreen.maximized
+  );
+
+  // `prev_state` can stay fullscreen long after the window left
+  // fullscreen, so also check that the window still covers its workspace.
+  let is_leaving_fullscreen = !is_fullscreen
+    && matches!(window.prev_state(), Some(WindowState::Fullscreen(_)))
+    && window
+      .workspace()
+      .and_then(|workspace| workspace.max_workspace_rect().ok())
+      .is_some_and(|workspace_rect| {
+        window
+          .native()
+          .frame()
+          .is_ok_and(|frame| frame.contains_rect(&workspace_rect.inset(1)))
+      });
+
+  // Only animate windows that are already shown. Windows being shown,
+  // restored, dragged or moved between monitors with different DPIs are
+  // positioned right away. Maximized windows use the OS animation.
   let is_animatable = config.value.animations.window_move.enabled
     && !should_restore
     && window.active_drag().is_none()
     && !window.has_pending_dpi_adjustment()
     && matches!(window.display_state(), DisplayState::Shown)
-    && matches!(
-      window.state(),
-      WindowState::Tiling | WindowState::Floating(_)
-    );
+    && (is_fullscreen
+      || matches!(
+        window.state(),
+        WindowState::Tiling | WindowState::Floating(_)
+      ));
 
   if !is_animatable {
     return None;
@@ -561,16 +595,33 @@ fn move_animation_start(
   // Same coordinate space as `target`, which includes shadow borders.
   let current = window.native().frame_with_shadows().ok()?;
 
+  if current == *target {
+    return None;
+  }
+
+  let is_size_change = current.width() != target.width()
+    || current.height() != target.height();
+
+  if (is_fullscreen || is_leaving_fullscreen) && is_size_change {
+    return Some(MoveAnimationStart {
+      from: current,
+      animate_size: true,
+    });
+  }
+
   if current.x() == target.x() && current.y() == target.y() {
     return None;
   }
 
-  Some(Rect::from_xy(
-    current.x(),
-    current.y(),
-    target.width(),
-    target.height(),
-  ))
+  Some(MoveAnimationStart {
+    from: Rect::from_xy(
+      current.x(),
+      current.y(),
+      target.width(),
+      target.height(),
+    ),
+    animate_size: false,
+  })
 }
 
 fn jump_cursor(
