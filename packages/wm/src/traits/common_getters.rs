@@ -115,17 +115,14 @@ pub trait CommonGetters {
 
   /// Children in order of last focus.
   fn child_focus_order(&self) -> Box<dyn Iterator<Item = Container> + '_> {
-    let child_focus_order = self.borrow_child_focus_order();
+    // Copy the IDs so that no borrow is held while iterating.
+    let child_focus_order = self.borrow_child_focus_order().clone();
 
-    Box::new(std::iter::from_fn(move || {
-      for child_id in child_focus_order.iter() {
-        if let Some(child) = self.child_by_id(child_id) {
-          return Some(child);
-        }
-      }
-
-      None
-    }))
+    Box::new(
+      child_focus_order
+        .into_iter()
+        .filter_map(move |child_id| self.child_by_id(&child_id)),
+    )
   }
 
   /// Leaf nodes (i.e. windows and workspaces) in order of last focus.
@@ -374,4 +371,31 @@ macro_rules! impl_common_getters {
       }
     }
   };
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::{
+    commands::container::set_focused_descendant,
+    models::{Monitor, Workspace},
+  };
+
+  #[test]
+  fn child_focus_order_yields_each_child_once_in_focus_order() {
+    let workspaces = ["1", "2", "3"]
+      .map(|name| Workspace::mock().name(name.to_string()).call());
+    let monitor = Monitor::mock().workspaces(workspaces.to_vec()).call();
+
+    let focused: Container = workspaces[1].clone().into();
+    set_focused_descendant(&focused, Some(&focused));
+
+    let names = monitor
+      .child_focus_order()
+      .filter_map(|child| child.as_workspace().map(Workspace::config))
+      .map(|config| config.name)
+      .collect::<Vec<_>>();
+
+    assert_eq!(names, vec!["2", "1", "3"]);
+  }
 }

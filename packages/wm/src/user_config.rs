@@ -378,3 +378,22 @@ impl UserConfig {
     })
   }
 }
+
+#[cfg(test)]
+impl UserConfig {
+  /// Creates a `UserConfig` from the sample config, with its workspaces
+  /// replaced by the given ones.
+  pub fn mock(workspaces: Vec<WorkspaceConfig>) -> anyhow::Result<Self> {
+    let mut value: ParsedConfig = serde_yaml::from_str(SAMPLE_CONFIG)?;
+    value.workspaces = workspaces;
+
+    let window_rules_by_event = Self::window_rules_by_event(&value);
+
+    Ok(Self {
+      path: PathBuf::new(),
+      value,
+      value_str: SAMPLE_CONFIG.to_string(),
+      window_rules_by_event,
+    })
+  }
+}
