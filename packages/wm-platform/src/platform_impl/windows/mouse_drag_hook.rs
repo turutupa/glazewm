@@ -6,23 +6,38 @@ use std::{
     Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock,
   },
   thread::JoinHandle,
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use tokio::sync::mpsc;
 use windows::Win32::{
-  Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+  Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
+  },
+  Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+    TokenIntegrityLevel, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+  },
+  System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+  },
   UI::{
     Input::KeyboardAndMouse::{
       GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0,
-      INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-      VIRTUAL_KEY, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RWIN,
+      INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+      KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+      MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
+      MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON,
+      VK_LWIN, VK_MENU, VK_RBUTTON, VK_RWIN,
     },
     WindowsAndMessaging::{
       CallNextHookEx, GetAncestor, GetSystemMetrics, GetWindowRect,
-      IsZoomed, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx,
-      WindowFromPoint, GA_ROOT, HC_ACTION, HHOOK, MSLLHOOKSTRUCT,
-      SET_WINDOW_POS_FLAGS, SM_CXMINTRACK, SM_CYMINTRACK, SM_SWAPBUTTON,
+      GetWindowThreadProcessId, IsZoomed, SetWindowPos, SetWindowsHookExW,
+      UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, HC_ACTION, HHOOK,
+      MSLLHOOKSTRUCT, SET_WINDOW_POS_FLAGS, SM_CXDRAG, SM_CXMINTRACK,
+      SM_CYDRAG, SM_CYMINTRACK, SM_SWAPBUTTON, SWP_ASYNCWINDOWPOS,
       SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WH_MOUSE_LL,
       WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
       WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
@@ -30,23 +45,39 @@ use windows::Win32::{
   },
 };
 
-use super::mouse_drag_session::{
-  resize_edges_at, DragButton, DragKind, MinSize, MoverCommand,
-  MoverFilter, MoverQueue, SessionStart, SessionTracker,
+use super::{
+  mouse_drag_session::{
+    is_grab_modifier_active, is_update_settled, resize_edges_at,
+    DragButton, DragKind, DragThreshold, MinSize, ModifierKeys, MoveInput,
+    MoverCommand, MoverFilter, MoverQueue, Replay, SessionStart,
+    SessionTracker, TrackerOutput,
+  },
+  FOREGROUND_INPUT_IDENTIFIER,
 };
 use crate::{
-  Dispatcher, DragModifier, MouseDragEvent, Point, Rect, WindowId,
+  Dispatcher, DragModifier, MouseDragEvent, MouseDragOptions, Point, Rect,
+  WindowId,
 };
 
 /// Virtual-key code injected to mask the release of the drag modifier.
 ///
 /// `0xE8` is unassigned in the virtual-key code table, so applications
 /// ignore it (`AutoHotkey` recommends the same key for its menu mask).
+/// `GlazeWM`'s own keyboard hook ignores it too, since it maps to no
+/// `Key`.
 const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
+/// `dwExtraInfo` tag of input injected by this hook (replayed clicks
+/// and the modifier mask key), so the hook passes it through instead of
+/// capturing it again.
+const INJECTED_INPUT_IDENTIFIER: usize = 6380;
+
 /// How long `terminate` waits for the mover thread to exit before
-/// detaching it (e.g. when it's blocked on a hung window).
+/// detaching it.
 const MOVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How often the mover re-checks whether a posted window update landed.
+const IN_FLIGHT_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// Lower bound for the minimum size of a resized window, in physical
 /// pixels. Used when the system minimum tracking size is unavailable or
@@ -59,12 +90,9 @@ thread_local! {
   static HOOK: Cell<Option<Arc<SharedState>>> = Cell::default();
 }
 
-/// User-facing options of the hook.
-#[derive(Debug)]
+/// Options of the installed hook.
+#[derive(Clone, Copy, Debug)]
 struct HookOptions {
-  /// Whether grab-and-move is currently active.
-  enabled: bool,
-
   /// Modifier key that activates a drag.
   modifier: DragModifier,
 
@@ -79,6 +107,10 @@ struct HookOptions {
 struct HookState {
   options: HookOptions,
   tracker: SessionTracker,
+
+  /// Set by `terminate`, so a press being handled concurrently can't
+  /// start a session afterwards.
+  is_terminated: bool,
 }
 
 /// Mover-side state, guarded by a single mutex.
@@ -92,6 +124,16 @@ struct MoverState {
 
   /// Set by the mover thread right before it exits.
   exited: bool,
+}
+
+/// A window update posted with `SWP_ASYNCWINDOWPOS` that may not have
+/// been applied yet.
+#[derive(Debug)]
+struct InFlightUpdate {
+  window_id: WindowId,
+  before: Rect,
+  target: Rect,
+  posted_at: Instant,
 }
 
 /// State shared between the hook procedure (dispatcher thread), the
@@ -109,6 +151,9 @@ struct SharedState {
   /// can be dragged; ignored/unmanaged windows (e.g. windows matching
   /// `ignore` rules) pass clicks through untouched.
   managed_windows: RwLock<HashSet<WindowId>>,
+
+  /// Integrity level (mandatory label RID) of this process, if known.
+  own_integrity_level: Option<u32>,
 
   /// Handoff to the mover thread.
   mover: Mutex<MoverState>,
@@ -133,22 +178,33 @@ impl SharedState {
     self.mover.lock().unwrap_or_else(PoisonError::into_inner)
   }
 
-  /// Hands a command to the mover thread.
-  fn push(&self, command: MoverCommand) {
-    self.lock_mover().queue.push(command);
-    self.mover_signal.notify_all();
-  }
+  /// Hands the tracker's commands to the mover thread and refreshes the
+  /// `dragging` fast-path flag. Returns the rest of the output (swallow
+  /// decision and replay), which the caller acts on after releasing the
+  /// hook lock.
+  fn commit(
+    &self,
+    hook: &HookState,
+    mut output: TrackerOutput,
+  ) -> TrackerOutput {
+    let mut commands = output.take_commands().peekable();
 
-  /// Hands an optional command to the mover thread and refreshes the
-  /// `dragging` fast-path flag from the tracker.
-  fn commit(&self, hook: &HookState, command: Option<MoverCommand>) {
-    if let Some(command) = command {
-      self.push(command);
+    if commands.peek().is_some() {
+      let mut mover = self.lock_mover();
+
+      for command in commands {
+        mover.queue.push(command);
+      }
+
+      drop(mover);
+      self.mover_signal.notify_all();
     }
 
     self
       .dragging
       .store(hook.tracker.is_active(), Ordering::Relaxed);
+
+    output
   }
 
   /// Sends a drag lifecycle event to the WM. A closed channel means the
@@ -172,39 +228,74 @@ impl Drop for MoverExitGuard<'_> {
   }
 }
 
+/// Next step of the mover thread.
+enum MoverStep {
+  /// Execute a command (`true` if shutting down).
+  Execute(MoverCommand, bool),
+
+  /// Re-check the in-flight update.
+  Poll,
+
+  /// Stop the thread.
+  Exit,
+}
+
 /// A system-wide low-level mouse hook for grab-and-move: holding a
-/// modifier key and left-clicking anywhere on a managed window starts a
-/// drag that moves the window with the cursor until the button is
-/// released. Right-clicking instead resizes the window (when enabled):
-/// the edges that move are picked from where the click lands on a 3x3
-/// grid of the window, AltSnap-style (see `resize_edges_at`).
+/// modifier key and left-dragging anywhere on a managed window moves it.
+/// Right-dragging instead resizes the window (when enabled): the edges
+/// that move are picked from where the press lands on a 3x3 grid of the
+/// window, AltSnap-style (see `resize_edges_at`).
+///
+/// # Clicks
+///
+/// The press is swallowed, but the WM only hears about a drag once the
+/// cursor leaves the system drag rectangle (`SM_CXDRAG`/`SM_CYDRAG`). A
+/// press released before that is replayed to the application as a
+/// click, so modifier+clicks (e.g. Alt+click multi-cursor in editors)
+/// keep working. Ctrl+Alt (`AltGr`) never starts an Alt grab.
+///
+/// # Ending a session
+///
+/// A session ends on:
+/// - release of its button;
+/// - any other button press;
+/// - Esc (a drag snaps back to where it started);
+/// - its button found physically released during a move, i.e. its release
+///   was lost, e.g. to a secure desktop (UAC prompt, lock screen) or
+///   another hook. Whether the physical button state reflects presses
+///   swallowed by a hook is learned from the first completed drag; if it
+///   doesn't, this fallback stays off and Esc or any click ends the
+///   session instead;
+/// - the window refusing to move (access denied, e.g. elevated windows
+///   that slipped through the integrity check);
+/// - the hook being uninstalled.
+///
+/// # Moving windows
+///
+/// Windows are moved with `SetWindowPos`: delegating to the native modal
+/// move loop is ignored by custom-frame applications (e.g. `Firefox`,
+/// `WezTerm`). A dedicated mover thread posts updates with
+/// `SWP_ASYNCWINDOWPOS`, so a hung window never blocks it, and keeps at
+/// most one update in flight per window (coalescing newer positions), so
+/// a slow window never accumulates a backlog. Lifecycle events go out in
+/// order with the updates; an `Ended` waits for the last update to land
+/// (at most `IN_FLIGHT_TIMEOUT`), so it's never stuck behind a hung
+/// window.
 ///
 /// Resizing is clamped to the system minimum tracking size (and
 /// `MIN_RESIZE_FLOOR_PX`), since `SetWindowPos` bypasses the
 /// application's own `WM_GETMINMAXINFO` limits.
 ///
-/// The window is moved manually via `SetWindowPos`. Delegating to the
-/// native modal move loop (posting `WM_NCLBUTTONDOWN`/`HTCAPTION` or
-/// `WM_SYSCOMMAND`/`SC_MOVE|2`) is ignored by custom-frame applications
-/// (e.g. `Firefox`, `WezTerm`), which is exactly the class of
-/// title-bar-less window this feature exists for. Manual moving works for
-/// every window.
+/// # Windows that can't be grabbed
 ///
-/// The hook procedure only does bookkeeping: positions are applied by a
-/// dedicated mover thread, which coalesces updates so a slow window
-/// never blocks the hook (low-level hooks have a system-enforced
-/// timeout). Drag lifecycle events are sent to the WM by the mover
-/// thread, in order with the moves, so the WM never sees a move of a
-/// session after its `Ended` event.
+/// - Maximized windows: moving one leaves it maximized at the wrong
+///   position, and restoring it first would race with the WM's own
+///   handling of the restore.
+/// - Windows of processes with a higher integrity level (e.g. elevated
+///   apps when `GlazeWM` isn't elevated): UIPI blocks both moving them and
+///   replaying input to them.
 ///
-/// A session ends on release of its button, on any other button press,
-/// when its button is found released during a move (i.e. the release
-/// was lost), or when the hook is disabled.
-///
-/// Maximized windows are not grabbable: moving one with `SetWindowPos`
-/// leaves it in the maximized state at the wrong position, and
-/// restoring it first would race with the WM's own handling of the
-/// restore. Clicks on maximized windows pass through untouched.
+/// Presses on these pass through untouched.
 ///
 /// Platform-specific: this is a Windows-only feature (`WH_MOUSE_LL`).
 #[derive(Debug)]
@@ -220,38 +311,37 @@ pub struct MouseDragHook {
 }
 
 impl MouseDragHook {
-  /// Creates an instance of `MouseDragHook`.
+  /// Creates an instance of `MouseDragHook` and installs the hook.
   ///
   /// Returns an error if a mouse drag hook is already registered on the
   /// dispatcher's thread, or if the hook or its mover thread can't be
   /// created.
   pub fn new(
-    modifier: DragModifier,
-    enabled: bool,
-    resize_enabled: bool,
+    options: MouseDragOptions,
     event_tx: mpsc::UnboundedSender<MouseDragEvent>,
     dispatcher: &Dispatcher,
   ) -> crate::Result<Self> {
     let shared = Arc::new(SharedState {
       hook: Mutex::new(HookState {
         options: HookOptions {
-          enabled,
-          modifier,
-          resize_enabled,
+          modifier: options.modifier,
+          resize_enabled: options.resize_enabled,
         },
         tracker: SessionTracker::default(),
+        is_terminated: false,
       }),
       dragging: AtomicBool::new(false),
       managed_windows: RwLock::new(HashSet::new()),
+      // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is
+      // always valid for the current process and needs no closing.
+      own_integrity_level: Self::process_integrity_level(unsafe {
+        GetCurrentProcess()
+      }),
       mover: Mutex::new(MoverState::default()),
       mover_signal: Condvar::new(),
       event_tx,
     });
 
-    // Dedicated mover thread: applies the newest drag position with a
-    // synchronous `SetWindowPos`. Blocking on a slow window here is
-    // harmless (the hook thread never waits on it), and coalescing
-    // means at most one move is ever in flight.
     let mover_shared = Arc::clone(&shared);
     let mover_thread = std::thread::Builder::new()
       .name("glazewm-drag-mover".into())
@@ -319,27 +409,13 @@ impl MouseDragHook {
     Ok(result?)
   }
 
-  /// Enables or disables drag interception without unregistering the
-  /// hook. Disabling mid-drag ends the active session.
-  pub fn set_enabled(&self, enabled: bool) {
-    let mut hook = self.shared.lock_hook();
-    hook.options.enabled = enabled;
-
-    if !enabled {
-      let ended = hook.tracker.end_active();
-      self.shared.commit(&hook, ended);
-    }
-  }
-
-  /// Updates the modifier key that activates a drag.
-  pub fn set_modifier(&self, modifier: DragModifier) {
-    self.shared.lock_hook().options.modifier = modifier;
-  }
-
-  /// Enables or disables resizing with modifier + right-drag. Only
-  /// affects drags that start afterwards.
-  pub fn set_resize_enabled(&self, resize_enabled: bool) {
-    self.shared.lock_hook().options.resize_enabled = resize_enabled;
+  /// Updates the modifier key and resize option. Only affects presses
+  /// that come afterwards.
+  pub fn set_options(&self, options: MouseDragOptions) {
+    self.shared.lock_hook().options = HookOptions {
+      modifier: options.modifier,
+      resize_enabled: options.resize_enabled,
+    };
   }
 
   /// Replaces the set of managed window IDs. Skips the write lock when
@@ -374,7 +450,16 @@ impl MouseDragHook {
   ///
   /// Idempotent; calls after the first are no-ops.
   pub fn terminate(&mut self) -> crate::Result<()> {
-    self.set_enabled(false);
+    let replay = {
+      let mut hook = self.shared.lock_hook();
+      hook.is_terminated = true;
+      let output = hook.tracker.interrupt();
+      self.shared.commit(&hook, output).replay
+    };
+
+    if let Some(replay) = replay {
+      Self::send_replay(replay);
+    }
 
     let unhook_result = match self.hook.take() {
       Some(hook) => {
@@ -403,10 +488,9 @@ impl MouseDragHook {
 
   /// Stops the mover thread and joins it.
   ///
-  /// Pending lifecycle events are still delivered, pending moves are
-  /// dropped. If the thread doesn't exit in time (it may be blocked in
-  /// `SetWindowPos` on a hung window), it's detached instead, so
-  /// shutdown never hangs.
+  /// Pending lifecycle events are still delivered, pending window
+  /// updates are dropped. If the thread doesn't exit in time, it's
+  /// detached instead, so shutdown never hangs.
   fn stop_mover(&mut self) {
     let Some(mover_thread) = self.mover_thread.take() else {
       return;
@@ -427,49 +511,96 @@ impl MouseDragHook {
         .0
     };
 
-    if !mover.exited {
-      drop(mover);
+    let has_exited = mover.exited;
+    drop(mover);
+
+    if !has_exited {
       tracing::warn!("Mouse drag mover thread did not exit; detaching.");
       return;
     }
-
-    drop(mover);
 
     if mover_thread.join().is_err() {
       tracing::warn!("Mouse drag mover thread panicked.");
     }
   }
 
-  /// Body of the mover thread: executes commands in order, applying
-  /// window positions with a synchronous `SetWindowPos` and forwarding
-  /// lifecycle events to the WM.
+  /// Waits for the mover thread's next step.
+  ///
+  /// `Apply` and `End` commands wait while an update is in flight, so
+  /// at most one update per window is pending and `Ended` follows the
+  /// last update. Waits are bounded by polling the in-flight update.
+  fn next_mover_step(
+    shared: &SharedState,
+    has_update_in_flight: bool,
+  ) -> MoverStep {
+    let mut mover = shared.lock_mover();
+
+    loop {
+      let must_wait = has_update_in_flight
+        && !mover.shutdown
+        && matches!(
+          mover.queue.front(),
+          Some(MoverCommand::Apply { .. } | MoverCommand::End { .. })
+        );
+
+      if must_wait {
+        // Woken early by new commands; either way, re-check the update.
+        let _ = shared
+          .mover_signal
+          .wait_timeout(mover, IN_FLIGHT_POLL_INTERVAL)
+          .unwrap_or_else(PoisonError::into_inner);
+
+        return MoverStep::Poll;
+      }
+
+      if let Some(command) = mover.queue.pop() {
+        return MoverStep::Execute(command, mover.shutdown);
+      }
+
+      if mover.shutdown {
+        return MoverStep::Exit;
+      }
+
+      mover = shared
+        .mover_signal
+        .wait(mover)
+        .unwrap_or_else(PoisonError::into_inner);
+    }
+  }
+
+  /// Body of the mover thread: executes commands in order, posting
+  /// window updates and forwarding lifecycle events to the WM.
   fn run_mover(shared: &SharedState) {
     let _exit_guard = MoverExitGuard(shared);
     let mut filter = MoverFilter::default();
+    let mut in_flight: Option<InFlightUpdate> = None;
 
-    // Generation of the last session whose `SetWindowPos` failed, so a
-    // failing window logs one warning per session instead of one per
-    // mouse move.
+    // Generation of the last session whose update failed, so a failing
+    // window logs one warning per session instead of one per move.
     let mut failed_generation = None;
 
     loop {
-      let (command, is_shutdown) = {
-        let mut mover = shared.lock_mover();
+      if let Some(update) = &in_flight {
+        let current = Self::window_rect(update.window_id);
 
-        while mover.queue.is_empty() && !mover.shutdown {
-          mover = shared
-            .mover_signal
-            .wait(mover)
-            .unwrap_or_else(PoisonError::into_inner);
+        if is_update_settled(
+          &update.before,
+          &update.target,
+          current.as_ref(),
+          update.posted_at.elapsed(),
+        ) {
+          in_flight = None;
         }
+      }
 
-        (mover.queue.pop(), mover.shutdown)
-      };
-
-      // The queue only runs empty here on shutdown.
-      let Some(command) = command else {
-        return;
-      };
+      let (command, is_shutdown) =
+        match Self::next_mover_step(shared, in_flight.is_some()) {
+          MoverStep::Execute(command, is_shutdown) => {
+            (command, is_shutdown)
+          }
+          MoverStep::Poll => continue,
+          MoverStep::Exit => return,
+        };
 
       if !filter.accept(&command) {
         continue;
@@ -485,40 +616,73 @@ impl MouseDragHook {
           rect,
           kind,
         } => {
-          if !is_shutdown {
-            Self::apply_rect(
-              window_id,
-              &rect,
-              kind,
-              generation,
-              &mut failed_generation,
-            );
+          if is_shutdown {
+            continue;
+          }
+
+          match Self::post_update(window_id, &rect, kind) {
+            Ok(update) => in_flight = update,
+            Err(err) => {
+              Self::handle_update_error(
+                shared,
+                &err,
+                window_id,
+                generation,
+                &mut failed_generation,
+              );
+            }
           }
         }
         MoverCommand::End { window_id, .. } => {
+          in_flight = None;
           shared.send_event(MouseDragEvent::Ended { window_id });
         }
       }
     }
   }
 
-  /// Moves (and for resizes, sizes) the window to the given rect,
-  /// logging failures.
-  fn apply_rect(
+  /// Gets the current rect of a window, or `None` if it's gone.
+  fn window_rect(window_id: WindowId) -> Option<Rect> {
+    let mut rect = RECT::default();
+
+    // SAFETY: `rect` is a valid, writable `RECT` for the whole call. A
+    // stale handle makes the call fail. `GetWindowRect` doesn't wait on
+    // the window's thread, so it can't block on a hung window.
+    unsafe { GetWindowRect(HWND(window_id.0), &raw mut rect) }.ok()?;
+
+    Some(Rect::from_ltrb(
+      rect.left,
+      rect.top,
+      rect.right,
+      rect.bottom,
+    ))
+  }
+
+  /// Posts a window update without waiting for the window to process it.
+  ///
+  /// Returns the in-flight update to track, or `None` if the window is
+  /// gone.
+  fn post_update(
     window_id: WindowId,
     rect: &Rect,
     kind: DragKind,
-    generation: u64,
-    failed_generation: &mut Option<u64>,
-  ) {
+  ) -> windows::core::Result<Option<InFlightUpdate>> {
+    let Some(before) = Self::window_rect(window_id) else {
+      return Ok(None);
+    };
+
     let flags: SET_WINDOW_POS_FLAGS = match kind {
-      DragKind::Move => SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-      DragKind::Resize(_) => SWP_NOZORDER | SWP_NOACTIVATE,
+      DragKind::Move => {
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+      }
+      DragKind::Resize(_) => {
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+      }
     };
 
     // SAFETY: `SetWindowPos` has no memory-safety preconditions. A stale
     // handle (e.g. the window closed mid-drag) makes it return an error.
-    let result = unsafe {
+    unsafe {
       SetWindowPos(
         HWND(window_id.0),
         HWND::default(),
@@ -528,19 +692,55 @@ impl MouseDragHook {
         rect.height(),
         flags,
       )
-    };
+    }?;
 
-    if let Err(err) = result {
-      if *failed_generation == Some(generation) {
-        tracing::debug!("Failed to drag window {window_id:?}: {err}");
-      } else {
-        *failed_generation = Some(generation);
-        tracing::warn!("Failed to drag window {window_id:?}: {err}");
+    Ok(Some(InFlightUpdate {
+      window_id,
+      before,
+      target: rect.clone(),
+      posted_at: Instant::now(),
+    }))
+  }
+
+  /// Handles a failed window update: access denied ends the session
+  /// (the window can't be moved, so the press is handed back to the
+  /// application); other errors are logged.
+  fn handle_update_error(
+    shared: &SharedState,
+    err: &windows::core::Error,
+    window_id: WindowId,
+    generation: u64,
+    failed_generation: &mut Option<u64>,
+  ) {
+    if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+      tracing::info!(
+        "Window {window_id:?} can't be dragged (access denied); \
+         ending drag."
+      );
+
+      let replay = {
+        let mut hook = shared.lock_hook();
+        let output = hook.tracker.abort(generation);
+        shared.commit(&hook, output).replay
+      };
+
+      if let Some(replay) = replay {
+        Self::send_replay(replay);
       }
+
+      return;
+    }
+
+    if *failed_generation == Some(generation) {
+      tracing::debug!("Failed to drag window {window_id:?}: {err}");
+    } else {
+      *failed_generation = Some(generation);
+      tracing::warn!("Failed to drag window {window_id:?}: {err}");
     }
   }
 
-  /// Gets whether the specified key is currently pressed.
+  /// Gets whether the specified key is currently pressed, per the
+  /// calling thread's key state.
   ///
   /// Uses `GetKeyState` with the same bit check as the keyboard hook's
   /// `KeyEvent::is_key_down`, the mechanism the keyboard hook's own
@@ -555,37 +755,111 @@ impl MouseDragHook {
     (state & 0x80) == 0x80
   }
 
-  /// Gets whether the drag modifier is currently pressed.
-  fn is_modifier_down(modifier: DragModifier) -> bool {
-    match modifier {
-      DragModifier::Win => {
-        Self::is_key_down(VK_LWIN) || Self::is_key_down(VK_RWIN)
-      }
-      // `VK_MENU` covers both left and right alt.
-      DragModifier::Alt => Self::is_key_down(VK_MENU),
-    }
-  }
-
-  /// Gets whether the physical mouse button behind a logical drag button
-  /// is currently pressed.
-  ///
-  /// `GetAsyncKeyState` reports physical buttons, while `WH_MOUSE_LL`
-  /// reports logical ones, so the primary/secondary swap is applied.
-  fn is_button_physically_down(button: DragButton) -> bool {
-    // SAFETY: `GetSystemMetrics` has no preconditions.
-    let is_swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-
-    let key = match (button, is_swapped) {
-      (DragButton::Left, false) | (DragButton::Right, true) => VK_LBUTTON,
-      (DragButton::Left, true) | (DragButton::Right, false) => VK_RBUTTON,
-    };
-
+  /// Gets whether the specified key or button is physically pressed
+  /// right now.
+  fn is_async_key_down(key: VIRTUAL_KEY) -> bool {
     // SAFETY: `GetAsyncKeyState` has no preconditions.
     let state = unsafe { GetAsyncKeyState(i32::from(key.0)) };
 
     // The most significant bit (i.e. a negative value) means the key is
     // down.
     state < 0
+  }
+
+  /// Gets the currently held modifier keys.
+  fn modifier_keys() -> ModifierKeys {
+    ModifierKeys {
+      // `VK_MENU` and `VK_CONTROL` cover both left and right keys.
+      alt: Self::is_key_down(VK_MENU),
+      ctrl: Self::is_key_down(VK_CONTROL),
+      win: Self::is_key_down(VK_LWIN) || Self::is_key_down(VK_RWIN),
+    }
+  }
+
+  /// Gets whether the primary and secondary mouse buttons are swapped.
+  fn are_buttons_swapped() -> bool {
+    // SAFETY: `GetSystemMetrics` has no preconditions.
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+  }
+
+  /// Maps a logical button (as reported by `WH_MOUSE_LL`) to the
+  /// physical one (as used by `GetAsyncKeyState` and `SendInput`).
+  ///
+  /// The hook reports logical buttons, with the primary/secondary swap
+  /// applied, while `GetAsyncKeyState` and injected `SendInput` events
+  /// use physical buttons; `AltSnap` relies on the same mapping.
+  fn physical_button(button: DragButton) -> DragButton {
+    match (button, Self::are_buttons_swapped()) {
+      (DragButton::Left, false) | (DragButton::Right, true) => {
+        DragButton::Left
+      }
+      (DragButton::Left, true) | (DragButton::Right, false) => {
+        DragButton::Right
+      }
+    }
+  }
+
+  /// Gets whether the physical mouse button behind a logical drag button
+  /// is currently pressed.
+  fn is_button_physically_down(button: DragButton) -> bool {
+    Self::is_async_key_down(match Self::physical_button(button) {
+      DragButton::Left => VK_LBUTTON,
+      DragButton::Right => VK_RBUTTON,
+    })
+  }
+
+  /// Injects input events tagged with `INJECTED_INPUT_IDENTIFIER`.
+  fn send_inputs(inputs: &[INPUT]) {
+    // LINT: `INPUT` is a few dozen bytes, so its size fits in an `i32`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let input_size = std::mem::size_of::<INPUT>() as i32;
+
+    // SAFETY: `inputs` is a slice of fully initialized `INPUT` structs,
+    // and `input_size` is the size of one `INPUT`.
+    let sent = unsafe { SendInput(inputs, input_size) };
+
+    if sent as usize != inputs.len() {
+      tracing::debug!("Failed to inject input.");
+    }
+  }
+
+  /// Replays a swallowed press (and release) to the application under
+  /// the cursor, at the current cursor position.
+  ///
+  /// Blocked by UIPI for windows of higher-integrity processes, which
+  /// is why those windows aren't grabbable in the first place.
+  fn send_replay(replay: Replay) {
+    /// Builds a mouse `INPUT` with the given button flags.
+    fn mouse_input(flags: MOUSE_EVENT_FLAGS) -> INPUT {
+      INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+          mi: MOUSEINPUT {
+            dx: 0,
+            dy: 0,
+            mouseData: 0,
+            dwFlags: flags,
+            time: 0,
+            dwExtraInfo: INJECTED_INPUT_IDENTIFIER,
+          },
+        },
+      }
+    }
+
+    let (button, with_release) = match replay {
+      Replay::Press(button) => (button, false),
+      Replay::Click(button) => (button, true),
+    };
+
+    let (down, up) = match Self::physical_button(button) {
+      DragButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+      DragButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    };
+
+    let inputs = [mouse_input(down), mouse_input(up)];
+    let count = if with_release { 2 } else { 1 };
+
+    Self::send_inputs(&inputs[..count]);
   }
 
   /// Injects a press and release of an unassigned key, so releasing the
@@ -607,28 +881,16 @@ impl MouseDragHook {
             wScan: 0,
             dwFlags: flags,
             time: 0,
-            dwExtraInfo: 0,
+            dwExtraInfo: INJECTED_INPUT_IDENTIFIER,
           },
         },
       }
     }
 
-    let inputs = [
+    Self::send_inputs(&[
       mask_key_input(KEYBD_EVENT_FLAGS(0)),
       mask_key_input(KEYEVENTF_KEYUP),
-    ];
-
-    // LINT: `INPUT` is a few dozen bytes, so its size fits in an `i32`.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let input_size = std::mem::size_of::<INPUT>() as i32;
-
-    // SAFETY: `inputs` is a slice of fully initialized `INPUT` structs,
-    // and `input_size` is the size of one `INPUT`.
-    let sent = unsafe { SendInput(&inputs, input_size) };
-
-    if sent as usize != inputs.len() {
-      tracing::debug!("Failed to inject modifier mask key.");
-    }
+    ]);
   }
 
   /// Gets the minimum window size for resizes: the system minimum
@@ -649,16 +911,118 @@ impl MouseDragHook {
     }
   }
 
-  /// Resolves the managed top-level window under the cursor and builds
+  /// Gets the system drag rectangle size.
+  fn drag_threshold() -> DragThreshold {
+    // SAFETY: `GetSystemMetrics` has no preconditions.
+    let (width, height) = unsafe {
+      (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG))
+    };
+
+    DragThreshold { width, height }
+  }
+
+  /// Gets the integrity level (the RID of the token's mandatory label)
+  /// of a process, or `None` if its token can't be queried.
+  fn process_integrity_level(process: HANDLE) -> Option<u32> {
+    let mut token = HANDLE::default();
+
+    // SAFETY: `process` is a valid process handle with at least
+    // `PROCESS_QUERY_LIMITED_INFORMATION` access, and `token` is a
+    // valid, writable `HANDLE`.
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) }
+      .ok()?;
+
+    // Large and aligned enough for a `TOKEN_MANDATORY_LABEL` followed by
+    // its SID (at most 68 bytes).
+    let mut buffer = [0u64; 16];
+    let mut needed = 0u32;
+
+    // LINT: The buffer is 128 bytes.
+    #[allow(clippy::cast_possible_truncation)]
+    let buffer_size = std::mem::size_of_val(&buffer) as u32;
+
+    // SAFETY: `buffer` is writable for `buffer_size` bytes and `needed`
+    // is a valid, writable `u32`.
+    let result = unsafe {
+      GetTokenInformation(
+        token,
+        TokenIntegrityLevel,
+        Some(buffer.as_mut_ptr().cast()),
+        buffer_size,
+        &raw mut needed,
+      )
+    };
+
+    // SAFETY: `token` was opened above and is closed exactly once.
+    if let Err(err) = unsafe { CloseHandle(token) } {
+      tracing::debug!("Failed to close token handle: {err}");
+    }
+
+    result.ok()?;
+
+    // SAFETY: On success, the buffer starts with a properly aligned
+    // `TOKEN_MANDATORY_LABEL` whose SID points into the same buffer,
+    // which outlives these reads. A valid SID has at least one
+    // sub-authority, checked before reading the last one.
+    unsafe {
+      let label = &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+      let sid = label.Label.Sid;
+      let count = *GetSidSubAuthorityCount(sid);
+
+      if count == 0 {
+        return None;
+      }
+
+      Some(*GetSidSubAuthority(sid, u32::from(count - 1)))
+    }
+  }
+
+  /// Gets whether a window belongs to a process with a higher integrity
+  /// level than this one (or one whose level can't be read, which is
+  /// how elevated processes look to a non-elevated one).
+  fn is_more_privileged(shared: &SharedState, hwnd: HWND) -> bool {
+    let Some(own_level) = shared.own_integrity_level else {
+      return false;
+    };
+
+    let mut process_id = 0u32;
+
+    // SAFETY: `process_id` is a valid, writable `u32`. A stale handle
+    // leaves it at 0.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process_id)) };
+
+    if process_id == 0 {
+      return false;
+    }
+
+    // SAFETY: `OpenProcess` has no memory-safety preconditions.
+    let Ok(process) = (unsafe {
+      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id)
+    }) else {
+      return true;
+    };
+
+    let level = Self::process_integrity_level(process);
+
+    // SAFETY: `process` was opened above and is closed exactly once.
+    if let Err(err) = unsafe { CloseHandle(process) } {
+      tracing::debug!("Failed to close process handle: {err}");
+    }
+
+    level.is_none_or(|level| level > own_level)
+  }
+
+  /// Resolves the grabbable top-level window under the cursor and builds
   /// the parameters for a drag session on it. Left-drags move the
   /// window; right-drags resize it from the grid cell under the cursor.
   ///
-  /// Returns `None` if there's no window, it isn't managed, or it's
-  /// maximized.
+  /// Returns `None` if there's no window, or it isn't managed, is
+  /// maximized, or belongs to a more privileged process.
   fn session_start_at(
     shared: &SharedState,
     button: DragButton,
     point: POINT,
+    now: Instant,
   ) -> Option<SessionStart> {
     // SAFETY: `WindowFromPoint` takes the point by value and has no
     // preconditions.
@@ -692,13 +1056,11 @@ impl MouseDragHook {
       return None;
     }
 
-    let mut rect = RECT::default();
+    if Self::is_more_privileged(shared, root) {
+      return None;
+    }
 
-    // SAFETY: `rect` is a valid, writable `RECT` for the whole call.
-    unsafe { GetWindowRect(root, &raw mut rect) }.ok()?;
-
-    let initial_rect =
-      Rect::from_ltrb(rect.left, rect.top, rect.right, rect.bottom);
+    let initial_rect = Self::window_rect(window_id)?;
 
     let grab_point = Point {
       x: point.x,
@@ -719,28 +1081,35 @@ impl MouseDragHook {
       initial_rect,
       grab_point,
       min_size: Self::min_resize_size(),
+      drag_threshold: Self::drag_threshold(),
+      started_at: now,
     })
   }
 
   /// Handles a button press: ends any active session, then starts a new
-  /// one when the modifier is held over a managed window. Returns `true`
-  /// to swallow the press (the application must never see it).
+  /// one when the modifier is held over a grabbable window. Returns
+  /// `true` to swallow the press.
   ///
   /// `button` is `None` for buttons that never drive a drag.
   ///
   /// Must stay fast: low-level hooks have a system-enforced timeout
   /// (`LowLevelHooksTimeout`) after which Windows silently removes them.
+  /// Window lookups run without holding the hook lock.
   fn handle_button_down(
     shared: &SharedState,
     button: Option<DragButton>,
     point: POINT,
   ) -> bool {
-    // The hook lock is held throughout, so a concurrent `set_enabled`
-    // either sees the new session or prevents it from starting.
-    let mut hook = shared.lock_hook();
+    let (options, replay) = {
+      let mut hook = shared.lock_hook();
+      let output = hook.tracker.on_button_down(button);
+      let output = shared.commit(&hook, output);
+      (hook.options, output.replay)
+    };
 
-    let ended = hook.tracker.on_button_down(button);
-    shared.commit(&hook, ended);
+    if let Some(replay) = replay {
+      Self::send_replay(replay);
+    }
 
     let Some(button) = button else {
       return false;
@@ -748,59 +1117,84 @@ impl MouseDragHook {
 
     let is_button_enabled = match button {
       DragButton::Left => true,
-      DragButton::Right => hook.options.resize_enabled,
+      DragButton::Right => options.resize_enabled,
     };
 
-    if !hook.options.enabled
-      || !is_button_enabled
-      || !Self::is_modifier_down(hook.options.modifier)
+    if !is_button_enabled
+      || !is_grab_modifier_active(options.modifier, Self::modifier_keys())
     {
       return false;
     }
 
-    let Some(start) = Self::session_start_at(shared, button, point) else {
+    let Some(start) =
+      Self::session_start_at(shared, button, point, Instant::now())
+    else {
       return false;
     };
 
-    let (ended, started) = hook.tracker.start(start);
-    shared.commit(&hook, ended);
-    shared.commit(&hook, Some(started));
-    drop(hook);
+    let replay = {
+      let mut hook = shared.lock_hook();
+
+      if hook.is_terminated {
+        return false;
+      }
+
+      let output = hook.tracker.start(start);
+      shared.commit(&hook, output).replay
+    };
+
+    if let Some(replay) = replay {
+      Self::send_replay(replay);
+    }
 
     Self::mask_modifier_release();
 
     true
   }
 
-  /// Handles a button release. Returns `true` to swallow the release,
-  /// pairing it with a swallowed press.
+  /// Handles a button release. Returns `true` to swallow it.
   fn handle_button_up(shared: &SharedState, button: DragButton) -> bool {
-    let mut hook = shared.lock_hook();
-    let (ended, swallow) = hook.tracker.on_button_up(button);
-    shared.commit(&hook, ended);
-    swallow
-  }
-
-  /// Handles a mouse move during a drag session: hands the newest
-  /// window rect to the mover thread, or ends the session if its button
-  /// was released without the hook seeing it. Never swallows the move.
-  fn handle_mouse_move(shared: &SharedState, point: POINT) {
-    let mut hook = shared.lock_hook();
-
-    let Some(button) = hook.tracker.active_button() else {
-      shared.commit(&hook, None);
-      return;
+    let output = {
+      let mut hook = shared.lock_hook();
+      let output = hook.tracker.on_button_up(button);
+      shared.commit(&hook, output)
     };
 
-    let command = hook.tracker.on_move(
-      &Point {
-        x: point.x,
-        y: point.y,
-      },
-      Self::is_button_physically_down(button),
-    );
+    if let Some(replay) = output.replay {
+      Self::send_replay(replay);
+    }
 
-    shared.commit(&hook, command);
+    output.swallow
+  }
+
+  /// Handles a mouse move during a drag session. Never swallows the
+  /// move.
+  fn handle_mouse_move(shared: &SharedState, point: POINT) {
+    let replay = {
+      let mut hook = shared.lock_hook();
+
+      let Some(button) = hook.tracker.active_button() else {
+        shared.commit(&hook, TrackerOutput::default());
+        return;
+      };
+
+      let input = MoveInput {
+        cursor: Point {
+          x: point.x,
+          y: point.y,
+        },
+        is_button_down: Self::is_button_physically_down(button),
+        is_escape_down: Self::is_async_key_down(VK_ESCAPE),
+        now: Instant::now(),
+      };
+
+      let output = hook.tracker.on_move(&input);
+      shared.commit(&hook, output).replay
+    };
+
+    if let Some(replay) = replay {
+      Self::send_replay(replay);
+    }
   }
 
   /// Dispatches a mouse message to its handler. Returns `true` to
@@ -810,6 +1204,14 @@ impl MouseDragHook {
     message: u32,
     input: &MSLLHOOKSTRUCT,
   ) -> bool {
+    // Pass through input injected by this hook (replayed clicks) or by
+    // GlazeWM itself.
+    if input.dwExtraInfo == INJECTED_INPUT_IDENTIFIER
+      || input.dwExtraInfo == FOREGROUND_INPUT_IDENTIFIER as usize
+    {
+      return false;
+    }
+
     match message {
       WM_MOUSEMOVE => {
         // Fast path: one atomic load when no drag is in progress.

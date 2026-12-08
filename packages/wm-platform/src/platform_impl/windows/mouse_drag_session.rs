@@ -3,9 +3,21 @@
 //! Everything here is pure (no Win32 calls), so the drag lifecycle and
 //! the move/resize math can be unit-tested without a live hook.
 
-use std::collections::VecDeque;
+use std::{
+  collections::VecDeque,
+  time::{Duration, Instant},
+};
 
-use crate::{Point, Rect, WindowId};
+use crate::{DragModifier, Point, Rect, WindowId};
+
+/// Time after a session starts from which a physically released button
+/// ends it, once the button state is known to be reliable (see
+/// `SessionTracker::on_move`).
+pub(crate) const LOST_RELEASE_GRACE: Duration = Duration::from_millis(150);
+
+/// How long the mover waits for a posted (asynchronous) window update
+/// to land before sending the next one or the session's `Ended` event.
+pub(crate) const IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Mouse button that drives a drag session.
 ///
@@ -67,6 +79,52 @@ pub(crate) enum DragKind {
 pub(crate) struct MinSize {
   pub width: i32,
   pub height: i32,
+}
+
+/// Size of the rectangle, centered on the press point, that the cursor
+/// must leave before a press turns into a drag (`SM_CXDRAG` and
+/// `SM_CYDRAG` on Windows).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DragThreshold {
+  pub width: i32,
+  pub height: i32,
+}
+
+/// Modifier keys held at the time of a press.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ModifierKeys {
+  pub alt: bool,
+  pub ctrl: bool,
+  pub win: bool,
+}
+
+/// Gets whether the held keys activate a grab with the given modifier.
+///
+/// Ctrl+Alt never activates an Alt grab: `AltGr` (right Alt on many
+/// international layouts) is reported as Ctrl+Alt, and is used to type
+/// characters rather than as a modifier.
+pub(crate) fn is_grab_modifier_active(
+  modifier: DragModifier,
+  keys: ModifierKeys,
+) -> bool {
+  match modifier {
+    DragModifier::Alt => keys.alt && !keys.ctrl,
+    DragModifier::Win => keys.win,
+  }
+}
+
+/// Gets whether the cursor left the drag rectangle around the press
+/// point, i.e. whether a press is a drag rather than a click.
+pub(crate) fn is_past_drag_threshold(
+  grab_point: &Point,
+  cursor: &Point,
+  threshold: DragThreshold,
+) -> bool {
+  let delta_x = (i64::from(cursor.x) - i64::from(grab_point.x)).abs();
+  let delta_y = (i64::from(cursor.y) - i64::from(grab_point.y)).abs();
+
+  delta_x * 2 > i64::from(threshold.width)
+    || delta_y * 2 > i64::from(threshold.height)
 }
 
 /// One third of a window along a single axis.
@@ -210,6 +268,27 @@ pub(crate) fn resized_rect(
   rect
 }
 
+/// Gets whether a posted (asynchronous) window update can be considered
+/// done: the window left the rect it had before the update (it may have
+/// adjusted the requested rect, e.g. snapping to a character grid), it
+/// reached the requested rect, it's gone (`current` is `None`), or the
+/// update timed out (e.g. the window is hung).
+pub(crate) fn is_update_settled(
+  before: &Rect,
+  target: &Rect,
+  current: Option<&Rect>,
+  elapsed: Duration,
+) -> bool {
+  match current {
+    None => true,
+    Some(current) => {
+      current != before
+        || current == target
+        || elapsed >= IN_FLIGHT_TIMEOUT
+    }
+  }
+}
+
 /// Parameters for starting a drag session.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionStart {
@@ -230,6 +309,12 @@ pub(crate) struct SessionStart {
 
   /// Minimum window size while resizing.
   pub min_size: MinSize,
+
+  /// Movement needed before the press becomes a drag.
+  pub drag_threshold: DragThreshold,
+
+  /// Time of the press.
+  pub started_at: Instant,
 }
 
 /// An in-progress drag session.
@@ -241,11 +326,17 @@ struct DragSession {
   /// Session parameters.
   start: SessionStart,
 
-  /// Whether the driving button has been observed physically down
-  /// during the session. Lost button releases are only detected after
-  /// this, so a platform that doesn't report swallowed presses can't
-  /// end the session prematurely.
+  /// Whether the cursor left the drag threshold, i.e. the WM was told
+  /// about the drag (`Start` was emitted). Until then, the press is
+  /// still a potential click.
+  has_begun: bool,
+
+  /// Whether the driving button has been observed physically down.
   button_seen_down: bool,
+
+  /// Whether the driving button was observed physically up after the
+  /// grace period (only meaningful while `button_seen_down` is false).
+  seen_up_after_grace: bool,
 
   /// Last rect handed to the mover, to skip redundant updates.
   last_rect: Rect,
@@ -260,13 +351,7 @@ impl DragSession {
       DragKind::Move => {
         moved_rect(&start.initial_rect, &start.grab_point, cursor)
       }
-      DragKind::Resize(edges) => resized_rect(
-        &start.initial_rect,
-        edges,
-        &start.grab_point,
-        cursor,
-        start.min_size,
-      ),
+      DragKind::Resize(edges) => resize_rect_for(start, edges, cursor),
     }
   }
 
@@ -277,12 +362,37 @@ impl DragSession {
       window_id: self.start.window_id,
     }
   }
+
+  /// Builds an `Apply` command for the given rect.
+  fn apply_command(&self, rect: Rect) -> MoverCommand {
+    MoverCommand::Apply {
+      generation: self.generation,
+      window_id: self.start.window_id,
+      rect,
+      kind: self.start.kind,
+    }
+  }
+}
+
+/// Computes the resize rect of a session for the given cursor position.
+fn resize_rect_for(
+  start: &SessionStart,
+  edges: ResizeEdges,
+  cursor: &Point,
+) -> Rect {
+  resized_rect(
+    &start.initial_rect,
+    edges,
+    &start.grab_point,
+    cursor,
+    start.min_size,
+  )
 }
 
 /// Work item for the mover thread. Commands are processed in order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MoverCommand {
-  /// A session started: notify the WM.
+  /// A drag began: notify the WM.
   Start {
     generation: u64,
     window_id: WindowId,
@@ -296,17 +406,93 @@ pub(crate) enum MoverCommand {
     kind: DragKind,
   },
 
-  /// A session ended: notify the WM.
+  /// A drag ended: notify the WM.
   End {
     generation: u64,
     window_id: WindowId,
   },
 }
 
+/// Synthetic input to send so the application still receives a press
+/// that the hook swallowed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Replay {
+  /// Press the button (it's still physically held).
+  Press(DragButton),
+
+  /// Press and release the button.
+  Click(DragButton),
+}
+
+/// Result of feeding one input to the `SessionTracker`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TrackerOutput {
+  /// Commands for the mover, in order.
+  commands: [Option<MoverCommand>; 3],
+
+  /// Whether the hook must swallow the input.
+  pub swallow: bool,
+
+  /// Input to replay for the application, if any.
+  pub replay: Option<Replay>,
+}
+
+impl TrackerOutput {
+  /// Appends a command.
+  fn push(&mut self, command: MoverCommand) {
+    if let Some(slot) =
+      self.commands.iter_mut().find(|slot| slot.is_none())
+    {
+      *slot = Some(command);
+    } else {
+      debug_assert!(false, "Too many mover commands for one input.");
+    }
+  }
+
+  /// Appends the output of another step.
+  fn extend(&mut self, other: TrackerOutput) {
+    for command in other.commands.into_iter().flatten() {
+      self.push(command);
+    }
+
+    self.swallow |= other.swallow;
+    self.replay = self.replay.or(other.replay);
+  }
+
+  /// Takes the commands, in order.
+  pub fn take_commands(&mut self) -> impl Iterator<Item = MoverCommand> {
+    std::mem::take(&mut self.commands).into_iter().flatten()
+  }
+
+  /// Gets the commands, in order.
+  #[cfg(test)]
+  fn commands(&self) -> Vec<MoverCommand> {
+    self.commands.iter().flatten().cloned().collect()
+  }
+}
+
+/// Physical state sampled during a mouse move.
+#[derive(Clone, Debug)]
+pub(crate) struct MoveInput {
+  /// Cursor position.
+  pub cursor: Point,
+
+  /// Whether the driving button is physically down.
+  pub is_button_down: bool,
+
+  /// Whether Esc is down.
+  pub is_escape_down: bool,
+
+  /// Time of the move.
+  pub now: Instant,
+}
+
 /// Tracks the drag session lifecycle from raw mouse input.
 ///
-/// Every exit path of a session yields exactly one `MoverCommand::End`,
-/// so the WM always sees a matching `Ended` for each `Started`.
+/// A press with the modifier held starts a session, but the WM only
+/// hears about it (`Start`) once the cursor leaves the drag threshold.
+/// A press released before that is a click and is replayed to the
+/// application. Every `Start` is followed by exactly one `End`.
 #[derive(Debug, Default)]
 pub(crate) struct SessionTracker {
   /// The in-progress session, if any.
@@ -318,6 +504,13 @@ pub(crate) struct SessionTracker {
   /// Per-button flag for a release that must be swallowed, because the
   /// matching press was swallowed by a session that has since ended.
   swallow_up: [bool; 2],
+
+  /// Whether the physical button state reflects presses swallowed by
+  /// the hook, learned from completed sessions. `None` until known.
+  ///
+  /// The lost-release fallback relies on it: if swallowed presses
+  /// weren't reflected, every drag would look released.
+  is_button_state_reliable: Option<bool>,
 }
 
 impl SessionTracker {
@@ -331,42 +524,93 @@ impl SessionTracker {
     self.active.as_ref().map(|session| session.start.button)
   }
 
-  /// Starts a new session, ending any in-progress one first.
-  ///
-  /// Returns the `End` command for the replaced session (if any), then
-  /// the `Start` command for the new one.
-  pub fn start(
-    &mut self,
-    start: SessionStart,
-  ) -> (Option<MoverCommand>, MoverCommand) {
-    let ended = self.end_active();
+  /// Starts a new session for a swallowed press, ending any in-progress
+  /// one first.
+  pub fn start(&mut self, start: SessionStart) -> TrackerOutput {
+    let mut output = self.interrupt();
 
     self.last_generation += 1;
     self.swallow_up[start.button.index()] = false;
-
-    let command = MoverCommand::Start {
-      generation: self.last_generation,
-      window_id: start.window_id,
-    };
 
     self.active = Some(DragSession {
       generation: self.last_generation,
       last_rect: start.initial_rect.clone(),
       start,
+      has_begun: false,
       button_seen_down: false,
+      seen_up_after_grace: false,
     });
 
-    (ended, command)
+    output.swallow = true;
+    output
   }
 
-  /// Ends the in-progress session (e.g. when the hook is disabled).
+  /// Ends the in-progress session while its button is still held (e.g.
+  /// the hook is being disabled).
   ///
-  /// The driving button is presumed still held, so its release will be
-  /// swallowed to pair with the swallowed press.
-  pub fn end_active(&mut self) -> Option<MoverCommand> {
-    let session = self.active.take()?;
-    self.swallow_up[session.start.button.index()] = true;
-    Some(session.end_command())
+  /// A drag that began ends, and the button's release will be swallowed
+  /// to pair with the swallowed press. A press that hadn't turned into a
+  /// drag is replayed, so the application gets the press and the real
+  /// release.
+  pub fn interrupt(&mut self) -> TrackerOutput {
+    let mut output = TrackerOutput::default();
+
+    let Some(session) = self.active.take() else {
+      return output;
+    };
+
+    if session.has_begun {
+      output.push(session.end_command());
+      self.swallow_up[session.start.button.index()] = true;
+    } else {
+      output.replay = Some(Replay::Press(session.start.button));
+    }
+
+    output
+  }
+
+  /// Ends the session with the given generation after the window
+  /// refused to be moved (e.g. it belongs to an elevated process).
+  ///
+  /// The press is replayed so the application still gets it, and the
+  /// real release passes through.
+  pub fn abort(&mut self, generation: u64) -> TrackerOutput {
+    let mut output = TrackerOutput::default();
+
+    let is_current = self
+      .active
+      .as_ref()
+      .is_some_and(|session| session.generation == generation);
+
+    if !is_current {
+      return output;
+    }
+
+    if let Some(session) = self.active.take() {
+      if session.has_begun {
+        output.push(session.end_command());
+      }
+
+      output.replay = Some(Replay::Press(session.start.button));
+    }
+
+    output
+  }
+
+  /// Ends the in-progress session because its button's release was
+  /// lost. A drag ends; a pending click is replayed as a whole.
+  fn end_lost_release(&mut self) -> TrackerOutput {
+    let mut output = TrackerOutput::default();
+
+    if let Some(session) = self.active.take() {
+      if session.has_begun {
+        output.push(session.end_command());
+      } else {
+        output.replay = Some(Replay::Click(session.start.button));
+      }
+    }
+
+    output
   }
 
   /// Handles any button press. A press while a session is active ends
@@ -377,81 +621,145 @@ impl SessionTracker {
   pub fn on_button_down(
     &mut self,
     button: Option<DragButton>,
-  ) -> Option<MoverCommand> {
-    let ended = self.end_active();
+  ) -> TrackerOutput {
+    let output = if button.is_some() && button == self.active_button() {
+      // A second press of the driving button: its release was lost.
+      self.end_lost_release()
+    } else {
+      self.interrupt()
+    };
 
     // A fresh press means any earlier release of this button is gone;
-    // the release that follows belongs to this new press. This also
-    // covers a second press of the driving button, whose release was
-    // lost.
+    // the release that follows belongs to this new press.
     if let Some(button) = button {
       self.swallow_up[button.index()] = false;
     }
 
-    ended
+    output
   }
 
   /// Handles a button release.
   ///
-  /// Returns the `End` command (if the release ends the session) and
-  /// whether the release must be swallowed.
-  pub fn on_button_up(
-    &mut self,
-    button: DragButton,
-  ) -> (Option<MoverCommand>, bool) {
-    let is_driving_button = self
-      .active
-      .as_ref()
-      .is_some_and(|session| session.start.button == button);
+  /// The release of the driving button ends the session: a drag ends,
+  /// and a press that never left the drag threshold is replayed as a
+  /// click. Either way, the release itself is swallowed.
+  pub fn on_button_up(&mut self, button: DragButton) -> TrackerOutput {
+    let mut output = TrackerOutput::default();
 
-    if is_driving_button {
-      let ended = self.end_active();
-      self.swallow_up[button.index()] = false;
-      return (ended, true);
+    let is_driving_button = self.active_button() == Some(button);
+
+    if !is_driving_button {
+      output.swallow =
+        std::mem::take(&mut self.swallow_up[button.index()]);
+      return output;
     }
 
-    let swallow = std::mem::take(&mut self.swallow_up[button.index()]);
-    (None, swallow)
+    if let Some(session) = self.active.take() {
+      self.learn_button_state(&session);
+
+      if session.has_begun {
+        output.push(session.end_command());
+      } else {
+        output.replay = Some(Replay::Click(button));
+      }
+    }
+
+    self.swallow_up[button.index()] = false;
+    output.swallow = true;
+    output
+  }
+
+  /// Records whether the physical button state reflected the swallowed
+  /// press of a session that ended with a normal release.
+  fn learn_button_state(&mut self, session: &DragSession) {
+    if session.button_seen_down {
+      self.is_button_state_reliable = Some(true);
+    } else if session.seen_up_after_grace {
+      self.is_button_state_reliable = Some(false);
+    }
   }
 
   /// Handles a cursor move.
   ///
-  /// `is_button_down` is the physical state of the driving button. Once
-  /// it has been seen down, seeing it up means its release was lost
-  /// (e.g. consumed by another hook or a secure desktop), and the
-  /// session ends.
-  ///
-  /// Returns an `Apply` command with the new window rect, an `End`
-  /// command, or `None` when there is nothing to do.
-  pub fn on_move(
-    &mut self,
-    cursor: &Point,
-    is_button_down: bool,
-  ) -> Option<MoverCommand> {
-    let session = self.active.as_mut()?;
+  /// - Esc cancels the session: a drag snaps back to its initial rect and
+  ///   ends; a pending click is dropped.
+  /// - A physically released driving button means its release was lost
+  ///   (e.g. consumed by a secure desktop or another hook): the session
+  ///   ends. This applies once the button was seen down in this session,
+  ///   or, when the button state is known to reflect swallowed presses,
+  ///   from `LOST_RELEASE_GRACE` after the press.
+  /// - Otherwise, once the cursor leaves the drag threshold, the drag
+  ///   begins and the window follows the cursor.
+  pub fn on_move(&mut self, input: &MoveInput) -> TrackerOutput {
+    let mut output = TrackerOutput::default();
 
-    if is_button_down {
+    let is_reliable = self.is_button_state_reliable == Some(true);
+
+    let Some(session) = self.active.as_mut() else {
+      return output;
+    };
+
+    if input.is_escape_down {
+      let session = self.active.take();
+
+      if let Some(session) = session {
+        if session.has_begun {
+          output.push(
+            session.apply_command(session.start.initial_rect.clone()),
+          );
+          output.push(session.end_command());
+        }
+
+        // The press was swallowed and is not replayed, so its release
+        // must be swallowed too.
+        self.swallow_up[session.start.button.index()] = true;
+      }
+
+      return output;
+    }
+
+    let is_past_grace = input
+      .now
+      .saturating_duration_since(session.start.started_at)
+      >= LOST_RELEASE_GRACE;
+
+    if input.is_button_down {
       session.button_seen_down = true;
-    } else if session.button_seen_down {
-      // The release was lost, so there is no release left to swallow.
-      let session = self.active.take()?;
-      return Some(session.end_command());
+    } else {
+      if is_past_grace {
+        session.seen_up_after_grace = true;
+      }
+
+      if session.button_seen_down || (is_reliable && is_past_grace) {
+        output.extend(self.end_lost_release());
+        return output;
+      }
     }
 
-    let rect = session.target_rect(cursor);
+    if !session.has_begun {
+      if !is_past_drag_threshold(
+        &session.start.grab_point,
+        &input.cursor,
+        session.start.drag_threshold,
+      ) {
+        return output;
+      }
 
-    if rect == session.last_rect {
-      return None;
+      session.has_begun = true;
+      output.push(MoverCommand::Start {
+        generation: session.generation,
+        window_id: session.start.window_id,
+      });
     }
 
-    session.last_rect = rect.clone();
+    let rect = session.target_rect(&input.cursor);
 
-    Some(MoverCommand::Apply {
-      generation: session.generation,
-      window_id: session.start.window_id,
-      rect,
-      kind: session.start.kind,
-    })
+    if rect != session.last_rect {
+      session.last_rect = rect.clone();
+      output.push(session.apply_command(rect));
+    }
+
+    output
   }
 }
 
@@ -460,8 +768,11 @@ impl SessionTracker {
 ///
 /// Consecutive `Apply` commands of a session are coalesced, so a slow
 /// window receives one current rect whenever it's ready instead of a
-/// backlog of stale ones (which renders as a rubber-band slide). Ending
-/// a session discards its queued `Apply` commands.
+/// backlog of stale ones (which renders as a rubber-band slide). The
+/// last queued `Apply` of a session is kept when it ends, so a final
+/// rect (e.g. the snap-back of a cancelled drag) is still applied;
+/// `Apply` commands that arrive after the `End` are dropped by
+/// `MoverFilter`.
 #[derive(Debug, Default)]
 pub(crate) struct MoverQueue {
   commands: VecDeque<MoverCommand>,
@@ -470,28 +781,16 @@ pub(crate) struct MoverQueue {
 impl MoverQueue {
   /// Adds a command to the queue.
   pub fn push(&mut self, command: MoverCommand) {
-    match &command {
-      MoverCommand::Apply { generation, .. } => {
-        if let Some(MoverCommand::Apply {
-          generation: last_generation,
-          ..
-        }) = self.commands.back()
-        {
-          if last_generation == generation {
-            self.commands.pop_back();
-          }
+    if let MoverCommand::Apply { generation, .. } = &command {
+      if let Some(MoverCommand::Apply {
+        generation: last_generation,
+        ..
+      }) = self.commands.back()
+      {
+        if last_generation == generation {
+          self.commands.pop_back();
         }
       }
-      MoverCommand::End { generation, .. } => {
-        self.commands.retain(|queued| {
-          !matches!(
-            queued,
-            MoverCommand::Apply { generation: queued_generation, .. }
-              if queued_generation == generation
-          )
-        });
-      }
-      MoverCommand::Start { .. } => {}
     }
 
     self.commands.push_back(command);
@@ -502,7 +801,13 @@ impl MoverQueue {
     self.commands.pop_front()
   }
 
+  /// Gets the oldest command without removing it.
+  pub fn front(&self) -> Option<&MoverCommand> {
+    self.commands.front()
+  }
+
   /// Gets whether the queue is empty.
+  #[cfg(test)]
   pub fn is_empty(&self) -> bool {
     self.commands.is_empty()
   }
@@ -571,8 +876,19 @@ mod tests {
     height: 40,
   };
 
-  /// Session parameters for window 42, grabbed at (150, 150).
-  fn session_start(button: DragButton, kind: DragKind) -> SessionStart {
+  /// Drag threshold used throughout the tests (moves of more than 2 px
+  /// start a drag).
+  const THRESHOLD: DragThreshold = DragThreshold {
+    width: 4,
+    height: 4,
+  };
+
+  /// Session parameters for window 42, grabbed at (150, 150) at `t0`.
+  fn session_start(
+    button: DragButton,
+    kind: DragKind,
+    t0: Instant,
+  ) -> SessionStart {
     SessionStart {
       window_id: WindowId(42),
       button,
@@ -580,6 +896,50 @@ mod tests {
       initial_rect: window_rect(),
       grab_point: point(150, 150),
       min_size: MIN,
+      drag_threshold: THRESHOLD,
+      started_at: t0,
+    }
+  }
+
+  /// Builds a move input `ms` milliseconds after `t0`.
+  fn mv(
+    x: i32,
+    y: i32,
+    is_button_down: bool,
+    t0: Instant,
+    ms: u64,
+  ) -> MoveInput {
+    MoveInput {
+      cursor: point(x, y),
+      is_button_down,
+      is_escape_down: false,
+      now: t0 + Duration::from_millis(ms),
+    }
+  }
+
+  /// `Start` command of session `generation` on window 42.
+  fn start_cmd(generation: u64) -> MoverCommand {
+    MoverCommand::Start {
+      generation,
+      window_id: WindowId(42),
+    }
+  }
+
+  /// `End` command of session `generation` on window 42.
+  fn end_cmd(generation: u64) -> MoverCommand {
+    MoverCommand::End {
+      generation,
+      window_id: WindowId(42),
+    }
+  }
+
+  /// Builds a move `Apply` command for window 42.
+  fn apply(generation: u64, x: i32) -> MoverCommand {
+    MoverCommand::Apply {
+      generation,
+      window_id: WindowId(42),
+      rect: Rect::from_xy(x, 0, 10, 10),
+      kind: DragKind::Move,
     }
   }
 
@@ -840,242 +1200,448 @@ mod tests {
   }
 
   #[test]
-  fn session_start_move_and_release() {
-    let mut tracker = SessionTracker::default();
+  fn altgr_does_not_activate_alt_grab() {
+    let alt = ModifierKeys {
+      alt: true,
+      ..ModifierKeys::default()
+    };
+    let altgr = ModifierKeys {
+      alt: true,
+      ctrl: true,
+      win: false,
+    };
+    let win = ModifierKeys {
+      win: true,
+      ..ModifierKeys::default()
+    };
 
-    let (ended, started) =
-      tracker.start(session_start(DragButton::Left, DragKind::Move));
-    assert_eq!(ended, None);
-    assert_eq!(
-      started,
-      MoverCommand::Start {
-        generation: 1,
-        window_id: WindowId(42)
-      }
-    );
-    assert!(tracker.is_active());
-    assert_eq!(tracker.active_button(), Some(DragButton::Left));
+    assert!(is_grab_modifier_active(DragModifier::Alt, alt));
+    assert!(!is_grab_modifier_active(DragModifier::Alt, altgr));
+    assert!(!is_grab_modifier_active(DragModifier::Alt, win));
+    assert!(!is_grab_modifier_active(
+      DragModifier::Alt,
+      ModifierKeys::default()
+    ));
 
-    assert_eq!(
-      tracker.on_move(&point(160, 170), true),
-      Some(MoverCommand::Apply {
-        generation: 1,
-        window_id: WindowId(42),
-        rect: Rect::from_xy(110, 120, 300, 300),
-        kind: DragKind::Move,
-      })
-    );
-
-    // Same position again: nothing to apply.
-    assert_eq!(tracker.on_move(&point(160, 170), true), None);
-
-    // A release of the other button is not swallowed and doesn't end
-    // the session.
-    assert_eq!(tracker.on_button_up(DragButton::Right), (None, false));
-    assert!(tracker.is_active());
-
-    assert_eq!(
-      tracker.on_button_up(DragButton::Left),
-      (
-        Some(MoverCommand::End {
-          generation: 1,
-          window_id: WindowId(42)
-        }),
-        true
-      )
-    );
-    assert!(!tracker.is_active());
-
-    // A later, unrelated release passes through.
-    assert_eq!(tracker.on_button_up(DragButton::Left), (None, false));
+    assert!(is_grab_modifier_active(DragModifier::Win, win));
+    assert!(is_grab_modifier_active(
+      DragModifier::Win,
+      ModifierKeys { ctrl: true, ..win }
+    ));
+    assert!(!is_grab_modifier_active(DragModifier::Win, alt));
   }
 
   #[test]
-  fn session_resize_applies_resized_rect() {
+  fn drag_threshold_decision() {
+    let grab = point(100, 100);
+
+    // Within the 4x4 rectangle centered on the press: still a click.
+    assert!(!is_past_drag_threshold(&grab, &point(100, 100), THRESHOLD));
+    assert!(!is_past_drag_threshold(&grab, &point(102, 98), THRESHOLD));
+
+    // Outside on either axis: a drag.
+    assert!(is_past_drag_threshold(&grab, &point(103, 100), THRESHOLD));
+    assert!(is_past_drag_threshold(&grab, &point(100, 97), THRESHOLD));
+
+    // Odd sizes: 5 px wide means more than 2.5 px away.
+    let odd = DragThreshold {
+      width: 5,
+      height: 5,
+    };
+    assert!(!is_past_drag_threshold(&grab, &point(102, 100), odd));
+    assert!(is_past_drag_threshold(&grab, &point(103, 100), odd));
+  }
+
+  #[test]
+  fn update_settles_when_moved_reached_gone_or_timed_out() {
+    let before = Rect::from_xy(0, 0, 10, 10);
+    let target = Rect::from_xy(5, 0, 10, 10);
+    let short = Duration::from_millis(1);
+
+    // Not yet applied.
+    assert!(!is_update_settled(&before, &target, Some(&before), short));
+
+    // Applied exactly, or adjusted by the window.
+    assert!(is_update_settled(&before, &target, Some(&target), short));
+    assert!(is_update_settled(
+      &before,
+      &target,
+      Some(&Rect::from_xy(4, 0, 10, 10)),
+      short
+    ));
+
+    // Window gone, or hung for too long.
+    assert!(is_update_settled(&before, &target, None, short));
+    assert!(is_update_settled(
+      &before,
+      &target,
+      Some(&before),
+      IN_FLIGHT_TIMEOUT
+    ));
+  }
+
+  #[test]
+  fn drag_begins_past_threshold_and_ends_on_release() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+
+    let output =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+    assert!(output.swallow);
+    assert_eq!(output.commands(), Vec::new());
+    assert!(tracker.is_active());
+    assert_eq!(tracker.active_button(), Some(DragButton::Left));
+
+    // Jitter within the threshold: nothing happens yet.
+    assert_eq!(
+      tracker.on_move(&mv(151, 151, true, t0, 5)),
+      TrackerOutput::default()
+    );
+
+    // Past the threshold: the drag begins and the window follows.
+    let output = tracker.on_move(&mv(160, 170, true, t0, 10));
+    assert_eq!(
+      output.commands(),
+      vec![
+        start_cmd(1),
+        MoverCommand::Apply {
+          generation: 1,
+          window_id: WindowId(42),
+          rect: Rect::from_xy(110, 120, 300, 300),
+          kind: DragKind::Move,
+        }
+      ]
+    );
+
+    // Same position again: nothing to apply.
+    assert_eq!(
+      tracker.on_move(&mv(160, 170, true, t0, 15)).commands(),
+      Vec::new()
+    );
+
+    // A release of the other button is not swallowed and doesn't end
+    // the session.
+    assert_eq!(
+      tracker.on_button_up(DragButton::Right),
+      TrackerOutput::default()
+    );
+    assert!(tracker.is_active());
+
+    let output = tracker.on_button_up(DragButton::Left);
+    assert_eq!(output.commands(), vec![end_cmd(1)]);
+    assert!(output.swallow);
+    assert_eq!(output.replay, None);
+    assert!(!tracker.is_active());
+
+    // A later, unrelated release passes through.
+    assert!(!tracker.on_button_up(DragButton::Left).swallow);
+  }
+
+  #[test]
+  fn release_within_threshold_replays_click() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+    let _ =
+      tracker.start(session_start(DragButton::Right, DragKind::Move, t0));
+
+    let _ = tracker.on_move(&mv(152, 149, true, t0, 5));
+
+    let output = tracker.on_button_up(DragButton::Right);
+    assert_eq!(output.commands(), Vec::new(), "the WM never hears of it");
+    assert!(output.swallow);
+    assert_eq!(output.replay, Some(Replay::Click(DragButton::Right)));
+  }
+
+  #[test]
+  fn resize_session_applies_resized_rect() {
+    let t0 = Instant::now();
     let mut tracker = SessionTracker::default();
     let resize = DragKind::Resize(edges(
       Some(HorizontalEdge::Right),
       Some(VerticalEdge::Bottom),
     ));
 
-    let _ = tracker.start(session_start(DragButton::Right, resize));
+    let _ = tracker.start(session_start(DragButton::Right, resize, t0));
 
+    let output = tracker.on_move(&mv(170, 160, true, t0, 5));
     assert_eq!(
-      tracker.on_move(&point(170, 160), true),
-      Some(MoverCommand::Apply {
-        generation: 1,
-        window_id: WindowId(42),
-        rect: Rect::from_ltrb(100, 100, 420, 410),
-        kind: resize,
-      })
+      output.commands(),
+      vec![
+        start_cmd(1),
+        MoverCommand::Apply {
+          generation: 1,
+          window_id: WindowId(42),
+          rect: Rect::from_ltrb(100, 100, 420, 410),
+          kind: resize,
+        }
+      ]
     );
 
-    assert!(
-      tracker.on_button_up(DragButton::Right).1,
-      "the right-button release must be swallowed (no context menu)"
-    );
+    let output = tracker.on_button_up(DragButton::Right);
+    assert!(output.swallow, "no context menu after a resize");
+    assert_eq!(output.replay, None);
   }
 
   #[test]
-  fn session_ends_when_button_is_lost() {
-    let mut tracker = SessionTracker::default();
-    let _ = tracker.start(session_start(DragButton::Left, DragKind::Move));
-
-    // Button not yet observed down: keep going (state not trusted yet).
-    assert!(matches!(
-      tracker.on_move(&point(151, 150), false),
-      Some(MoverCommand::Apply { .. })
-    ));
-    assert!(tracker.is_active());
-
-    assert!(matches!(
-      tracker.on_move(&point(152, 150), true),
-      Some(MoverCommand::Apply { .. })
-    ));
-
-    // Button observed up after being down: the release was lost.
-    assert_eq!(
-      tracker.on_move(&point(153, 150), false),
-      Some(MoverCommand::End {
-        generation: 1,
-        window_id: WindowId(42)
-      })
-    );
-    assert!(!tracker.is_active());
-
-    // Late moves after the end are ignored.
-    assert_eq!(tracker.on_move(&point(200, 200), true), None);
-
-    // The lost release must not swallow the next real release.
-    assert_eq!(tracker.on_button_up(DragButton::Left), (None, false));
-  }
-
-  #[test]
-  fn second_button_down_ends_session() {
-    let mut tracker = SessionTracker::default();
-    let _ = tracker.start(session_start(DragButton::Left, DragKind::Move));
-
-    // A right press mid-drag ends the session.
-    assert_eq!(
-      tracker.on_button_down(Some(DragButton::Right)),
-      Some(MoverCommand::End {
-        generation: 1,
-        window_id: WindowId(42)
-      })
-    );
-    assert!(!tracker.is_active());
-
-    // The right release passes through (its press was not swallowed).
-    assert_eq!(tracker.on_button_up(DragButton::Right), (None, false));
-
-    // The left release is swallowed to pair with the swallowed press.
-    assert_eq!(tracker.on_button_up(DragButton::Left), (None, true));
-    assert_eq!(tracker.on_button_up(DragButton::Left), (None, false));
-  }
-
-  #[test]
-  fn repeated_press_of_driving_button_does_not_swallow_later_release() {
-    let mut tracker = SessionTracker::default();
-    let _ = tracker.start(session_start(DragButton::Left, DragKind::Move));
-
-    // Left pressed again without a release (the release was lost).
-    assert!(tracker.on_button_down(Some(DragButton::Left)).is_some());
-
-    // The release that follows belongs to the new press, which the
-    // application saw.
-    assert_eq!(tracker.on_button_up(DragButton::Left), (None, false));
-  }
-
-  #[test]
-  fn other_button_press_ends_session() {
+  fn button_seen_down_then_up_ends_session() {
+    let t0 = Instant::now();
     let mut tracker = SessionTracker::default();
     let _ =
-      tracker.start(session_start(DragButton::Right, DragKind::Move));
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+
+    let _ = tracker.on_move(&mv(160, 150, true, t0, 5));
+
+    // Up right away (before the grace period), after being seen down.
+    let output = tracker.on_move(&mv(161, 150, false, t0, 10));
+    assert_eq!(output.commands(), vec![end_cmd(1)]);
+    assert!(!tracker.is_active());
+
+    // Late moves are ignored, and the lost release must not swallow the
+    // next real release.
+    assert_eq!(
+      tracker.on_move(&mv(200, 200, true, t0, 20)),
+      TrackerOutput::default()
+    );
+    assert!(!tracker.on_button_up(DragButton::Left).swallow);
+  }
+
+  #[test]
+  fn lost_release_uses_grace_once_button_state_is_reliable() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+
+    // First session teaches the tracker that the button state reflects
+    // swallowed presses.
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+    let _ = tracker.on_move(&mv(150, 150, true, t0, 5));
+    let _ = tracker.on_button_up(DragButton::Left);
+
+    // Second session: no move ever sees the button down (e.g. the
+    // release was lost right after the press).
+    let t1 = t0 + Duration::from_secs(1);
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t1));
+
+    // Inside the grace period an "up" reading is not trusted yet...
+    let output = tracker.on_move(&mv(170, 150, false, t1, 50));
+    assert!(tracker.is_active());
+    assert_eq!(output.commands().first(), Some(&start_cmd(2)));
+
+    // ...after it, the drag ends.
+    let output = tracker.on_move(&mv(171, 150, false, t1, 200));
+    assert!(!tracker.is_active());
+    assert_eq!(output.commands(), vec![end_cmd(2)]);
+
+    // Same for a press that never became a drag: replayed as a click.
+    let t2 = t1 + Duration::from_secs(1);
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t2));
+    let output = tracker.on_move(&mv(150, 150, false, t2, 200));
+    assert!(!tracker.is_active());
+    assert_eq!(output.replay, Some(Replay::Click(DragButton::Left)));
+  }
+
+  #[test]
+  fn lost_release_fallback_is_off_when_button_state_is_unreliable() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+
+    // A normal session where the button never read as down: swallowed
+    // presses aren't reflected on this system.
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+    let _ = tracker.on_move(&mv(170, 150, false, t0, 300));
+    let _ = tracker.on_button_up(DragButton::Left);
+
+    // Later sessions are not ended by "up" readings.
+    let t1 = t0 + Duration::from_secs(1);
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t1));
+    let _ = tracker.on_move(&mv(170, 150, false, t1, 500));
+    assert!(tracker.is_active());
+  }
+
+  #[test]
+  fn escape_cancels_drag_and_restores_rect() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+    let _ = tracker.on_move(&mv(170, 150, true, t0, 5));
+
+    let output = tracker.on_move(&MoveInput {
+      is_escape_down: true,
+      ..mv(180, 150, true, t0, 10)
+    });
+
+    assert_eq!(
+      output.commands(),
+      vec![
+        MoverCommand::Apply {
+          generation: 1,
+          window_id: WindowId(42),
+          rect: window_rect(),
+          kind: DragKind::Move,
+        },
+        end_cmd(1)
+      ]
+    );
+    assert!(!tracker.is_active());
+
+    // The still-held button's release is swallowed.
+    assert!(tracker.on_button_up(DragButton::Left).swallow);
+  }
+
+  #[test]
+  fn escape_before_threshold_drops_click() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+
+    let output = tracker.on_move(&MoveInput {
+      is_escape_down: true,
+      ..mv(150, 150, true, t0, 10)
+    });
+
+    assert_eq!(output, TrackerOutput::default());
+    assert!(tracker.on_button_up(DragButton::Left).swallow);
+  }
+
+  #[test]
+  fn other_button_down_ends_drag() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+    let _ = tracker.on_move(&mv(170, 150, true, t0, 5));
+
+    let output = tracker.on_button_down(Some(DragButton::Right));
+    assert_eq!(output.commands(), vec![end_cmd(1)]);
+    assert!(!output.swallow);
+    assert!(!tracker.is_active());
+
+    // The right release passes through; the left one is swallowed to
+    // pair with the swallowed press.
+    assert!(!tracker.on_button_up(DragButton::Right).swallow);
+    assert!(tracker.on_button_up(DragButton::Left).swallow);
+    assert!(!tracker.on_button_up(DragButton::Left).swallow);
+  }
+
+  #[test]
+  fn other_button_down_before_threshold_replays_press() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
 
     // Middle/X buttons aren't drag buttons but still end the session.
-    assert!(tracker.on_button_down(None).is_some());
-    assert!(!tracker.is_active());
-    assert_eq!(tracker.on_button_up(DragButton::Right), (None, true));
+    let output = tracker.on_button_down(None);
+    assert_eq!(output.commands(), Vec::new());
+    assert_eq!(output.replay, Some(Replay::Press(DragButton::Left)));
+
+    // The replayed press pairs with the real release.
+    assert!(!tracker.on_button_up(DragButton::Left).swallow);
+  }
+
+  #[test]
+  fn repeated_press_of_driving_button_ends_session() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+    let _ = tracker.on_move(&mv(170, 150, true, t0, 5));
+
+    // Left pressed again without a release (the release was lost).
+    let output = tracker.on_button_down(Some(DragButton::Left));
+    assert_eq!(output.commands(), vec![end_cmd(1)]);
+
+    // The release that follows belongs to the new press.
+    assert!(!tracker.on_button_up(DragButton::Left).swallow);
   }
 
   #[test]
   fn start_while_active_ends_previous_session() {
+    let t0 = Instant::now();
     let mut tracker = SessionTracker::default();
-    let _ = tracker.start(session_start(DragButton::Left, DragKind::Move));
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+    let _ = tracker.on_move(&mv(170, 150, true, t0, 5));
 
-    let (ended, started) =
-      tracker.start(session_start(DragButton::Right, DragKind::Move));
+    let output =
+      tracker.start(session_start(DragButton::Right, DragKind::Move, t0));
+    assert_eq!(output.commands(), vec![end_cmd(1)]);
+    assert!(output.swallow);
 
-    assert_eq!(
-      ended,
-      Some(MoverCommand::End {
-        generation: 1,
-        window_id: WindowId(42)
-      })
-    );
-    assert_eq!(
-      started,
-      MoverCommand::Start {
-        generation: 2,
-        window_id: WindowId(42)
-      }
-    );
+    // The new session gets the next generation.
+    let output = tracker.on_move(&mv(170, 150, true, t0, 10));
+    assert_eq!(output.commands().first(), Some(&start_cmd(2)));
   }
 
   #[test]
-  fn end_active_is_idempotent() {
+  fn interrupt_is_idempotent() {
+    let t0 = Instant::now();
     let mut tracker = SessionTracker::default();
-    assert_eq!(tracker.end_active(), None);
+    assert_eq!(tracker.interrupt(), TrackerOutput::default());
 
-    let _ = tracker.start(session_start(DragButton::Left, DragKind::Move));
-    assert!(tracker.end_active().is_some());
-    assert_eq!(tracker.end_active(), None);
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+    let _ = tracker.on_move(&mv(170, 150, true, t0, 5));
+    assert_eq!(tracker.interrupt().commands(), vec![end_cmd(1)]);
+    assert_eq!(tracker.interrupt(), TrackerOutput::default());
 
     // The release of the still-held button is swallowed.
-    assert_eq!(tracker.on_button_up(DragButton::Left), (None, true));
+    assert!(tracker.on_button_up(DragButton::Left).swallow);
   }
 
-  /// Builds a move `Apply` command for window 42.
-  fn apply(generation: u64, x: i32) -> MoverCommand {
-    MoverCommand::Apply {
-      generation,
-      window_id: WindowId(42),
-      rect: Rect::from_xy(x, 0, 10, 10),
-      kind: DragKind::Move,
-    }
+  #[test]
+  fn abort_ends_matching_session_and_replays_press() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+    let _ = tracker.on_move(&mv(170, 150, true, t0, 5));
+
+    // A stale generation is ignored.
+    assert_eq!(tracker.abort(7), TrackerOutput::default());
+    assert!(tracker.is_active());
+
+    let output = tracker.abort(1);
+    assert_eq!(output.commands(), vec![end_cmd(1)]);
+    assert_eq!(output.replay, Some(Replay::Press(DragButton::Left)));
+    assert!(!tracker.is_active());
+
+    // The real release reaches the application.
+    assert!(!tracker.on_button_up(DragButton::Left).swallow);
   }
 
   #[test]
   fn queue_coalesces_applies() {
     let mut queue = MoverQueue::default();
-    let start = MoverCommand::Start {
-      generation: 1,
-      window_id: WindowId(42),
-    };
 
-    queue.push(start.clone());
+    queue.push(start_cmd(1));
     queue.push(apply(1, 1));
     queue.push(apply(1, 2));
     queue.push(apply(1, 3));
 
-    assert_eq!(queue.pop(), Some(start));
+    assert_eq!(queue.front(), Some(&start_cmd(1)));
+    assert_eq!(queue.pop(), Some(start_cmd(1)));
     assert_eq!(queue.pop(), Some(apply(1, 3)));
     assert_eq!(queue.pop(), None);
     assert!(queue.is_empty());
   }
 
   #[test]
-  fn queue_end_discards_stale_applies() {
+  fn queue_keeps_final_apply_before_end() {
     let mut queue = MoverQueue::default();
-    let end = MoverCommand::End {
-      generation: 1,
-      window_id: WindowId(42),
-    };
 
     queue.push(apply(1, 1));
-    queue.push(end.clone());
+    queue.push(apply(1, 2));
+    queue.push(end_cmd(1));
 
-    assert_eq!(queue.pop(), Some(end));
+    assert_eq!(queue.pop(), Some(apply(1, 2)));
+    assert_eq!(queue.pop(), Some(end_cmd(1)));
     assert_eq!(queue.pop(), None);
   }
 
@@ -1086,25 +1652,15 @@ mod tests {
     // No session yet.
     assert!(!filter.accept(&apply(1, 0)));
 
-    assert!(filter.accept(&MoverCommand::Start {
-      generation: 1,
-      window_id: WindowId(42)
-    }));
+    assert!(filter.accept(&start_cmd(1)));
     assert!(filter.accept(&apply(1, 0)));
-
-    assert!(filter.accept(&MoverCommand::End {
-      generation: 1,
-      window_id: WindowId(42)
-    }));
+    assert!(filter.accept(&end_cmd(1)));
 
     // A late update for the ended session is dropped.
     assert!(!filter.accept(&apply(1, 1)));
 
     // Updates of an old session are dropped once a newer one starts.
-    assert!(filter.accept(&MoverCommand::Start {
-      generation: 2,
-      window_id: WindowId(42)
-    }));
+    assert!(filter.accept(&start_cmd(2)));
     assert!(!filter.accept(&apply(1, 2)));
     assert!(filter.accept(&apply(2, 2)));
   }
