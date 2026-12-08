@@ -3,8 +3,12 @@ use tracing::{info, warn};
 use wm_common::WindowState;
 
 use crate::{
-  commands::container::{
-    move_container_within_tree, replace_container, resize_tiling_container,
+  commands::{
+    container::{
+      move_container_within_tree, replace_container,
+      resize_tiling_container,
+    },
+    scratchpad::release_scratchpad,
   },
   models::{Container, InsertionTarget, WindowContainer},
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
@@ -28,6 +32,16 @@ pub fn update_window_state(
   }
 
   info!("Updating window state: {:?}.", target_state);
+
+  // Tiling, maximizing or fullscreening a scratchpad window turns it back
+  // into a normal window. Scratchpads themselves only ever make their
+  // windows floating.
+  if matches!(
+    target_state,
+    WindowState::Tiling | WindowState::Fullscreen(_)
+  ) {
+    release_scratchpad(window.id(), state, config);
+  }
 
   match target_state {
     WindowState::Tiling => set_tiling(&window, state, config),
