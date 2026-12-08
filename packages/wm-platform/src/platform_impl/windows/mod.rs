@@ -4,6 +4,7 @@ mod display_listener;
 mod event_loop;
 mod keyboard_hook;
 mod mouse_drag_hook;
+mod mouse_drag_session;
 mod mouse_listener;
 mod native_window;
 mod single_instance;

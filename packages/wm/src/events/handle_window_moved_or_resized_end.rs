@@ -117,10 +117,8 @@ pub fn handle_window_moved_or_resized_end(
         // may have replaced the container instance, so clear it on
         // whichever container now represents the window.
         window.set_active_drag(None);
-        if let Some(live_container) = state.container_by_id(window.id())
-        {
-          if let Ok(live_window) = live_container.as_window_container()
-          {
+        if let Some(live_container) = state.container_by_id(window.id()) {
+          if let Ok(live_window) = live_container.as_window_container() {
             live_window.set_active_drag(None);
           }
         }

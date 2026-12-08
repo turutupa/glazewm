@@ -28,13 +28,13 @@ use wm_platform::DispatcherExtMacOs;
 use wm_platform::{
   Dispatcher, DisplayListener, DragModifier, EventLoop,
   KeybindingListener, MouseDragEvent, MouseDragHook, MouseEventKind,
-  MouseListener,
-  PlatformEvent, SingleInstance, WindowListener,
+  MouseListener, PlatformEvent, SingleInstance, WindowEvent,
+  WindowEventNotification, WindowListener,
 };
 
 use crate::{
-  ipc_server::IpcServer, sys_tray::SystemTray,
-  traits::WindowGetters, user_config::UserConfig, wm::WindowManager,
+  ipc_server::IpcServer, sys_tray::SystemTray, traits::WindowGetters,
+  user_config::UserConfig, wm::WindowManager,
 };
 
 /// Maps the config-level grab-and-move modifier to its platform
@@ -182,7 +182,7 @@ async fn start_wm(
   )?;
 
   let mut mouse_drag_hook = MouseDragHook::new(
-    &drag_modifier(&config.value.general.grab_and_move.modifier),
+    drag_modifier(&config.value.general.grab_and_move.modifier),
     config.value.general.grab_and_move.enabled,
     dispatcher,
   )?;
@@ -238,10 +238,19 @@ async fn start_wm(
           .find(|window| window.native().id() == window_id)
           .map(|window| window.native().clone());
 
+        // Feed the drag through the same path as a native interactive
+        // move/resize, so `active_drag` and tiling reflow behave
+        // identically to a title-bar or border drag.
         match native_window {
-          Some(native_window) => {
-            wm.process_window_drag(&native_window, is_start, &mut config)
-          }
+          Some(native_window) => wm.process_event(
+            PlatformEvent::Window(WindowEvent::MovedOrResized {
+              window: native_window,
+              is_interactive_start: is_start,
+              is_interactive_end: !is_start,
+              notification: WindowEventNotification(None),
+            }),
+            &mut config,
+          ),
           None => Ok(()),
         }
       },
@@ -329,9 +338,8 @@ async fn start_wm(
           )?;
 
           let grab_and_move = &config.value.general.grab_and_move;
-          mouse_drag_hook.set_modifier(
-            &drag_modifier(&grab_and_move.modifier),
-          );
+          mouse_drag_hook
+            .set_modifier(drag_modifier(&grab_and_move.modifier));
           mouse_drag_hook.set_enabled(
             !wm.state.is_paused && grab_and_move.enabled,
           );

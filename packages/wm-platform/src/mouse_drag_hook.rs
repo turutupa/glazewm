@@ -5,7 +5,10 @@ use crate::{platform_impl, Dispatcher, WindowId};
 /// Modifier key that activates a grab-and-move drag.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DragModifier {
+  /// Either Alt key.
   Alt,
+
+  /// Either Windows key.
   Win,
 }
 
@@ -15,8 +18,10 @@ pub enum MouseDragEvent {
   /// A drag session started on the given window.
   Started { window_id: WindowId },
 
-  /// The drag session on the given window ended (button released, or
-  /// the hook was disabled mid-drag).
+  /// The drag session on the given window ended (button released,
+  /// release lost, another button pressed, or the hook was disabled
+  /// mid-drag). Every `Started` is followed by exactly one `Ended`, and
+  /// the window is no longer moved after it.
   Ended { window_id: WindowId },
 }
 
@@ -46,8 +51,11 @@ pub struct MouseDragHook {
 
 impl MouseDragHook {
   /// Creates a new [`MouseDragHook`].
+  ///
+  /// Returns an error if a mouse drag hook is already registered on the
+  /// dispatcher's thread, or if the hook can't be installed.
   pub fn new(
-    modifier: &DragModifier,
+    modifier: DragModifier,
     enabled: bool,
     dispatcher: &Dispatcher,
   ) -> crate::Result<Self> {
@@ -73,7 +81,7 @@ impl MouseDragHook {
   }
 
   /// Updates the modifier key that activates a drag.
-  pub fn set_modifier(&self, modifier: &DragModifier) {
+  pub fn set_modifier(&self, modifier: DragModifier) {
     self.inner.set_modifier(modifier);
   }
 
@@ -82,7 +90,7 @@ impl MouseDragHook {
     self.inner.update_managed_windows(handles);
   }
 
-  /// Terminates the hook.
+  /// Terminates the hook. Idempotent.
   pub fn terminate(&mut self) -> crate::Result<()> {
     self.inner.terminate()
   }
