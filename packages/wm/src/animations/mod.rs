@@ -30,7 +30,8 @@ fn interpolate_f32(from: f32, to: f32, eased: f32) -> f32 {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn interpolate_i32(from: i32, to: i32, eased: f32) -> i32 {
   #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-  let value = interpolate_f32(from as f32, to as f32, eased).round() as i32;
+  let value =
+    interpolate_f32(from as f32, to as f32, eased).round() as i32;
   value
 }
 
@@ -98,7 +99,10 @@ mod tests {
 
     let animations = config.animations;
     assert!(animations.window_move.enabled);
-    assert_eq!(animations.window_move.easing, AnimationEasing::EaseOutBack);
+    assert_eq!(
+      animations.window_move.easing,
+      AnimationEasing::EaseOutBack
+    );
     // Unset fields keep their defaults.
     assert_eq!(animations.window_move.duration_ms, 150);
     assert_eq!(

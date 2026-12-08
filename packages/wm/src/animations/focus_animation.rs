@@ -78,9 +78,9 @@ pub fn focus_animation(
         .as_ref()
         .map_or(Ok(()), |glow| glow.draw(&frame_native, eased));
 
-      // A single effect can fail without the window being gone (e.g. border
-      // colors are unsupported on Windows 10), in which case the other
-      // effect keeps animating.
+      // A single effect can fail without the window being gone (e.g.
+      // border colors are unsupported on Windows 10), in which case the
+      // other effect keeps animating.
       if let Err(err) = fade_res.and(glow_res) {
         if !frame_native.is_valid() {
           return Err(err);

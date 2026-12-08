@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 
 /// Easing curve that maps the linear progress of an animation to how far
 /// along the animated value is.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(
+  Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AnimationEasing {
   /// Constant speed.

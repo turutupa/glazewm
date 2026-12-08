@@ -100,7 +100,9 @@ impl WindowAnimations {
     steps: AnimationSteps,
   ) {
     self.cancel(window_id, kind);
-    self.running.retain(|_, animation| !animation.handle.is_finished());
+    self
+      .running
+      .retain(|_, animation| !animation.handle.is_finished());
 
     let steps: SharedSteps = Arc::new(Mutex::new(Some(steps)));
 
@@ -364,7 +366,8 @@ mod tests {
         < 1e-6
     );
     assert!(
-      (super::progress(Duration::from_secs(1), duration) - 1.0).abs() < 1e-6
+      (super::progress(Duration::from_secs(1), duration) - 1.0).abs()
+        < 1e-6
     );
   }
 }

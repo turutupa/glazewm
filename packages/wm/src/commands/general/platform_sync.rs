@@ -61,7 +61,12 @@ pub fn platform_sync(
         .as_ref()
         .is_none_or(|prev_window| prev_window.id() != window.id());
 
-      apply_focused_window_effects(&window, has_focus_changed, state, config);
+      apply_focused_window_effects(
+        &window,
+        has_focus_changed,
+        state,
+        config,
+      );
       state.prev_effects_window = Some(window.clone());
     } else {
       state.prev_effects_window = None;
