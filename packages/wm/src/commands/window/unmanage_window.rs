@@ -22,9 +22,10 @@ pub fn unmanage_window(
   // Get container to switch focus to after the window has been removed.
   let focus_target = state.focus_target_after_removal(&window.clone());
 
-  // Clear insertion target before detaching to drop the Rc reference to
-  // the target container. Without this, the detached window keeps its
-  // insertion target alive, preventing deallocation.
+  // Clear the insertion target, since it's no longer needed. This isn't a
+  // reference cycle (the target container doesn't reference the window),
+  // but it releases the target container right away instead of when the
+  // last reference to the detached window is dropped.
   if let WindowContainer::NonTilingWindow(ref non_tiling) = window {
     non_tiling.set_insertion_target(None);
   }

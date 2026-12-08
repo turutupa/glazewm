@@ -6,12 +6,17 @@ use crate::{
     add_monitor, disconnect_monitor,
     move_bounded_workspaces_to_new_monitor, sort_monitors, update_monitor,
   },
-  models::{Monitor, NativeMonitorProperties},
+  models::{Monitor, MonitorIdentity, NativeMonitorProperties},
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
 };
 
+/// Syncs the WM's monitors with the OS displays.
+///
+/// Updates monitors that still have a display, adds monitors for new
+/// displays (restoring their workspaces if they were disconnected
+/// before), and records and removes monitors whose display is gone.
 pub fn handle_display_settings_changed(
   state: &mut WmState,
   config: &UserConfig,
@@ -52,12 +57,38 @@ pub fn handle_display_settings_changed(
 
   // Pair unmatched displays with unmatched monitors, or add new ones.
   for (display, properties) in unmatched_displays {
-    if pending_monitors.is_empty() {
-      let monitor = add_monitor(display, properties, state)?;
-      new_monitors.push(monitor);
-    } else {
-      let monitor = pending_monitors.remove(0);
-      update_monitor(&monitor, &display, properties, state)?;
+    let identity = MonitorIdentity::from_properties(&properties);
+
+    let pending_ids = pending_monitors
+      .iter()
+      .map(CommonGetters::id)
+      .collect::<Vec<_>>();
+
+    let pending_identities = pending_monitors
+      .iter()
+      .map(|monitor| {
+        MonitorIdentity::from_properties(&monitor.native_properties())
+      })
+      .collect::<Vec<_>>();
+
+    let has_record = state
+      .disconnected_monitors
+      .find(&identity, &state.monitor_identities_except(&pending_ids))
+      .is_some();
+
+    match pair_unmatched_display(
+      &identity,
+      &pending_identities,
+      has_record,
+    ) {
+      DisplayPairing::Reuse(index) => {
+        let monitor = pending_monitors.remove(index);
+        update_monitor(&monitor, &display, properties, state)?;
+      }
+      DisplayPairing::AddNew => {
+        let monitor = add_monitor(display, properties, state)?;
+        new_monitors.push(monitor);
+      }
     }
   }
 
@@ -77,8 +108,16 @@ pub fn handle_display_settings_changed(
   // Sort monitors by position.
   sort_monitors(&state.root_container)?;
 
+  // Windows whose floating placement was restored from a disconnected
+  // monitor record. These shouldn't be re-centered below.
+  let mut restored_window_ids = Vec::new();
+
   for new_monitor in new_monitors {
-    move_bounded_workspaces_to_new_monitor(&new_monitor, state, config)?;
+    restored_window_ids.extend(move_bounded_workspaces_to_new_monitor(
+      &new_monitor,
+      state,
+      config,
+    )?);
   }
 
   for window in state.windows() {
@@ -91,7 +130,9 @@ pub fn handle_display_settings_changed(
     // display dictates the position of 0,0.
     let workspace = window.workspace().context("No workspace.")?;
 
-    let should_recenter = if window.has_custom_floating_placement() {
+    let should_recenter = if restored_window_ids.contains(&window.id()) {
+      false
+    } else if window.has_custom_floating_placement() {
       let workspace_rect = workspace.to_rect()?;
 
       // Keep the placement if it still intersects the workspace, since
@@ -120,6 +161,57 @@ pub fn handle_display_settings_changed(
     .queue_container_to_redraw(state.root_container.clone());
 
   Ok(())
+}
+
+/// How to handle a display that matched none of the existing monitors.
+#[derive(Debug, PartialEq, Eq)]
+enum DisplayPairing {
+  /// Reuse the unmatched monitor at the given index for the display.
+  Reuse(usize),
+
+  /// Add a new monitor for the display.
+  AddNew,
+}
+
+/// Decides whether an unmatched display should take over one of the
+/// unmatched (pending) monitors or be added as a new monitor.
+///
+/// In order of preference:
+/// 1. Reuse a pending monitor with the same hardware ID.
+/// 2. Add a new monitor if the display has a disconnected monitor record,
+///    so its workspaces get restored. The pending monitors are then
+///    recorded and removed in turn, which keeps their workspaces for when
+///    their own displays come back (e.g. after sleep, where the last
+///    monitor is never removed).
+/// 3. Reuse a pending monitor with the same device name.
+/// 4. Reuse the first pending monitor.
+/// 5. Add a new monitor if there are no pending monitors.
+fn pair_unmatched_display(
+  display: &MonitorIdentity,
+  pending_monitors: &[MonitorIdentity],
+  has_record: bool,
+) -> DisplayPairing {
+  if pending_monitors.is_empty() {
+    return DisplayPairing::AddNew;
+  }
+
+  if let Some(index) = pending_monitors
+    .iter()
+    .position(|pending| pending.shares_hardware_id(display))
+  {
+    return DisplayPairing::Reuse(index);
+  }
+
+  if has_record {
+    return DisplayPairing::AddNew;
+  }
+
+  let index = pending_monitors
+    .iter()
+    .position(|pending| pending.device_name == display.device_name)
+    .unwrap_or(0);
+
+  DisplayPairing::Reuse(index)
 }
 
 /// Finds the monitor matching the given display properties.
