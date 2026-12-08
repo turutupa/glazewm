@@ -268,6 +268,10 @@ pub struct GeneralConfig {
   /// Config for automatically moving the cursor.
   pub cursor_jump: CursorJumpConfig,
 
+  /// Config for moving windows by holding a modifier key and dragging
+  /// with the mouse from anywhere on the window.
+  pub grab_and_move: GrabAndMoveConfig,
+
   /// Whether to automatically focus windows underneath the cursor.
   pub focus_follows_cursor: bool,
 
@@ -297,6 +301,7 @@ impl Default for GeneralConfig {
   fn default() -> Self {
     GeneralConfig {
       cursor_jump: CursorJumpConfig::default(),
+      grab_and_move: GrabAndMoveConfig::default(),
       focus_follows_cursor: false,
       toggle_workspace_on_refocus: true,
       startup_commands: vec![],
@@ -315,6 +320,44 @@ impl Default for GeneralConfig {
       show_all_in_taskbar: false,
     }
   }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct GrabAndMoveConfig {
+  /// Whether holding the modifier key and left-dragging anywhere on a
+  /// managed window moves it (as if dragged by its title bar).
+  pub enabled: bool,
+
+  /// Modifier key that activates a drag.
+  pub modifier: GrabAndMoveModifier,
+
+  /// Whether holding the modifier key and right-dragging resizes the
+  /// window from the nearest edge or corner. Only applies when
+  /// `enabled` is `true`.
+  pub resize: bool,
+}
+
+impl Default for GrabAndMoveConfig {
+  /// Disabled by default; resizing is on once the feature is enabled.
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      modifier: GrabAndMoveModifier::default(),
+      resize: true,
+    }
+  }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrabAndMoveModifier {
+  /// Either Alt key.
+  #[default]
+  Alt,
+
+  /// Either Windows key.
+  Win,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -793,13 +836,19 @@ mod tests {
   use wm_platform::LengthValue;
 
   use super::{
-    ParsedConfig, ScratchpadPosition, ScratchpadWorkspaceSwitch,
+    GeneralConfig, GrabAndMoveModifier, ParsedConfig, ScratchpadPosition,
+    ScratchpadWorkspaceSwitch,
   };
   use crate::AnimationEasing;
 
   /// Parses a config from YAML.
   fn parse(yaml: &str) -> ParsedConfig {
     serde_yaml::from_str(yaml).expect("config should parse")
+  }
+
+  /// Parses a `general` config section from YAML.
+  fn parse_general(yaml: &str) -> GeneralConfig {
+    serde_yaml::from_str(yaml).expect("Config should parse.")
   }
 
   #[test]
@@ -887,6 +936,49 @@ mod tests {
   }
 
   #[test]
+  fn grab_and_move_defaults_when_omitted() {
+    let general = parse_general("focus_follows_cursor: false");
+    let grab_and_move = general.grab_and_move;
+
+    assert!(!grab_and_move.enabled);
+    assert_eq!(grab_and_move.modifier, GrabAndMoveModifier::Alt);
+    assert!(grab_and_move.resize);
+  }
+
+  #[test]
+  fn grab_and_move_resize_defaults_to_true_without_key() {
+    let general = parse_general(
+      "grab_and_move:\n  enabled: true\n  modifier: 'win'\n",
+    );
+    let grab_and_move = general.grab_and_move;
+
+    assert!(grab_and_move.enabled);
+    assert_eq!(grab_and_move.modifier, GrabAndMoveModifier::Win);
+    assert!(grab_and_move.resize);
+  }
+
+  #[test]
+  fn grab_and_move_parses_resize_and_modifier() {
+    let general = parse_general(
+      "grab_and_move:\n  enabled: true\n  modifier: 'alt'\n  resize: false\n",
+    );
+    let grab_and_move = general.grab_and_move;
+
+    assert!(grab_and_move.enabled);
+    assert_eq!(grab_and_move.modifier, GrabAndMoveModifier::Alt);
+    assert!(!grab_and_move.resize);
+  }
+
+  #[test]
+  fn grab_and_move_rejects_unknown_modifier() {
+    let result = serde_yaml::from_str::<GeneralConfig>(
+      "grab_and_move:\n  modifier: 'ctrl'\n",
+    );
+
+    assert!(result.is_err());
+  }
+
+  #[test]
   fn rejects_unknown_scratchpad_workspace_switch() {
     let result = serde_yaml::from_str::<ParsedConfig>(
       "scratchpads:\n  - name: 'a'\n    on_workspace_switch: 'jump'\n",
@@ -912,5 +1004,16 @@ mod tests {
     assert!(workspace_switch.enabled);
     assert_eq!(workspace_switch.accordion_stagger_ms, 200);
     assert!(!parse("gaps: {}").animations.workspace_switch.enabled);
+  }
+
+  #[test]
+  fn sample_config_has_grab_and_move_off() {
+    let config =
+      parse(include_str!("../../../resources/assets/sample-config.yaml"));
+    let grab_and_move = config.general.grab_and_move;
+
+    assert!(!grab_and_move.enabled);
+    assert_eq!(grab_and_move.modifier, GrabAndMoveModifier::Alt);
+    assert!(grab_and_move.resize);
   }
 }

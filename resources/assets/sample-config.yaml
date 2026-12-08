@@ -28,6 +28,24 @@ general:
     # - 'window_focus': Jump when focus changes between windows.
     trigger: 'monitor_focus'
 
+  # (Windows-only) Move windows by holding a modifier key and dragging
+  # with the mouse from anywhere on the window — as if dragged by the
+  # title bar. Tiling windows reflow on drop; windows matching `ignore`
+  # rules are unaffected.
+  grab_and_move:
+    # Whether to enable grab-and-move.
+    enabled: false
+
+    # Modifier key that activates a drag: 'alt' or 'win'.
+    modifier: 'alt'
+
+    # Whether holding the modifier and dragging with the right mouse
+    # button resizes the window. The edge or corner nearest to the click
+    # follows the cursor (the window is split into a 3x3 grid; the center
+    # picks the nearest corner). Tiling windows take their new size on
+    # release.
+    resize: true
+
   # How windows should be hidden when switching workspaces.
   # - 'cloak': (Windows-only) Recommended option for Windows.
   # - 'hide': (Windows-only) Legacy option for Windows. Has stability issues with some apps.
