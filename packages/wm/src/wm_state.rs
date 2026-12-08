@@ -20,8 +20,9 @@ use crate::{
     window::{manage_window, unmanage_window},
   },
   models::{
-    Container, Monitor, NativeMonitorProperties, RootContainer,
-    WindowContainer, Workspace, WorkspaceTarget,
+    Container, DisconnectedMonitors, Monitor, MonitorIdentity,
+    NativeMonitorProperties, RootContainer, WindowContainer, Workspace,
+    WorkspaceTarget,
   },
   pending_sync::PendingSync,
   scratchpads::{ScratchpadEntry, Scratchpads},
@@ -82,6 +83,10 @@ pub struct WmState {
   /// Whether the OS focused window is the same as the WM focused window.
   pub is_focus_synced: bool,
 
+  /// Records of monitors that were disconnected, used to restore their
+  /// workspaces and floating window placements when they reconnect.
+  pub disconnected_monitors: DisconnectedMonitors,
+
   /// Whether the initial state has been populated.
   has_initialized: bool,
 
@@ -113,6 +118,7 @@ impl WmState {
       ignored_windows: Vec::new(),
       is_paused: false,
       is_focus_synced: false,
+      disconnected_monitors: DisconnectedMonitors::default(),
       has_initialized: false,
       event_tx,
       exit_tx,
@@ -737,6 +743,26 @@ impl WmState {
       unmanaged_handle: entry.native.id().0 as isize,
     });
   }
+
+  /// Gets the identities of all monitors, except the ones with the given
+  /// IDs.
+  ///
+  /// Used when matching a monitor against disconnected monitor records,
+  /// where the monitor being matched must not count towards the
+  /// uniqueness of its own hardware ID.
+  pub fn monitor_identities_except(
+    &self,
+    excluded_ids: &[Uuid],
+  ) -> Vec<MonitorIdentity> {
+    self
+      .monitors()
+      .into_iter()
+      .filter(|monitor| !excluded_ids.contains(&monitor.id()))
+      .map(|monitor| {
+        MonitorIdentity::from_properties(&monitor.native_properties())
+      })
+      .collect()
+  }
 }
 
 impl Drop for WmState {
@@ -789,5 +815,97 @@ impl Drop for WmState {
           .set_transparency(&OpacityValue::from_alpha(u8::MAX));
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::HashMap;
+
+  use super::*;
+  use crate::{
+    commands::container::attach_container, models::DisconnectedMonitor,
+  };
+
+  /// Creates a `WmState` with the given monitors attached.
+  fn mock_state(monitors: &[Monitor]) -> anyhow::Result<WmState> {
+    let (event_tx, _) = mpsc::unbounded_channel();
+    let (exit_tx, _) = mpsc::unbounded_channel();
+    let state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+
+    for monitor in monitors {
+      attach_container(
+        &monitor.clone().into(),
+        &state.root_container.clone().into(),
+        None,
+      )?;
+    }
+
+    Ok(state)
+  }
+
+  #[test]
+  fn monitor_identities_except_excludes_given_monitors(
+  ) -> anyhow::Result<()> {
+    let laptop = Monitor::mock().device_name("laptop".to_string()).call();
+    let external =
+      Monitor::mock().device_name("external".to_string()).call();
+    let state = mock_state(&[laptop.clone(), external])?;
+
+    let names = state
+      .monitor_identities_except(&[laptop.id()])
+      .into_iter()
+      .map(|identity| identity.device_name)
+      .collect::<Vec<_>>();
+
+    assert_eq!(names, vec!["external".to_string()]);
+    Ok(())
+  }
+
+  /// A reconnected monitor on a new port must match its record by
+  /// hardware ID, even though it's already attached to the state when
+  /// the record is looked up.
+  #[cfg(target_os = "windows")]
+  #[test]
+  fn attached_monitor_matches_record_by_hardware_id() -> anyhow::Result<()>
+  {
+    let with_ids = |name: &str, path: &str, hardware_id: &str| {
+      let monitor = Monitor::mock().device_name(name.to_string()).call();
+      let mut properties = monitor.native_properties();
+      properties.device_path = Some(path.to_string());
+      properties.hardware_id = Some(hardware_id.to_string());
+      monitor.set_native_properties(properties);
+      monitor
+    };
+
+    let laptop = with_ids("laptop", "internal", "BOE");
+    let external = with_ids("external", "dock-2", "DEL");
+    let mut state = mock_state(&[laptop, external.clone()])?;
+
+    state.disconnected_monitors.record(DisconnectedMonitor {
+      identity: MonitorIdentity {
+        device_uuid: None,
+        device_path: Some("dock-1".to_string()),
+        hardware_id: Some("DEL".to_string()),
+        device_name: "external".to_string(),
+      },
+      workspace_names: vec!["2".to_string()],
+      floating_placements: HashMap::new(),
+    });
+
+    let identity =
+      MonitorIdentity::from_properties(&external.native_properties());
+    let other_connected =
+      state.monitor_identities_except(&[external.id()]);
+
+    let record = state
+      .disconnected_monitors
+      .take(&identity, &other_connected);
+
+    assert_eq!(
+      record.map(|record| record.workspace_names),
+      Some(vec!["2".to_string()])
+    );
+    Ok(())
   }
 }

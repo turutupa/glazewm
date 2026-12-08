@@ -22,6 +22,14 @@ pub fn unmanage_window(
   // Get container to switch focus to after the window has been removed.
   let focus_target = state.focus_target_after_removal(&window.clone());
 
+  // Clear the insertion target, since it's no longer needed. This isn't a
+  // reference cycle (the target container doesn't reference the window),
+  // but it releases the target container right away instead of when the
+  // last reference to the detached window is dropped.
+  if let WindowContainer::NonTilingWindow(ref non_tiling) = window {
+    non_tiling.set_insertion_target(None);
+  }
+
   detach_container(window.clone().into())?;
   state.scratchpads.remove(window.id());
 
