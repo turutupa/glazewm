@@ -281,3 +281,74 @@ fn display_workspace(
 
   Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Converts string slices to owned workspace names.
+  fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(ToString::to_string).collect()
+  }
+
+  #[test]
+  fn restores_all_unbound_workspaces_in_focus_order() {
+    let plan =
+      plan_workspace_restore(&names(&["3", "1", "2"]), 1, 2, |_| None);
+
+    assert_eq!(
+      plan,
+      WorkspaceRestorePlan {
+        workspace_names: names(&["3", "1", "2"]),
+        displayed_name: Some("3".to_string()),
+      }
+    );
+  }
+
+  #[test]
+  fn skips_workspaces_bound_to_another_connected_monitor() {
+    let bindings = |name: &str| (name == "3").then_some(0);
+    let plan = plan_workspace_restore(&names(&["3", "1"]), 1, 2, bindings);
+
+    assert_eq!(
+      plan,
+      WorkspaceRestorePlan {
+        workspace_names: names(&["1"]),
+        displayed_name: Some("1".to_string()),
+      }
+    );
+  }
+
+  #[test]
+  fn keeps_workspaces_bound_to_this_monitor() {
+    let bindings = |name: &str| (name == "1").then_some(1);
+    let plan = plan_workspace_restore(&names(&["1", "2"]), 1, 2, bindings);
+
+    assert_eq!(plan.workspace_names, names(&["1", "2"]));
+    assert_eq!(plan.displayed_name, Some("1".to_string()));
+  }
+
+  #[test]
+  fn ignores_bindings_to_disconnected_monitor_index() {
+    let bindings = |name: &str| (name == "1").then_some(2);
+    let plan = plan_workspace_restore(&names(&["1", "2"]), 1, 2, bindings);
+
+    assert_eq!(plan.workspace_names, names(&["1", "2"]));
+  }
+
+  #[test]
+  fn plans_nothing_without_restorable_workspaces() {
+    let plan = plan_workspace_restore(&names(&["1"]), 1, 2, |_| Some(0));
+
+    assert_eq!(
+      plan,
+      WorkspaceRestorePlan {
+        workspace_names: Vec::new(),
+        displayed_name: None,
+      }
+    );
+
+    let plan = plan_workspace_restore(&[], 0, 1, |_| None);
+    assert_eq!(plan.displayed_name, None);
+  }
+}

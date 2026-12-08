@@ -279,3 +279,280 @@ impl DisconnectedMonitors {
     self.records.is_empty()
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Creates a Windows-style identity.
+  fn windows_identity(path: &str, hardware_id: &str) -> MonitorIdentity {
+    MonitorIdentity {
+      device_uuid: None,
+      device_path: Some(path.to_string()),
+      hardware_id: Some(hardware_id.to_string()),
+      device_name: String::new(),
+    }
+  }
+
+  /// Creates a macOS-style identity.
+  fn macos_identity(uuid: &str) -> MonitorIdentity {
+    MonitorIdentity {
+      device_uuid: Some(uuid.to_string()),
+      device_path: None,
+      hardware_id: None,
+      device_name: String::new(),
+    }
+  }
+
+  /// Creates a record without floating placements.
+  fn record(
+    identity: MonitorIdentity,
+    workspace_names: &[&str],
+  ) -> DisconnectedMonitor {
+    DisconnectedMonitor {
+      identity,
+      workspace_names: workspace_names
+        .iter()
+        .map(ToString::to_string)
+        .collect(),
+      floating_placements: HashMap::new(),
+    }
+  }
+
+  #[test]
+  fn matches_by_device_path() {
+    let mut registry = DisconnectedMonitors::default();
+    registry.record(record(windows_identity("path-a", "DEL1"), &["1"]));
+    registry.record(record(windows_identity("path-b", "DEL2"), &["2"]));
+
+    let found = registry
+      .take(&windows_identity("path-b", "OTHER"), &[])
+      .map(|record| record.workspace_names);
+
+    assert_eq!(found, Some(vec!["2".to_string()]));
+    assert_eq!(registry.len(), 1);
+  }
+
+  #[test]
+  fn device_path_takes_precedence_over_hardware_id() {
+    let mut registry = DisconnectedMonitors::default();
+    registry.record(record(windows_identity("path-a", "DEL"), &["1"]));
+    registry.record(record(windows_identity("path-b", "LG"), &["2"]));
+
+    // Same hardware ID as the first record, same path as the second.
+    let index = registry.find(&windows_identity("path-b", "DEL"), &[]);
+
+    assert_eq!(index, Some(1));
+  }
+
+  #[test]
+  fn matches_by_unique_hardware_id_on_new_port() {
+    let mut registry = DisconnectedMonitors::default();
+    registry.record(record(windows_identity("dock-1", "DEL"), &["1"]));
+
+    let connected = [windows_identity("laptop", "BOE")];
+    let index =
+      registry.find(&windows_identity("dock-2", "DEL"), &connected);
+
+    assert_eq!(index, Some(0));
+  }
+
+  #[test]
+  fn ignores_hardware_id_shared_with_connected_monitor() {
+    let mut registry = DisconnectedMonitors::default();
+    registry.record(record(windows_identity("dock-1", "DEL"), &["1"]));
+
+    let connected = [windows_identity("dock-3", "DEL")];
+    let index =
+      registry.find(&windows_identity("dock-2", "DEL"), &connected);
+
+    assert_eq!(index, None);
+  }
+
+  #[test]
+  fn ignores_hardware_id_shared_between_records() {
+    let mut registry = DisconnectedMonitors::default();
+    registry.record(record(windows_identity("dock-1", "DEL"), &["1"]));
+    registry.record(record(windows_identity("dock-2", "DEL"), &["2"]));
+
+    let index = registry.find(&windows_identity("dock-3", "DEL"), &[]);
+
+    assert_eq!(index, None);
+  }
+
+  #[test]
+  fn ignores_missing_identifiers() {
+    let mut registry = DisconnectedMonitors::default();
+    registry.record(record(MonitorIdentity::default(), &["1"]));
+
+    assert_eq!(registry.find(&MonitorIdentity::default(), &[]), None);
+  }
+
+  #[test]
+  fn matches_by_device_uuid() {
+    let mut registry = DisconnectedMonitors::default();
+    registry.record(record(macos_identity("uuid-a"), &["1"]));
+    registry.record(record(macos_identity("uuid-b"), &["2"]));
+
+    assert_eq!(registry.find(&macos_identity("uuid-a"), &[]), Some(0));
+    assert_eq!(registry.find(&macos_identity("uuid-c"), &[]), None);
+  }
+
+  #[test]
+  fn record_replaces_record_of_same_device() {
+    let mut registry = DisconnectedMonitors::default();
+    registry.record(record(macos_identity("uuid-a"), &["1"]));
+    registry.record(record(macos_identity("uuid-a"), &["2"]));
+
+    let found = registry
+      .take(&macos_identity("uuid-a"), &[])
+      .map(|record| record.workspace_names);
+
+    assert_eq!(found, Some(vec!["2".to_string()]));
+    assert!(registry.is_empty());
+  }
+
+  #[test]
+  fn record_keeps_identical_monitors_on_different_ports() {
+    let mut registry = DisconnectedMonitors::default();
+    registry.record(record(windows_identity("dock-1", "DEL"), &["1"]));
+    registry.record(record(windows_identity("dock-2", "DEL"), &["2"]));
+
+    assert_eq!(registry.len(), 2);
+  }
+
+  #[test]
+  fn record_moves_workspaces_and_windows_to_newest_record() {
+    let window_a = Uuid::new_v4();
+    let window_b = Uuid::new_v4();
+    let placement = RelativePlacement {
+      left: 0.0,
+      top: 0.0,
+      width: 0.5,
+      height: 0.5,
+    };
+
+    let mut older = record(macos_identity("uuid-a"), &["1", "2"]);
+    older
+      .floating_placements
+      .insert(window_a, placement.clone());
+    older
+      .floating_placements
+      .insert(window_b, placement.clone());
+
+    let mut newer = record(macos_identity("uuid-b"), &["2"]);
+    newer.floating_placements.insert(window_b, placement);
+
+    let mut registry = DisconnectedMonitors::default();
+    registry.record(older);
+    registry.record(newer);
+
+    let older = registry.take(&macos_identity("uuid-a"), &[]);
+    assert_eq!(
+      older.as_ref().map(|record| record.workspace_names.clone()),
+      Some(vec!["1".to_string()])
+    );
+    assert_eq!(
+      older.map(|record| {
+        record
+          .floating_placements
+          .keys()
+          .copied()
+          .collect::<Vec<_>>()
+      }),
+      Some(vec![window_a])
+    );
+  }
+
+  #[test]
+  fn record_drops_superseded_records_without_workspaces() {
+    let mut registry = DisconnectedMonitors::default();
+    registry.record(record(macos_identity("uuid-a"), &["1"]));
+    registry.record(record(macos_identity("uuid-b"), &["1"]));
+
+    assert_eq!(registry.len(), 1);
+    assert_eq!(registry.find(&macos_identity("uuid-a"), &[]), None);
+  }
+
+  #[test]
+  fn record_drops_oldest_when_over_capacity() {
+    let mut registry = DisconnectedMonitors::default();
+
+    for index in 0..=MAX_DISCONNECTED_MONITORS {
+      let name = index.to_string();
+      registry.record(record(
+        macos_identity(&format!("uuid-{index}")),
+        &[name.as_str()],
+      ));
+    }
+
+    assert_eq!(registry.len(), MAX_DISCONNECTED_MONITORS);
+    assert_eq!(registry.find(&macos_identity("uuid-0"), &[]), None);
+    assert!(registry.find(&macos_identity("uuid-1"), &[]).is_some());
+  }
+
+  #[test]
+  fn relative_placement_round_trips_on_same_area() {
+    let area = Rect::from_xy(1920, 0, 2560, 1400);
+    let rect = Rect::from_xy(2200, 300, 800, 600);
+
+    let placement = RelativePlacement::from_absolute(&rect, &area);
+
+    assert_eq!(placement.map(|p| p.to_absolute(&area)), Some(rect));
+  }
+
+  #[test]
+  fn relative_placement_scales_to_different_area() {
+    let old_area = Rect::from_xy(0, 0, 2000, 1000);
+    let new_area = Rect::from_xy(-1000, 100, 1000, 500);
+    let rect = Rect::from_xy(500, 250, 1000, 500);
+
+    let placement = RelativePlacement::from_absolute(&rect, &old_area);
+
+    assert_eq!(
+      placement.map(|p| p.to_absolute(&new_area)),
+      Some(Rect::from_xy(-750, 225, 500, 250))
+    );
+  }
+
+  #[test]
+  fn relative_placement_clamps_inside_area() {
+    let area = Rect::from_xy(0, 0, 1000, 1000);
+
+    // Overhangs the bottom-right corner.
+    let overhanging = RelativePlacement {
+      left: 0.9,
+      top: 0.8,
+      width: 0.5,
+      height: 0.5,
+    };
+    assert_eq!(
+      overhanging.to_absolute(&area),
+      Rect::from_xy(500, 500, 500, 500)
+    );
+
+    // Overhangs the top-left corner and is larger than the area.
+    let oversized = RelativePlacement {
+      left: -0.2,
+      top: -0.1,
+      width: 1.5,
+      height: 0.3,
+    };
+    assert_eq!(
+      oversized.to_absolute(&area),
+      Rect::from_xy(0, 0, 1000, 300)
+    );
+  }
+
+  #[test]
+  fn relative_placement_requires_overlap_and_non_empty_area() {
+    let area = Rect::from_xy(0, 0, 1000, 1000);
+
+    let outside = Rect::from_xy(2000, 0, 100, 100);
+    assert_eq!(RelativePlacement::from_absolute(&outside, &area), None);
+
+    let empty_area = Rect::from_xy(0, 0, 0, 1000);
+    let rect = Rect::from_xy(0, 0, 100, 100);
+    assert_eq!(RelativePlacement::from_absolute(&rect, &empty_area), None);
+  }
+}

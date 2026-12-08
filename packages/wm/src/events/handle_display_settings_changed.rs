@@ -263,3 +263,83 @@ fn find_matching_monitor<'a>(
     is_match.then_some((monitor, index))
   })
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Creates an identity with the given hardware ID and device name.
+  fn identity(
+    hardware_id: Option<&str>,
+    device_name: &str,
+  ) -> MonitorIdentity {
+    MonitorIdentity {
+      device_uuid: None,
+      device_path: None,
+      hardware_id: hardware_id.map(ToString::to_string),
+      device_name: device_name.to_string(),
+    }
+  }
+
+  #[test]
+  fn adds_new_monitor_without_pending_monitors() {
+    let display = identity(Some("DEL"), "DISPLAY1");
+
+    assert_eq!(
+      pair_unmatched_display(&display, &[], false),
+      DisplayPairing::AddNew
+    );
+  }
+
+  #[test]
+  fn prefers_pending_monitor_with_same_hardware_id() {
+    let display = identity(Some("DEL"), "DISPLAY1");
+    let pending = [
+      identity(Some("BOE"), "DISPLAY1"),
+      identity(Some("DEL"), "DISPLAY2"),
+    ];
+
+    assert_eq!(
+      pair_unmatched_display(&display, &pending, true),
+      DisplayPairing::Reuse(1)
+    );
+  }
+
+  #[test]
+  fn adds_new_monitor_for_recorded_display() {
+    // E.g. after sleep, the laptop screen returns while the external
+    // monitor that was kept as the last monitor is still pending.
+    let display = identity(Some("BOE"), "DISPLAY1");
+    let pending = [identity(Some("DEL"), "DISPLAY1")];
+
+    assert_eq!(
+      pair_unmatched_display(&display, &pending, true),
+      DisplayPairing::AddNew
+    );
+  }
+
+  #[test]
+  fn falls_back_to_pending_monitor_with_same_device_name() {
+    let display = identity(None, "DISPLAY2");
+    let pending = [identity(None, "DISPLAY1"), identity(None, "DISPLAY2")];
+
+    assert_eq!(
+      pair_unmatched_display(&display, &pending, false),
+      DisplayPairing::Reuse(1)
+    );
+  }
+
+  #[test]
+  fn falls_back_to_first_pending_monitor() {
+    let display = identity(Some("LG"), "DISPLAY3");
+    let pending = [
+      identity(Some("BOE"), "DISPLAY1"),
+      identity(Some("DEL"), "DISPLAY2"),
+    ];
+
+    assert_eq!(
+      pair_unmatched_display(&display, &pending, false),
+      DisplayPairing::Reuse(0)
+    );
+  }
+}
