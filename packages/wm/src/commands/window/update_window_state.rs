@@ -9,6 +9,7 @@ use crate::{
       resize_tiling_container,
     },
     scratchpad::release_scratchpad,
+    window::keep_sticky_state,
   },
   models::{Container, InsertionTarget, WindowContainer},
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
@@ -45,7 +46,7 @@ pub fn update_window_state(
 
   match target_state {
     WindowState::Tiling => set_tiling(&window, state, config),
-    _ => set_non_tiling(window, target_state, state),
+    _ => set_non_tiling(window, target_state, state, config),
   }
 }
 
@@ -136,6 +137,7 @@ fn set_non_tiling(
   window: WindowContainer,
   target_state: WindowState,
   state: &mut WmState,
+  config: &UserConfig,
 ) -> anyhow::Result<WindowContainer> {
   // A window can only be updated to a minimized state if it is
   // natively minimized.
@@ -171,6 +173,7 @@ fn set_non_tiling(
       }
 
       window.set_state(target_state);
+      keep_sticky_state(&window, config);
       state.pending_sync.queue_container_to_redraw(window.clone());
 
       Ok(window.into())
