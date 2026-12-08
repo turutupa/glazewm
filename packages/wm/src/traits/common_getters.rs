@@ -391,7 +391,9 @@ mod tests {
   use super::CommonGetters;
   use crate::{
     commands::container::set_focused_descendant,
-    models::{Monitor, NonTilingWindow, TilingWindow, Workspace},
+    models::{
+      Container, Monitor, NonTilingWindow, TilingWindow, Workspace,
+    },
     traits::TilingDirectionGetters,
   };
 
@@ -442,5 +444,23 @@ mod tests {
       .child_in_direction(&Direction::Up)
       .expect("a tiling child");
     assert_eq!(child.id(), windows[1].id());
+  }
+
+  #[test]
+  fn child_focus_order_yields_each_child_once_in_focus_order() {
+    let workspaces = ["1", "2", "3"]
+      .map(|name| Workspace::mock().name(name.to_string()).call());
+    let monitor = Monitor::mock().workspaces(workspaces.to_vec()).call();
+
+    let focused: Container = workspaces[1].clone().into();
+    set_focused_descendant(&focused, Some(&focused));
+
+    let names = monitor
+      .child_focus_order()
+      .filter_map(|child| child.as_workspace().map(Workspace::config))
+      .map(|config| config.name)
+      .collect::<Vec<_>>();
+
+    assert_eq!(names, vec!["2", "1", "3"]);
   }
 }

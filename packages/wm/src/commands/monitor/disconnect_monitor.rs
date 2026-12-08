@@ -13,23 +13,34 @@ use crate::{
 };
 
 /// Records a monitor's identity, workspaces and floating window
-/// placements, then removes it from the container tree.
+/// placements, then removes it from the container tree, moving its
+/// workspaces to `target_monitor`.
+///
+/// Workspaces that another device's record already holds are borrowed
+/// (they belong to that disconnected monitor), so they're left out of
+/// this monitor's record along with their windows' placements.
 ///
 /// The record allows the workspaces and placements to be restored when
 /// the same physical monitor reconnects (see
 /// `restore_disconnected_monitor`).
 pub fn disconnect_monitor(
   monitor: Monitor,
+  target_monitor: &Monitor,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
   let properties = monitor.native_properties();
   let identity = MonitorIdentity::from_properties(&properties);
 
-  // Workspace names ordered by focus (displayed workspace first).
+  // Own workspaces ordered by focus (displayed workspace first).
   let workspaces = monitor
     .child_focus_order()
     .filter_map(|container| container.as_workspace().cloned())
+    .filter(|workspace| {
+      !state
+        .disconnected_monitors
+        .is_held_by_other_device(&workspace.config().name, &identity)
+    })
     .collect::<Vec<_>>();
 
   let workspace_names = workspaces
@@ -63,5 +74,5 @@ pub fn disconnect_monitor(
     floating_placements,
   });
 
-  remove_monitor(monitor, state, config)
+  remove_monitor(monitor, target_monitor, state, config)
 }

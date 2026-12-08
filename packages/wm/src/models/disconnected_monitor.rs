@@ -193,7 +193,8 @@ impl DisconnectedMonitors {
   /// workspaces and windows are removed from older records, since they
   /// were last seen on the new record's monitor. Older records left
   /// without workspaces are dropped, and the oldest records are dropped
-  /// once the registry is over capacity.
+  /// once the registry is over capacity. A new record without workspaces
+  /// only replaces older records of its device and isn't kept itself.
   pub fn record(&mut self, record: DisconnectedMonitor) {
     self.records.retain_mut(|existing| {
       if existing.identity.is_same_device(&record.identity) {
@@ -211,7 +212,9 @@ impl DisconnectedMonitors {
       !existing.workspace_names.is_empty()
     });
 
-    self.records.push_back(record);
+    if !record.workspace_names.is_empty() {
+      self.records.push_back(record);
+    }
 
     while self.records.len() > MAX_DISCONNECTED_MONITORS {
       self.records.pop_front();
@@ -252,6 +255,25 @@ impl DisconnectedMonitors {
           .any(|connected| connected.shares_hardware_id(identity));
 
       is_unique.then_some(index)
+    })
+  }
+
+  /// Whether a record of another device than `identity` holds the given
+  /// workspace name.
+  ///
+  /// Such a workspace was only borrowed by the `identity` monitor while
+  /// its home monitor was disconnected.
+  pub fn is_held_by_other_device(
+    &self,
+    workspace_name: &str,
+    identity: &MonitorIdentity,
+  ) -> bool {
+    self.records.iter().any(|record| {
+      !record.identity.is_same_device(identity)
+        && record
+          .workspace_names
+          .iter()
+          .any(|name| name == workspace_name)
     })
   }
 

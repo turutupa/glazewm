@@ -1,10 +1,12 @@
 use anyhow::Context;
 use wm_common::try_warn;
+use wm_platform::Display;
 
 use crate::{
   commands::monitor::{
     add_monitor, disconnect_monitor,
-    move_bounded_workspaces_to_new_monitor, sort_monitors, update_monitor,
+    move_bounded_workspaces_to_new_monitor, restore_disconnected_monitor,
+    sort_monitors, update_monitor,
   },
   models::{Monitor, MonitorIdentity, NativeMonitorProperties},
   traits::{CommonGetters, PositionGetters, WindowGetters},
@@ -39,6 +41,21 @@ pub fn handle_display_settings_changed(
         .try_collect::<Vec<_>>()
     }));
 
+  sync_monitors(displays, state, config)
+}
+
+/// Syncs the WM's monitors with the given OS displays and their
+/// properties.
+///
+/// Order matters for restoring disconnected monitors: new monitors get
+/// their recorded workspaces back before departing monitors are removed,
+/// and departing monitors hand their workspaces to a monitor that stays,
+/// so no monitor records workspaces it only borrowed.
+fn sync_monitors(
+  displays: Vec<(Display, NativeMonitorProperties)>,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
   let mut pending_monitors = state.monitors();
   let mut unmatched_displays = Vec::new();
 
@@ -92,32 +109,57 @@ pub fn handle_display_settings_changed(
     }
   }
 
-  // Remove monitors that no longer have a corresponding display and move
-  // their workspaces to other monitors.
-  //
+  // Monitors that no longer have a corresponding display get removed.
   // Prevent removal of the last monitor (i.e. for when all monitors are
-  // disconnected). This will cause the WM's monitors to mismatch the OS
-  // monitor state, however, it'll be updated correctly when a new monitor
-  // is connected again.
-  for pending_monitor in pending_monitors {
-    if state.monitors().len() > 1 {
-      disconnect_monitor(pending_monitor, state, config)?;
-    }
+  // disconnected) by keeping the last pending one when no other monitor
+  // stays. This will cause the WM's monitors to mismatch the OS monitor
+  // state, however, it'll be updated correctly when a new monitor is
+  // connected again.
+  let stays_connected = pending_monitors.len() < state.monitors().len();
+  if !stays_connected {
+    pending_monitors.pop();
   }
+
+  let departing_ids = pending_monitors
+    .iter()
+    .map(CommonGetters::id)
+    .collect::<Vec<_>>();
 
   // Sort monitors by position.
   sort_monitors(&state.root_container)?;
 
-  // Windows whose floating placement was restored from a disconnected
-  // monitor record. These shouldn't be re-centered below.
+  // Restore the workspaces of reconnected monitors while the departing
+  // monitors still hold them, so they aren't recorded as the departing
+  // monitors' own. Windows whose floating placement was restored
+  // shouldn't be re-centered below.
   let mut restored_window_ids = Vec::new();
 
-  for new_monitor in new_monitors {
-    restored_window_ids.extend(move_bounded_workspaces_to_new_monitor(
-      &new_monitor,
+  for new_monitor in &new_monitors {
+    restored_window_ids.extend(restore_disconnected_monitor(
+      new_monitor,
+      &departing_ids,
       state,
       config,
-    )?);
+    ));
+  }
+
+  // Record and remove the departing monitors, moving their workspaces to
+  // a monitor that stays.
+  let target_monitor = state
+    .monitors()
+    .into_iter()
+    .find(|monitor| !departing_ids.contains(&monitor.id()));
+
+  if let Some(target_monitor) = target_monitor {
+    for pending_monitor in pending_monitors {
+      disconnect_monitor(pending_monitor, &target_monitor, state, config)?;
+    }
+  }
+
+  sort_monitors(&state.root_container)?;
+
+  for new_monitor in &new_monitors {
+    move_bounded_workspaces_to_new_monitor(new_monitor, state, config)?;
   }
 
   for window in state.windows() {
@@ -266,7 +308,213 @@ fn find_matching_monitor<'a>(
 
 #[cfg(test)]
 mod tests {
+  use tokio::sync::mpsc;
+  use wm_common::WorkspaceConfig;
+  use wm_platform::{Dispatcher, Rect};
+
   use super::*;
+  use crate::commands::workspace::activate_workspace;
+
+  /// Creates a config with six `keep_alive` workspaces named "1" to "6".
+  fn mock_config() -> anyhow::Result<UserConfig> {
+    UserConfig::mock(
+      (1..=6)
+        .map(|index| WorkspaceConfig {
+          name: index.to_string(),
+          display_name: None,
+          bind_to_monitor: None,
+          keep_alive: true,
+          tiling_layout: None,
+        })
+        .collect(),
+    )
+  }
+
+  /// Creates an empty `WmState`.
+  fn mock_state() -> WmState {
+    let (event_tx, _) = mpsc::unbounded_channel();
+    let (exit_tx, _) = mpsc::unbounded_channel();
+    WmState::new(Dispatcher::mock(), event_tx, exit_tx)
+  }
+
+  /// Creates a 1000x1000 display at the given x-coordinate, identified by
+  /// `id` (device path and hardware ID on Windows, UUID on macOS).
+  fn display(id: &str, x: i32) -> (Display, NativeMonitorProperties) {
+    let rect = Rect::from_xy(x, 0, 1000, 1000);
+
+    #[allow(unused_mut)]
+    let mut properties = NativeMonitorProperties::mock()
+      .device_name(id.to_string())
+      .bounds(rect.clone())
+      .working_area(rect)
+      .call();
+
+    #[cfg(target_os = "windows")]
+    {
+      properties.handle = isize::try_from(x).unwrap_or_default() + 100_000;
+      properties.device_path = Some(id.to_string());
+      properties.hardware_id = Some(format!("hw-{id}"));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+      properties.device_uuid = id.to_string();
+    }
+
+    (Display::mock(), properties)
+  }
+
+  /// Gets the monitor with the given device name.
+  fn monitor_named(
+    state: &WmState,
+    name: &str,
+  ) -> anyhow::Result<Monitor> {
+    state
+      .monitors()
+      .into_iter()
+      .find(|monitor| monitor.native_properties().device_name == name)
+      .context("No monitor with that name.")
+  }
+
+  /// Gets the sorted workspace names of each monitor, in monitor order.
+  fn workspaces_by_monitor(state: &WmState) -> Vec<(String, Vec<String>)> {
+    state
+      .monitors()
+      .into_iter()
+      .map(|monitor| {
+        let mut names = monitor
+          .workspaces()
+          .into_iter()
+          .map(|workspace| workspace.config().name)
+          .collect::<Vec<_>>();
+        names.sort();
+        (monitor.native_properties().device_name, names)
+      })
+      .collect()
+  }
+
+  /// Activates an extra workspace on the monitor with the given name.
+  fn activate_on(
+    name: &str,
+    workspace: &str,
+    state: &mut WmState,
+    config: &UserConfig,
+  ) -> anyhow::Result<()> {
+    let monitor = monitor_named(state, name)?;
+    activate_workspace(Some(workspace), Some(monitor), state, config)
+  }
+
+  /// Converts string slices to owned workspace names.
+  fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(ToString::to_string).collect()
+  }
+
+  /// Undocking with two external monitors left of the laptop and
+  /// redocking puts every workspace back on its own monitor.
+  #[test]
+  fn undock_and_redock_restores_each_monitor() -> anyhow::Result<()> {
+    let config = mock_config()?;
+    let mut state = mock_state();
+    let docked =
+      || vec![display("E2", -2000), display("E1", -1000), display("L", 0)];
+
+    sync_monitors(docked(), &mut state, &config)?;
+    activate_on("E2", "4", &mut state, &config)?;
+    activate_on("E1", "5", &mut state, &config)?;
+    let before = workspaces_by_monitor(&state);
+    assert!(before.iter().all(|(_, names)| !names.is_empty()));
+
+    sync_monitors(vec![display("L", 0)], &mut state, &config)?;
+    assert_eq!(
+      workspaces_by_monitor(&state),
+      vec![("L".to_string(), names(&["1", "2", "3", "4", "5"]))]
+    );
+
+    sync_monitors(docked(), &mut state, &config)?;
+    assert_eq!(workspaces_by_monitor(&state), before);
+    Ok(())
+  }
+
+  /// Sleeping, waking with the lid closed (only the external monitor
+  /// returns) and then opening the lid puts every workspace back on its
+  /// own monitor.
+  #[test]
+  fn clamshell_sleep_and_wake_restores_each_monitor() -> anyhow::Result<()>
+  {
+    let config = mock_config()?;
+    let mut state = mock_state();
+    let docked = || vec![display("E1", -1000), display("L", 0)];
+
+    sync_monitors(docked(), &mut state, &config)?;
+    activate_on("E1", "4", &mut state, &config)?;
+    let before = workspaces_by_monitor(&state);
+
+    // Sleep: all displays vanish and the last monitor is kept.
+    sync_monitors(Vec::new(), &mut state, &config)?;
+    assert_eq!(
+      workspaces_by_monitor(&state),
+      vec![("L".to_string(), names(&["1", "2", "4"]))]
+    );
+
+    // Wake with the lid closed.
+    sync_monitors(vec![display("E1", -1000)], &mut state, &config)?;
+    assert_eq!(
+      workspaces_by_monitor(&state),
+      vec![("E1".to_string(), names(&["1", "2", "4"]))]
+    );
+
+    // Open the lid.
+    sync_monitors(docked(), &mut state, &config)?;
+    assert_eq!(workspaces_by_monitor(&state), before);
+    Ok(())
+  }
+
+  /// A monitor that is disconnected after receiving another departing
+  /// monitor's workspaces doesn't record them as its own.
+  #[test]
+  fn borrowed_workspaces_stay_in_home_record() -> anyhow::Result<()> {
+    let config = mock_config()?;
+    let mut state = mock_state();
+
+    sync_monitors(
+      vec![display("E2", -2000), display("E1", -1000), display("L", 0)],
+      &mut state,
+      &config,
+    )?;
+
+    let e2 = monitor_named(&state, "E2")?;
+    let e1 = monitor_named(&state, "E1")?;
+    let laptop = monitor_named(&state, "L")?;
+    let e2_names = workspaces_by_monitor(&state)
+      .into_iter()
+      .find(|(name, _)| name == "E2")
+      .map(|(_, names)| names)
+      .context("No workspaces for E2.")?;
+
+    let e1_identity =
+      MonitorIdentity::from_properties(&e1.native_properties());
+    let e2_identity =
+      MonitorIdentity::from_properties(&e2.native_properties());
+
+    disconnect_monitor(e2, &e1, &mut state, &config)?;
+    disconnect_monitor(e1, &laptop, &mut state, &config)?;
+
+    let e1_record = state
+      .disconnected_monitors
+      .take(&e1_identity, &[])
+      .context("No record for E1.")?;
+    assert!(e1_record
+      .workspace_names
+      .iter()
+      .all(|name| !e2_names.contains(name)));
+
+    let e2_record = state
+      .disconnected_monitors
+      .take(&e2_identity, &[])
+      .context("No record for E2.")?;
+    assert_eq!(e2_record.workspace_names, e2_names);
+    Ok(())
+  }
 
   /// Creates an identity with the given hardware ID and device name.
   fn identity(

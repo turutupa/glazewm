@@ -1,16 +1,14 @@
 use anyhow::Context;
 use tracing::info;
-use uuid::Uuid;
 use wm_common::WmEvent;
 use wm_platform::Display;
 
-use super::restore_disconnected_monitor;
 use crate::{
   commands::{
     container::{attach_container, move_container_within_tree},
     workspace::{activate_workspace, sort_workspaces},
   },
-  models::{Monitor, MonitorIdentity, NativeMonitorProperties, Workspace},
+  models::{Monitor, NativeMonitorProperties, Workspace},
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -41,18 +39,16 @@ pub fn add_monitor(
   Ok(monitor)
 }
 
-/// Sets up the workspaces of a newly added monitor.
+/// Moves (or activates) the workspaces bound to a newly added monitor,
+/// then makes sure it has a workspace.
 ///
-/// Moves (or activates) the workspaces bound to the monitor, then
-/// restores the workspaces and floating window placements it had when it
-/// was last disconnected, and finally makes sure it has a workspace.
-///
-/// Returns the IDs of the windows whose floating placement was restored.
+/// Runs after `restore_disconnected_monitor`, so the config binding takes
+/// precedence over a disconnected monitor record.
 pub fn move_bounded_workspaces_to_new_monitor(
   monitor: &Monitor,
   state: &mut WmState,
   config: &UserConfig,
-) -> anyhow::Result<Vec<Uuid>> {
+) -> anyhow::Result<()> {
   let bound_workspace_configs = config
     .value
     .workspaces
@@ -87,23 +83,6 @@ pub fn move_bounded_workspaces_to_new_monitor(
     }
   }
 
-  // Restore the workspaces and floating placements the monitor had when
-  // it was last disconnected. Bound workspaces were moved above, so the
-  // config binding takes precedence over the record.
-  let identity =
-    MonitorIdentity::from_properties(&monitor.native_properties());
-  let other_connected = state.monitor_identities_except(&[monitor.id()]);
-
-  let restored_window_ids = match state
-    .disconnected_monitors
-    .take(&identity, &other_connected)
-  {
-    Some(record) => {
-      restore_disconnected_monitor(monitor, &record, state, config)?
-    }
-    None => Vec::new(),
-  };
-
   // Make sure the monitor has at least one workspace. This will
   // automatically prioritize bound workspace configs and fall back to the
   // first available one if needed.
@@ -111,7 +90,7 @@ pub fn move_bounded_workspaces_to_new_monitor(
     activate_workspace(None, Some(monitor.clone()), state, config)?;
   }
 
-  Ok(restored_window_ids)
+  Ok(())
 }
 
 // TODO: Move to its own file once `swap-workspace` PR is merged.
