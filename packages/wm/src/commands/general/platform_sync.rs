@@ -58,10 +58,11 @@ pub fn platform_sync(
     queue_accordion_ancestors_to_redraw(&focused_container, state);
   }
 
-  // A workspace switch or scratchpad reveal is only animated by the sync
-  // that follows it.
+  // A workspace switch, scratchpad reveal or scratchpad resize is only
+  // animated by the sync that follows it.
   let workspace_slide = state.pending_workspace_slide.take();
   let scratchpad_reveal = state.pending_scratchpad_reveal.take();
+  let scratchpad_resize = state.pending_scratchpad_resize.take();
 
   let instant_accordion = state
     .pending_sync
@@ -76,6 +77,7 @@ pub fn platform_sync(
       &focused_container,
       workspace_slide.as_ref(),
       scratchpad_reveal,
+      scratchpad_resize,
       instant_accordion,
       state,
       config,
@@ -439,6 +441,7 @@ fn redraw_containers(
   focused_container: &Container,
   workspace_slide: Option<&WorkspaceSlide>,
   scratchpad_reveal: Option<ScratchpadReveal>,
+  scratchpad_resize: Option<Uuid>,
   instant_accordion: Option<Uuid>,
   state: &mut WmState,
   config: &UserConfig,
@@ -569,6 +572,10 @@ fn redraw_containers(
       MoveHint::SlideIn(slide)
     } else if let Some(reveal) = reveal {
       MoveHint::Reveal(reveal.side)
+    } else if scratchpad_resize == Some(window.id())
+      && window.display_state() == DisplayState::Shown
+    {
+      MoveHint::Resize
     } else if instant_accordion.is_some_and(|accordion_id| {
       window
         .ancestors()
@@ -858,6 +865,10 @@ enum MoveHint<'a> {
   /// (`scratchpad`).
   Reveal(SlideSide),
 
+  /// Grows or shrinks as a scratchpad resized with `resize-scratchpad`
+  /// (`scratchpad_resize`).
+  Resize,
+
   /// Positioned instantly, without a move animation.
   Instant,
 }
@@ -912,6 +923,11 @@ fn move_animation_start(
     MoveHint::Reveal(side) => {
       return is_positionable
         .then(|| reveal_start(window, target, side, config))
+        .flatten();
+    }
+    MoveHint::Resize => {
+      return is_positionable
+        .then(|| resize_start(window, target, config))
         .flatten();
     }
     MoveHint::Default => {}
@@ -1083,6 +1099,26 @@ fn reveal_start(
     ),
     animate_size: false,
     config: config.value.animations.scratchpad.clone(),
+    delay: Duration::ZERO,
+  })
+}
+
+/// Gets where a scratchpad window resized with `resize-scratchpad` starts
+/// growing or shrinking from: where it currently is, so that a resize
+/// during an ongoing one (e.g. a key held down) carries on from there.
+#[cfg(target_os = "windows")]
+fn resize_start(
+  window: &WindowContainer,
+  target: &Rect,
+  config: &UserConfig,
+) -> Option<MoveAnimationStart> {
+  // Same coordinate space as `target`, which includes shadow borders.
+  let current = window.native().frame_with_shadows().ok()?;
+
+  (current != *target).then(|| MoveAnimationStart {
+    from: current,
+    animate_size: true,
+    config: config.value.animations.scratchpad_resize.clone(),
     delay: Duration::ZERO,
   })
 }

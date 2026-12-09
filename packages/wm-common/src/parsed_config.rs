@@ -45,6 +45,10 @@ pub struct AnimationsConfig {
   /// Animation of a hidden scratchpad window sliding in from the edge
   /// that it's shown at.
   pub scratchpad: MoveAnimationConfig,
+
+  /// Animation of a scratchpad window growing or shrinking with
+  /// `resize-scratchpad`. Its size is animated along with its position.
+  pub scratchpad_resize: MoveAnimationConfig,
 }
 
 /// Config of an animation that moves or resizes a window.

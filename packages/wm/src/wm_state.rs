@@ -66,6 +66,10 @@ pub struct WmState {
   /// Scratchpad window to slide in on the next platform sync.
   pub pending_scratchpad_reveal: Option<ScratchpadReveal>,
 
+  /// ID of the scratchpad window whose size to animate on the next
+  /// platform sync (`animations.scratchpad_resize`).
+  pub pending_scratchpad_resize: Option<Uuid>,
+
   /// Time since a previously focused window was unmanaged or minimized.
   ///
   /// Used to decide whether to override incoming focus events.
@@ -117,6 +121,7 @@ impl WmState {
       pending_workspace_slide: None,
       scratchpads: Scratchpads::default(),
       pending_scratchpad_reveal: None,
+      pending_scratchpad_resize: None,
       recent_workspace_name: None,
       unmanaged_or_minimized_timestamp: None,
       binding_modes: Vec::new(),

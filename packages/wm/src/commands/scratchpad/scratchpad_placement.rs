@@ -4,7 +4,6 @@ use wm_common::{ScratchpadPosition, WindowState};
 use wm_platform::{Direction, LengthValue, Rect};
 
 use crate::{
-  animations::AnimationKind,
   models::{WindowContainer, Workspace},
   scratchpads::{
     dock_action, inner_area, resize_anchor, resized_scratchpad_rect,
@@ -211,22 +210,14 @@ fn unmoved_configured_position(
 /// Gets the real native frame of a scratchpad window, for
 /// `resize_scratchpad`.
 ///
-/// Returns `None` while the window is animating (its frame is then on
-/// its way to its placement) or if the frame can't be read.
-pub fn scratchpad_native_frame(
-  window: &WindowContainer,
-  state: &WmState,
-) -> Option<Rect> {
-  let native = window.native();
-
-  if state
-    .animations
-    .is_animating(native.id(), AnimationKind::Move)
-  {
-    return None;
-  }
-
-  native.frame().ok()
+/// It's read even while the window is animating (e.g. being resized with
+/// `animations.scratchpad_resize`), so that an app refusing to shrink is
+/// noticed while a key is held down. `resize_scratchpad` only uses it
+/// when it stays larger than placed, at the same size, across resizes.
+///
+/// Returns `None` if the frame can't be read.
+pub fn scratchpad_native_frame(window: &WindowContainer) -> Option<Rect> {
+  window.native().frame().ok()
 }
 
 /// Gets the placement of a scratchpad window at the given position.
@@ -417,6 +408,7 @@ pub fn resize_scratchpad(
   }
 
   info!("Resizing scratchpad ({change:?} at {anchor:?}): {window}");
+  queue_resize_animation(window, state, config);
 
   // At a position, the size goes with that position, so that it stays
   // docked there (or at its configured position).
@@ -434,6 +426,18 @@ pub fn resize_scratchpad(
 
   set_scratchpad_placement(window, placement, state);
   remember_scratchpad_placement(window, state)
+}
+
+/// Asks for the next platform sync to animate a scratchpad window's
+/// resize, if `animations.scratchpad_resize` is enabled.
+fn queue_resize_animation(
+  window: &WindowContainer,
+  state: &mut WmState,
+  config: &UserConfig,
+) {
+  if config.value.animations.scratchpad_resize.enabled {
+    state.pending_scratchpad_resize = Some(window.id());
+  }
 }
 
 /// Records the current placement of a shown scratchpad window, after the
@@ -882,6 +886,27 @@ mod tests {
       .scratchpads
       .resized_size(&setup.key, ScratchpadPosition::Center)
       .is_some());
+  }
+
+  #[test]
+  fn resize_is_animated_only_when_enabled() {
+    let mut setup = Setup::new(Some("term"));
+    setup.place(setup.right_sidebar(400));
+
+    setup.resize(SizeChange::Grow, None);
+    assert_eq!(setup.state.pending_scratchpad_resize, None);
+
+    setup.config = UserConfig::mock_from_yaml(&format!(
+      "{CONFIG}animations:
+  scratchpad_resize:
+    enabled: true
+"
+    ));
+    setup.resize(SizeChange::Grow, None);
+    assert_eq!(
+      setup.state.pending_scratchpad_resize,
+      Some(setup.window.id())
+    );
   }
 
   #[test]

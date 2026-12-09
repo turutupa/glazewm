@@ -799,7 +799,7 @@ impl WindowManager {
       ),
       InvokeCommand::ResizeScratchpad(args) => {
         if let Ok(window) = subject_container.as_window_container() {
-          let actual_frame = scratchpad_native_frame(&window, state);
+          let actual_frame = scratchpad_native_frame(&window);
 
           resize_scratchpad(
             &window,
