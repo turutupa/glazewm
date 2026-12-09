@@ -874,6 +874,11 @@ pub fn start_drag_preview(
   };
 
   preview.sync_origin_zone();
+  tracing::debug!(
+    "Drag preview origin: grab {:?}, zone {:?}",
+    preview.grab_point,
+    preview.origin_zone
+  );
   state.drag_preview = Some(preview);
 
   Ok(())
@@ -930,7 +935,10 @@ fn update_preview(
     }
   }
 
-  info!("Drag preview target: {target:?}");
+  info!(
+    "Drag preview target at cursor ({}, {}), grab ({}, {}): {target:?}",
+    cursor.x, cursor.y, preview.grab_point.x, preview.grab_point.y
+  );
 
   let result = apply_target(preview, &target, window, state, gaps_config);
   queue_redraw(preview, state);
