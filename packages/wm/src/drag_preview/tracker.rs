@@ -328,6 +328,11 @@ impl PreviewTracker {
             pending.from_zone = from_zone;
           }
           _ => {
+            tracing::debug!(
+              "Drag preview candidate at cursor ({}, {}), in own area:                {from_zone}: {candidate:?}",
+              cursor.x,
+              cursor.y
+            );
             self.pending = Some(PendingTarget {
               target: candidate,
               since: now,
