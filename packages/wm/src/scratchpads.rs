@@ -535,6 +535,10 @@ pub struct Scratchpads {
   /// configured position).
   sizes: HashMap<(PlacementKey, ScratchpadPosition), ResizedSize>,
 
+  /// The window `resize-scratchpad` resized last, and its real size
+  /// (width and height) when it did (see `swap_resize_size`).
+  last_resize: Option<(Uuid, (i32, i32))>,
+
   /// Windows that stopped being scratchpads because the user placed them
   /// (see `release_scratchpad`). They aren't adopted by named scratchpads
   /// again, so that the user's window stays where they put it.
@@ -542,6 +546,26 @@ pub struct Scratchpads {
 }
 
 impl Scratchpads {
+  /// Records the real size of a window that `resize-scratchpad` is about
+  /// to resize.
+  ///
+  /// Returns the real size it had when it was resized before, if it was
+  /// also the last window resized, so that the caller can tell whether
+  /// the app followed that resize.
+  pub fn swap_resize_size(
+    &mut self,
+    window_id: Uuid,
+    size: Option<(i32, i32)>,
+  ) -> Option<(i32, i32)> {
+    let previous = self
+      .last_resize
+      .filter(|(id, _)| *id == window_id)
+      .map(|(_, size)| size);
+
+    self.last_resize = size.map(|size| (window_id, size));
+    previous
+  }
+
   /// Gets all scratchpad entries.
   pub fn entries(&self) -> &[ScratchpadEntry] {
     &self.entries

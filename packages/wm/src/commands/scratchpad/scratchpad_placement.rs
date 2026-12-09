@@ -335,6 +335,25 @@ fn scratchpad_margin(
     )
 }
 
+/// Whether the app refused the previous shrink of its window, e.g.
+/// because of its minimum size: it's shrinking again, the window is
+/// larger than where it was placed (`expected`), and its real size hasn't
+/// changed since it was last resized (`previous_size`).
+///
+/// A window that is larger but still changing size is taken to be
+/// catching up with its placement instead.
+fn is_refused_shrink(
+  change: SizeChange,
+  expected: &Rect,
+  actual: &Rect,
+  previous_size: Option<(i32, i32)>,
+) -> bool {
+  matches!(change, SizeChange::Shrink)
+    && (actual.width() > expected.width()
+      || actual.height() > expected.height())
+    && previous_size == Some((actual.width(), actual.height()))
+}
+
 /// Grows or shrinks a shown scratchpad window by `step` with the
 /// keyboard (see `resized_scratchpad_rect`).
 ///
@@ -351,8 +370,9 @@ fn scratchpad_margin(
 ///
 /// `actual_frame` is the window's real native frame (see
 /// `scratchpad_native_frame`), so that an app that refused the last
-/// resize (e.g. because of its minimum size) is resized from where it
-/// really is. Without it, the window is taken to be where it was placed.
+/// shrink (e.g. because of its minimum size) is resized from where it
+/// really is (see `is_refused_shrink`). Otherwise, and without it, the
+/// window is taken to be where it was placed.
 ///
 /// Does nothing (but log) if the window isn't a floating scratchpad.
 pub fn resize_scratchpad(
@@ -385,10 +405,22 @@ pub fn resize_scratchpad(
   let anchor = resize_anchor(state.scratchpads.dock(&key), configured);
 
   let placed = window.floating_placement();
-  let frame = match actual_frame {
+  let expected_frame =
+    placed.apply_delta(&window.total_border_delta()?, None);
+
+  let previous_size = state.scratchpads.swap_resize_size(
+    window.id(),
+    actual_frame.map(|frame| (frame.width(), frame.height())),
+  );
+
+  // The real frame is only used when the app refused the last shrink.
+  // Otherwise it can lag behind the placement (e.g. while the app is
+  // still redrawing at its new size), and resizing from it would make
+  // the window jump back.
+  let frame = match actual_frame.filter(|actual_frame| {
+    is_refused_shrink(change, &expected_frame, actual_frame, previous_size)
+  }) {
     Some(actual_frame) => {
-      let expected_frame =
-        placed.apply_delta(&window.total_border_delta()?, None);
       ScratchpadFrame::new(placed.clone(), &expected_frame, actual_frame)
     }
     None => ScratchpadFrame::at(placed.clone()),
@@ -550,7 +582,7 @@ mod tests {
   use wm_common::ScratchpadPosition;
   use wm_platform::{Dispatcher, LengthValue, NativeWindow, Rect};
 
-  use super::resize_scratchpad;
+  use super::{is_refused_shrink, resize_scratchpad};
   use crate::{
     models::{Monitor, NonTilingWindow, WindowContainer, Workspace},
     scratchpads::{
@@ -810,10 +842,12 @@ mod tests {
     let placed = setup.right_sidebar(250);
     setup.place(placed.clone());
 
-    // The app kept its left edge and its minimum width of 300px.
+    // The app kept its left edge and its minimum width of 300px, and
+    // stays at that size: the second shrink sees it didn't follow.
     let actual =
       Rect::from_xy(placed.left, placed.top, 300, placed.height());
 
+    setup.resize(SizeChange::Shrink, Some(&actual));
     setup.resize(SizeChange::Shrink, Some(&actual));
 
     let flush = setup.right_sidebar(300);
@@ -825,6 +859,93 @@ mod tests {
         .resized_size(&setup.key, ScratchpadPosition::Right),
       Some(setup.expected_size(&flush, ScratchpadPosition::Right))
     );
+  }
+
+  #[test]
+  fn lagging_window_does_not_jump_back_when_grown() {
+    let mut setup = Setup::new(Some("term"));
+    setup.place(setup.right_sidebar(400));
+
+    // The app is still redrawing at a smaller size between presses, as
+    // with key repeat. Each press grows from the placement regardless.
+    for (press, lagging_width) in [(1, 380), (2, 400), (3, 420)] {
+      let lagging = setup.right_sidebar(lagging_width);
+      setup.resize(SizeChange::Grow, Some(&lagging));
+
+      assert_eq!(
+        setup.window.floating_placement(),
+        setup.right_sidebar(400 + press * setup.width_step())
+      );
+    }
+  }
+
+  #[test]
+  fn catching_up_window_keeps_shrinking() {
+    let mut setup = Setup::new(Some("term"));
+    setup.place(setup.right_sidebar(800));
+
+    // Still larger than placed, but its size changes between presses.
+    setup.resize(SizeChange::Shrink, Some(&setup.right_sidebar(820)));
+    setup.resize(SizeChange::Shrink, Some(&setup.right_sidebar(790)));
+
+    assert_eq!(
+      setup.window.floating_placement(),
+      setup.right_sidebar(800 - 2 * setup.width_step())
+    );
+  }
+
+  #[test]
+  fn refused_shrink_needs_an_unchanged_larger_size() {
+    let expected = Rect::from_xy(0, 0, 250, 600);
+    let larger = Rect::from_xy(0, 0, 300, 600);
+
+    assert!(is_refused_shrink(
+      SizeChange::Shrink,
+      &expected,
+      &larger,
+      Some((300, 600))
+    ));
+
+    // Not when growing, with no earlier resize, while the size changes,
+    // or once it's at its placement.
+    assert!(!is_refused_shrink(
+      SizeChange::Grow,
+      &expected,
+      &larger,
+      Some((300, 600))
+    ));
+    assert!(!is_refused_shrink(
+      SizeChange::Shrink,
+      &expected,
+      &larger,
+      None
+    ));
+    assert!(!is_refused_shrink(
+      SizeChange::Shrink,
+      &expected,
+      &larger,
+      Some((320, 600))
+    ));
+    assert!(!is_refused_shrink(
+      SizeChange::Shrink,
+      &expected,
+      &expected,
+      Some((250, 600))
+    ));
+  }
+
+  #[test]
+  fn resize_size_is_only_kept_for_the_same_window() {
+    let mut scratchpads = crate::scratchpads::Scratchpads::default();
+    let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+
+    assert_eq!(scratchpads.swap_resize_size(first, Some((1, 2))), None);
+    assert_eq!(
+      scratchpads.swap_resize_size(first, Some((3, 4))),
+      Some((1, 2))
+    );
+    assert_eq!(scratchpads.swap_resize_size(second, Some((5, 6))), None);
+    assert_eq!(scratchpads.swap_resize_size(first, None), None);
   }
 
   #[test]
