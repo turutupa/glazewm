@@ -32,6 +32,7 @@ use super::{
     DropLayout, DropNode, DropNodeKind, DropPlacement, DropTarget,
     Hysteresis,
   },
+  grab_move::{edge_room, thresholds, GrabDirection, GrabMoves},
   placement::{
     apply_layout_sizes, attach_dragged_window, containers_by_id,
     detach_dragged_window, displayed_layouts, layout_matches_tree,
@@ -61,8 +62,11 @@ pub struct DragPreview {
   /// Workspace the window started in.
   origin_workspace: Workspace,
 
-  /// The window's rect at its origin.
+  /// The window's rect at its origin, with its direction targets.
   origin_zone: OriginZone,
+
+  /// Cursor position when the drag started.
+  grab_point: Point,
 
   /// Frozen layouts of the displayed workspaces without the window.
   layouts: Vec<DropLayout>,
@@ -276,6 +280,110 @@ impl OriginSlot {
       },
     })
   }
+
+  /// Gets the drop target for moving the window in a direction from this
+  /// slot: the window on that side of the group it was in. Must be called
+  /// with the window taken out.
+  ///
+  /// The group is the window's original parent (its siblings), or the
+  /// sibling left in its place if that parent was flattened. With `axis`
+  /// the direction's axis:
+  ///
+  ///  1. If the parent already runs along `axis` and the window is at that
+  ///     end of it, nothing changes (`None`).
+  ///  2. A group running along `axis` gets the window at that end.
+  ///  3. Else, if the group's parent runs along `axis`, the window goes
+  ///     beside the group in it.
+  ///  4. Else, the group is wrapped with the window in a new split along
+  ///     `axis` (a workspace group: its children are wrapped, and the
+  ///     workspace turns to `axis`).
+  ///
+  /// E.g. `H[a b]` up gives `V[a b]`, down `V[b a]`; `V[a b]` left gives
+  /// `H[a b]`; `H[a V[b c]]` up gives `V[a b c]`; `H[a b c]` up gives
+  /// `V[a H[b c]]`. Moving `b` left in `H[a V[b c]]` gives `H[a b c]`.
+  ///
+  /// Returns `None` if the target is the original layout or can't be
+  /// expressed in the frozen layout.
+  fn direction_target(
+    &self,
+    direction: GrabDirection,
+    workspace_id: Uuid,
+    layouts: &[DropLayout],
+  ) -> Option<DropTarget> {
+    let axis = direction.axis();
+    let after = direction.is_after();
+
+    let is_at_end = if after {
+      self.index == self.sibling_ids.len()
+    } else {
+      self.index == 0
+    };
+
+    if self.parent_direction == axis && is_at_end {
+      return None;
+    }
+
+    let layout = layouts
+      .iter()
+      .find(|layout| layout.workspace.id == workspace_id)?;
+
+    let group_id = if self.parent.is_detached() {
+      let [sibling_id] = self.sibling_ids.as_slice() else {
+        return None;
+      };
+      *sibling_id
+    } else {
+      self.parent.id()
+    };
+
+    let (mut parent, mut group) =
+      find_with_parent(&layout.workspace, group_id, None)?;
+
+    // A workspace with a single child is arranged as that child.
+    if group.kind == DropNodeKind::Workspace {
+      match group.children.as_slice() {
+        [] => return None,
+        [child] => {
+          parent = Some(group);
+          group = child;
+        }
+        _ => {}
+      }
+    }
+
+    let placement = if group.kind != DropNodeKind::Window
+      && group.tiling_direction == axis
+    {
+      DropPlacement::Insert {
+        parent_id: group.id,
+        index: if after { group.children.len() } else { 0 },
+      }
+    } else {
+      match parent {
+        Some(parent) if parent.tiling_direction == axis => {
+          let index = parent
+            .children
+            .iter()
+            .position(|child| child.id == group.id)?;
+
+          DropPlacement::Insert {
+            parent_id: parent.id,
+            index: index + usize::from(after),
+          }
+        }
+        _ => DropPlacement::Split {
+          anchor_id: group.id,
+          tiling_direction: axis,
+          after,
+        },
+      }
+    };
+
+    Some(DropTarget {
+      workspace_id,
+      placement,
+    })
+  }
 }
 
 /// Puts the window back in the tree if a failed step left it detached,
@@ -324,7 +432,7 @@ struct Snapshot {
   /// The window's workspace.
   workspace: Workspace,
 
-  /// The window's rect.
+  /// The window's rect, with its direction targets.
   origin_zone: OriginZone,
 
   /// Drop target equivalent to the window's position, if any.
@@ -335,9 +443,11 @@ struct Snapshot {
 }
 
 /// Snapshots the tree around the dragged window at its current
-/// position. The tree is left unchanged.
+/// position, with direction targets relative to that position for a
+/// drag grabbed at `grab_point`. The tree is left unchanged.
 fn snapshot(
   window: &TilingWindow,
+  grab_point: &Point,
   state: &WmState,
 ) -> anyhow::Result<Snapshot> {
   let workspace =
@@ -346,11 +456,15 @@ fn snapshot(
     workspace.monitor().context("Workspace has no monitor.")?;
   let checkpoint = TreeCheckpoint::capture(&workspace);
   let origin_slot = OriginSlot::of(window)?;
+  let rect = window.to_rect()?;
+  let scale_factor = monitor.native_properties().scale_factor;
 
-  let origin_zone = OriginZone {
-    rect: window.to_rect()?,
-    scale_factor: monitor.native_properties().scale_factor,
-  };
+  let monitor_rects = state
+    .monitors()
+    .iter()
+    .filter_map(|monitor| monitor.to_rect().ok())
+    .collect::<Vec<_>>();
+  let room = edge_room(grab_point, &monitor.to_rect()?, &monitor_rects);
 
   // Take the window out to see the other windows' layout, then put
   // everything back exactly.
@@ -358,11 +472,24 @@ fn snapshot(
     let layouts = displayed_layouts(state)?;
     let origin_equivalent =
       origin_slot.drop_target(workspace.id(), &layouts);
-    Ok((layouts, origin_equivalent))
+    let targets = GrabDirection::ALL.map(|direction| {
+      origin_slot.direction_target(direction, workspace.id(), &layouts)
+    });
+    Ok((layouts, origin_equivalent, targets))
   });
 
   restore_origin(window, &checkpoint, state)?;
-  let (layouts, origin_equivalent) = frozen?;
+  let (layouts, origin_equivalent, targets) = frozen?;
+
+  let origin_zone = OriginZone {
+    moves: Some(GrabMoves {
+      grab_point: grab_point.clone(),
+      thresholds: thresholds(&rect, scale_factor, room),
+      targets,
+    }),
+    rect,
+    scale_factor,
+  };
 
   Ok(Snapshot {
     checkpoint,
@@ -388,15 +515,26 @@ fn tracker_for(snapshot: &Snapshot) -> PreviewTracker {
 /// The original checkpoint (and the origin zone) are kept if it can
 /// still be restored. Otherwise, the current position becomes the new
 /// origin, and is what the window is shown at.
+///
+/// Direction targets are relative to the origin, so they're only
+/// re-taken while the window is shown there. Otherwise they're dropped
+/// for the rest of the drag, rather than kept against stale layouts.
 fn refresh(
   preview: &mut DragPreview,
   window: &TilingWindow,
   state: &WmState,
 ) -> anyhow::Result<()> {
-  let snapshot = snapshot(window, state)?;
+  let snapshot = snapshot(window, &preview.grab_point, state)?;
 
   if preview.checkpoint.can_restore() {
     preview.tracker.clear_pending();
+
+    preview.origin_zone.moves =
+      if *preview.tracker.committed() == PreviewTarget::Origin {
+        snapshot.origin_zone.moves
+      } else {
+        None
+      };
   } else {
     info!("Drag preview origin changed; using the current position.");
     preview.tracker = tracker_for(&snapshot);
@@ -566,11 +704,17 @@ fn queue_redraw(preview: &DragPreview, state: &mut WmState) {
 
 /// Starts a drag preview for a tiling window that started being moved.
 ///
+/// `grab_point` is the cursor position when the drag started; inside the
+/// window's own rect, targets are picked by the cursor's displacement
+/// from it (see `grab_move`).
+///
 /// The committed target starts at the window's origin, so nothing moves
-/// until the cursor clearly leaves the window's own rect for another
-/// zone. Any leftover preview is ended first and never reused.
+/// until the cursor clearly moves away from the grab point or leaves the
+/// window's own rect for another zone. Any leftover preview is ended
+/// first and never reused.
 pub fn start_drag_preview(
   window: &TilingWindow,
+  grab_point: &Point,
   state: &mut WmState,
 ) -> anyhow::Result<()> {
   info!("Starting drag preview: {}", window.as_window_container()?);
@@ -589,7 +733,7 @@ pub fn start_drag_preview(
   let origin_monitor =
     window.monitor().context("Window has no monitor.")?;
 
-  let snapshot = snapshot(window, state)?;
+  let snapshot = snapshot(window, grab_point, state)?;
 
   let mut preview = DragPreview {
     window_id: window.id(),
@@ -597,6 +741,7 @@ pub fn start_drag_preview(
     checkpoint: snapshot.checkpoint,
     origin_workspace: snapshot.workspace,
     origin_zone: snapshot.origin_zone,
+    grab_point: grab_point.clone(),
     layouts: snapshot.layouts,
     had_focus,
     origin_monitor_id: origin_monitor.id(),
@@ -1143,13 +1288,217 @@ mod tests {
     }
   }
 
+  /// Starts a drag preview grabbed at the given point.
+  fn start_at(
+    window: &TilingWindow,
+    grab_point: &Point,
+    state: &mut WmState,
+  ) {
+    start_drag_preview(window, grab_point, state)
+      .expect("Start should work.");
+  }
+
+  /// Starts a drag preview grabbed at the window's center.
+  fn start(window: &TilingWindow, state: &mut WmState) {
+    let center =
+      window.to_rect().expect("Window has a rect.").center_point();
+    start_at(window, &center, state);
+  }
+
+  /// A point offset from another.
+  fn offset(point: &Point, dx: i32, dy: i32) -> Point {
+    Point {
+      x: point.x + dx,
+      y: point.y + dy,
+    }
+  }
+
+  /// Rests at each point in turn (a second apart) and describes the
+  /// workspace after each.
+  fn rest_each(
+    points: &[Point],
+    workspace: &Workspace,
+    names: &[(Uuid, &str)],
+    state: &mut WmState,
+  ) -> Vec<String> {
+    let config = GapsConfig::default();
+    let t0 = Instant::now();
+
+    points
+      .iter()
+      .zip(0u64..)
+      .map(|(point, i)| {
+        rest_at(point, t0 + Duration::from_secs(i), state, &config);
+        describe(&workspace.clone().into(), names)
+      })
+      .collect()
+  }
+
+  /// `H[x b]` (or `V[x b]`) with `x` dragged.
+  fn pair(
+    direction: TilingDirection,
+  ) -> (WmState, Workspace, [TilingWindow; 2]) {
+    let x = TilingWindow::mock().tiling_size(0.5).call();
+    let b = TilingWindow::mock().tiling_size(0.5).call();
+    let (state, workspace) =
+      state_with(direction, vec![x.clone().into(), b.clone().into()]);
+
+    drag(&x);
+    (state, workspace, [x, b])
+  }
+
+  #[test]
+  fn moving_up_in_horizontal_pair_stacks_vertically() {
+    let (mut state, workspace, [x, b]) = pair(TilingDirection::Horizontal);
+    let names = [(x.id(), "x"), (b.id(), "b")];
+    let before = sizes(&[&x, &b]);
+    let grab = x.to_rect().expect("Window has a rect.").center_point();
+
+    start_at(&x, &grab, &mut state);
+
+    let shapes = rest_each(
+      &[
+        // Under the threshold: nothing.
+        offset(&grab, 0, -15),
+        offset(&grab, 15, 10),
+        // Up, down, then back to the grab point.
+        offset(&grab, 0, -80),
+        offset(&grab, 5, 80),
+        grab.clone(),
+      ],
+      &workspace,
+      &names,
+      &mut state,
+    );
+
+    assert_eq!(
+      shapes,
+      ["H[x b]", "H[x b]", "H[V[x b]]", "H[V[b x]]", "H[x b]"]
+    );
+    assert_eq!(sizes(&[&x, &b]), before);
+  }
+
+  #[test]
+  fn moving_left_in_vertical_pair_puts_side_by_side() {
+    let (mut state, workspace, [x, b]) = pair(TilingDirection::Vertical);
+    let names = [(x.id(), "x"), (b.id(), "b")];
+    let grab = x.to_rect().expect("Window has a rect.").center_point();
+
+    start_at(&x, &grab, &mut state);
+
+    let shapes = rest_each(
+      &[
+        // Up: `x` is already on top.
+        offset(&grab, 0, -80),
+        offset(&grab, -80, 0),
+      ],
+      &workspace,
+      &names,
+      &mut state,
+    );
+
+    assert_eq!(shapes, ["V[x b]", "V[H[x b]]"]);
+  }
+
+  #[test]
+  fn moving_up_from_column_beside_split_stacks_all() {
+    // `H[x V[a b]]`: up gives `V[x a b]`, right `H[V[a b] x]`.
+    let (mut state, workspace, [a, x, b]) = two_columns();
+    let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
+    let grab = x.to_rect().expect("Window has a rect.").center_point();
+
+    start_at(&x, &grab, &mut state);
+
+    let shapes = rest_each(
+      &[offset(&grab, 0, -80), offset(&grab, 80, 0), grab.clone()],
+      &workspace,
+      &names,
+      &mut state,
+    );
+
+    assert_eq!(shapes, ["V[x a b]", "H[V[a b] x]", "H[x V[a b]]"]);
+  }
+
+  #[test]
+  fn moving_up_from_middle_of_three_wraps_the_rest() {
+    // `H[a x b]`: up gives `V[x H[a b]]`; cancel restores exactly.
+    let (mut state, workspace, [a, x, b]) = three_windows();
+    let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
+    let before = sizes(&[&a, &x, &b]);
+    let grab = x.to_rect().expect("Window has a rect.").center_point();
+
+    start_at(&x, &grab, &mut state);
+
+    let shapes =
+      rest_each(&[offset(&grab, 0, -80)], &workspace, &names, &mut state);
+    assert_eq!(shapes, ["V[x H[a b]]"]);
+
+    cancel_drag_preview(&mut state).expect("Cancel should work.");
+    assert_eq!(describe(&workspace.clone().into(), &names), "H[a x b]");
+    assert_eq!(sizes(&[&a, &x, &b]), before);
+  }
+
+  #[test]
+  fn moving_left_out_of_nested_split_joins_parent() {
+    // `H[a V[x b]]`: left gives `H[a x b]`, up is the origin.
+    let a = TilingWindow::mock().tiling_size(0.5).call();
+    let x = TilingWindow::mock().tiling_size(0.5).call();
+    let b = TilingWindow::mock().tiling_size(0.5).call();
+    let split = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![x.clone().into(), b.clone().into()])
+      .call();
+    let (mut state, workspace) = state_with(
+      TilingDirection::Horizontal,
+      vec![a.clone().into(), split.clone().into()],
+    );
+    split.set_tiling_size(0.5);
+    drag(&x);
+    let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
+    let grab = x.to_rect().expect("Window has a rect.").center_point();
+
+    start_at(&x, &grab, &mut state);
+
+    let shapes = rest_each(
+      &[offset(&grab, 0, -80), offset(&grab, -80, 0)],
+      &workspace,
+      &names,
+      &mut state,
+    );
+
+    assert_eq!(shapes, ["H[a V[x b]]", "H[a x b]"]);
+  }
+
+  #[test]
+  fn title_bar_grab_with_tiny_moves_never_reflows() {
+    let (mut state, workspace, [a, x, b]) = three_windows();
+    let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
+    let x_rect = x.to_rect().expect("Window has a rect.");
+    let grab = Point {
+      x: x_rect.center_point().x,
+      y: x_rect.top + 15,
+    };
+
+    start_at(&x, &grab, &mut state);
+
+    // Up is capped by the room left above (see `EDGE_ROOM_FRACTION`), so
+    // only moves under 11 px count as tiny there.
+    let points = [(-12, 0), (12, 0), (0, -8), (0, 12), (9, 9), (-6, -6)]
+      .iter()
+      .map(|(dx, dy)| offset(&grab, *dx, *dy))
+      .collect::<Vec<_>>();
+    let shapes = rest_each(&points, &workspace, &names, &mut state);
+
+    assert!(shapes.iter().all(|shape| shape == "H[a x b]"), "{shapes:?}");
+  }
+
   #[test]
   fn start_leaves_tree_unchanged() {
     let (mut state, workspace, [a, x, b]) = three_windows();
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
     let before = sizes(&[&a, &x, &b]);
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     assert_eq!(describe(&workspace.clone().into(), &names), "H[a x b]");
     assert_eq!(sizes(&[&a, &x, &b]), before);
@@ -1167,7 +1516,7 @@ mod tests {
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
     let before = sizes(&[&a, &x, &b]);
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     // Far left edge of the screen: insert before `a`.
     let left = from_left(&workspace, 60);
@@ -1197,7 +1546,7 @@ mod tests {
     let x_center = x.to_rect().expect("Window has a rect.").center_point();
     let t0 = Instant::now();
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     // Top of `a`: split it vertically with `x` on top.
     let a_rect = a.to_rect().expect("Window has a rect.");
@@ -1220,7 +1569,7 @@ mod tests {
     let (mut state, workspace, [a, x, b]) = three_windows();
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     let right = from_right(&workspace, 60);
     rest_at(&right, Instant::now(), &mut state, &config);
@@ -1247,7 +1596,7 @@ mod tests {
     let (mut state, workspace, [a, x, b]) = three_windows();
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     rest_at(
       &from_left(&workspace, 60),
@@ -1290,7 +1639,7 @@ mod tests {
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
     let before = sizes(&[&a, &x, &b]);
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     rest_at(
       &from_left(&workspace, 60),
@@ -1324,7 +1673,7 @@ mod tests {
     );
     drag(&x);
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     let preview = state.drag_preview.as_ref().expect("Preview is active.");
     let expected = DropTarget {
@@ -1370,7 +1719,7 @@ mod tests {
     let config = GapsConfig::default();
     let (mut state, _workspace, [_a, x, _b]) = three_windows();
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     // The dragged window stops being dragged (e.g. it was replaced).
     x.set_active_drag(None);
@@ -1390,7 +1739,7 @@ mod tests {
     let config = GapsConfig::default();
     let (mut state, workspace, [a, x, b]) = three_windows();
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     // Another window is opened mid-drag.
     let c = TilingWindow::mock().call();
@@ -1428,12 +1777,12 @@ mod tests {
     for cursor_x in (x_rect.left..x_rect.right).step_by(20) {
       cancel_drag_preview(&mut state).expect("Cancel should work.");
       drag(&x);
-      start_drag_preview(&x, &mut state).expect("Start should work.");
 
       let cursor = Point {
         x: cursor_x,
         y: x_rect.top + 15,
       };
+      start_at(&x, &cursor, &mut state);
       rest_at(&cursor, Instant::now(), &mut state, &config);
 
       let shape = describe(&workspace.clone().into(), &names);
@@ -1454,12 +1803,11 @@ mod tests {
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
     let x_rect = x.to_rect().expect("Window has a rect.");
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
-
     let cursor = Point {
       x: x_rect.center_point().x,
       y: x_rect.top + 15,
     };
+    start_at(&x, &cursor, &mut state);
     rest_at(&cursor, Instant::now(), &mut state, &config);
 
     assert_eq!(describe(&workspace.clone().into(), &names), "H[x V[a b]]");
@@ -1477,7 +1825,7 @@ mod tests {
     let a_rect = a.to_rect().expect("Window has a rect.");
     let t0 = Instant::now();
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     // Right edge of `a`: split it, `x` after it.
     let right_of_a = Point {
@@ -1525,7 +1873,7 @@ mod tests {
     let (mut state, monitor, first, second, [a, x, c]) = two_workspaces();
     let names = [(a.id(), "a"), (x.id(), "x"), (c.id(), "c")];
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     // Workspace switch mid-drag.
     set_focused_descendant(&c.clone().into(), None);
@@ -1551,7 +1899,7 @@ mod tests {
     let (mut state, monitor, first, second, [a, x, c]) = two_workspaces();
     let names = [(a.id(), "a"), (x.id(), "x"), (c.id(), "c")];
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
     set_focused_descendant(&c.clone().into(), None);
 
     let left = from_left(&second, 60);
@@ -1590,7 +1938,7 @@ mod tests {
     drag(&x);
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
     rest_at(
       &from_left(&left_workspace, 60),
       Instant::now(),
@@ -1652,7 +2000,7 @@ mod tests {
     );
     drag(&x);
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
 
     // The other monitor's windows are resized mid-drag.
     first.set_tiling_size(0.7);
@@ -1682,7 +2030,7 @@ mod tests {
       (floating.id(), "f"),
     ];
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
     rest_at(
       &from_left(&workspace, 60),
       Instant::now(),
@@ -1711,7 +2059,7 @@ mod tests {
     let (mut state, workspace, [a, x, b]) = three_windows();
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
     rest_at(
       &from_left(&workspace, 60),
       Instant::now(),
@@ -1738,7 +2086,7 @@ mod tests {
     let (mut state, workspace, [a, x, b]) = three_windows();
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
     rest_at(
       &from_left(&workspace, 60),
       Instant::now(),
@@ -1761,7 +2109,7 @@ mod tests {
     let (mut state, workspace, [_a, x, _b]) = three_windows();
     let t0 = Instant::now();
 
-    start_drag_preview(&x, &mut state).expect("Start should work.");
+    start(&x, &mut state);
     update_drag_preview(
       &from_left(&workspace, 60),
       t0,
