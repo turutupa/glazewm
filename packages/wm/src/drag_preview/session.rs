@@ -204,27 +204,69 @@ struct OriginSlot {
   /// Number of tiling siblings before the window.
   index: usize,
 
-  /// IDs of the other tiling windows in the original parent (at any
-  /// depth): the group the window was in.
-  group_window_ids: HashSet<Uuid>,
+  /// IDs of the tiling windows (at any depth) in the sibling next to the
+  /// window that direction targets move it with (see `neighbour`).
+  /// Empty if the window has no tiling siblings.
+  neighbour_window_ids: HashSet<Uuid>,
+}
+
+/// Gets the IDs of the tiling windows in a container (itself included).
+fn tiling_window_ids(container: &Container) -> HashSet<Uuid> {
+  container
+    .self_and_descendants()
+    .filter(Container::is_tiling_window)
+    .map(|container| container.id())
+    .collect()
+}
+
+/// Gets the sibling next to the window that it's moved with across its
+/// group's axis: the only neighbour of a window at either end of its
+/// group, or for a window between two others, the one on the side of the
+/// window it was grabbed on (the previous one if grabbed at the center).
+fn neighbour(
+  window: &TilingWindow,
+  grab_point: &Point,
+  parent_direction: &TilingDirection,
+) -> anyhow::Result<Option<Container>> {
+  let is_tiling =
+    |container: &Container| container.as_tiling_container().is_ok();
+  let previous = window.prev_siblings().find(is_tiling);
+  let next = window.next_siblings().find(is_tiling);
+
+  let (previous, next) = match (previous, next) {
+    (Some(previous), Some(next)) => (previous, next),
+    (only, None) | (None, only) => return Ok(only),
+  };
+
+  let center = window.to_rect()?.center_point();
+  let is_before_center = match parent_direction {
+    TilingDirection::Horizontal => grab_point.x <= center.x,
+    TilingDirection::Vertical => grab_point.y <= center.y,
+  };
+
+  Ok(Some(if is_before_center { previous } else { next }))
 }
 
 impl OriginSlot {
-  /// Records the window's slot.
-  fn of(window: &TilingWindow) -> anyhow::Result<Self> {
+  /// Records the window's slot, for a drag grabbed at `grab_point`.
+  fn of(
+    window: &TilingWindow,
+    grab_point: &Point,
+  ) -> anyhow::Result<Self> {
     let parent = window.parent().context("No parent.")?;
+    let parent_direction =
+      parent.as_direction_container()?.tiling_direction();
 
     Ok(Self {
-      group_window_ids: parent
-        .descendants()
-        .filter(|container| {
-          container.is_tiling_window() && container.id() != window.id()
-        })
-        .map(|container| container.id())
-        .collect(),
-      parent_direction: parent
-        .as_direction_container()?
-        .tiling_direction(),
+      neighbour_window_ids: neighbour(
+        window,
+        grab_point,
+        &parent_direction,
+      )?
+      .map_or_else(HashSet::new, |neighbour| {
+        tiling_window_ids(&neighbour)
+      }),
+      parent_direction,
       sibling_ids: window.tiling_siblings().map(|s| s.id()).collect(),
       index: window
         .prev_siblings()
@@ -293,30 +335,33 @@ impl OriginSlot {
   }
 
   /// Gets the drop target for moving the window in a direction from this
-  /// slot: the window on that side of the group it was in. Must be called
-  /// with the window taken out.
+  /// slot: on that side of its neighbour (see `neighbour`). Must be
+  /// called with the window taken out.
   ///
-  /// The group is the windows left in the window's original parent. In
-  /// the frozen layout they're found by their IDs (see `find_group`), as
-  /// taking the window out may have flattened the parent away or merged
-  /// the group into its grandparent. With `axis` the direction's axis:
+  /// The neighbour is the sibling the window is stacked with, so that in a
+  /// row of three, one window can be moved beside the window next to it
+  /// without the third. With two siblings, it's the whole group. In the
+  /// frozen layout its windows are found by their IDs (see `find_group`),
+  /// as taking the window out may have flattened the parent away or merged
+  /// the neighbour into its grandparent. With `axis` the direction's axis:
   ///
   ///  1. If the original parent runs along `axis` (the window would only
   ///     be reordered within its group), or the window was alone in its
   ///     workspace, there's no target (`None`): the own area stays the
   ///     origin, and reordering goes through the neighbour zones.
-  ///  2. A group running along `axis` gets the window at that end.
-  ///  3. Else, if the group's parent runs along `axis`, the window goes
-  ///     beside the group in it.
-  ///  4. Else, the group is wrapped with the window in a new split along
-  ///     `axis` (a whole workspace group: the workspace turns to `axis`,
+  ///  2. A neighbour running along `axis` gets the window at that end.
+  ///  3. Else, if the neighbour's parent runs along `axis`, the window
+  ///     goes beside the neighbour in it.
+  ///  4. Else, the neighbour is wrapped with the window in a new split
+  ///     along `axis` (a whole workspace: the workspace turns to `axis`,
   ///     with its old children wrapped beside the window).
   ///
   /// The result is flattened as the tree normally is, e.g. `H[a b]` up
   /// gives `V[a b]`, down `V[b a]`; `V[a b]` left gives `H[a b]`;
   /// `H[a V[b c]]` up gives `V[a b c]`; `H[a b c]` up gives
-  /// `V[a H[b c]]`. Moving `b` left in `H[a V[b c]]` gives `H[a b c]`, and
-  /// in `H[a V[b H[c d]]]` gives `H[a b c d]`.
+  /// `H[V[a b] c]`; `c` down in `H[a V[b d] c]` gives `H[a V[b d c]]`.
+  /// Moving `b` left in `H[a V[b c]]` gives `H[a b c]`, and in
+  /// `H[a V[b H[c d]]]` gives `H[a b c d]`.
   ///
   /// Returns `None` if the target is the original layout or can't be
   /// expressed in the frozen layout.
@@ -332,7 +377,9 @@ impl OriginSlot {
     // Along the group's own axis, reordering goes through the neighbour
     // zones. A window alone in its workspace has no group, so its own area
     // is always the origin.
-    if self.parent_direction == axis || self.group_window_ids.is_empty() {
+    if self.parent_direction == axis
+      || self.neighbour_window_ids.is_empty()
+    {
       return None;
     }
 
@@ -340,71 +387,74 @@ impl OriginSlot {
       .iter()
       .find(|layout| layout.workspace.id == workspace_id)?;
 
-    let placement =
-      match find_group(&layout.workspace, None, &self.group_window_ids)? {
-        Group::Node { node, .. }
-          if node.kind != DropNodeKind::Window
-            && node.tiling_direction == axis =>
-        {
-          DropPlacement::Insert {
-            parent_id: node.id,
-            index: if after { node.children.len() } else { 0 },
-          }
-        }
-        Group::Node {
-          node,
-          parent: Some(parent),
-        } => {
-          let index = parent
-            .children
-            .iter()
-            .position(|child| child.id == node.id)?;
-
-          if parent.tiling_direction == axis {
-            DropPlacement::Insert {
-              parent_id: parent.id,
-              index: index + usize::from(after),
-            }
-          } else if node.kind == DropNodeKind::Window {
-            DropPlacement::Split {
-              anchor_id: node.id,
-              tiling_direction: axis,
-              after,
-            }
-          } else {
-            DropPlacement::Wrap {
-              parent_id: parent.id,
-              start: index,
-              end: index + 1,
-              tiling_direction: axis,
-              after,
-            }
-          }
-        }
-        Group::Node { node, parent: None } => DropPlacement::Wrap {
+    let placement = match find_group(
+      &layout.workspace,
+      None,
+      &self.neighbour_window_ids,
+    )? {
+      Group::Node { node, .. }
+        if node.kind != DropNodeKind::Window
+          && node.tiling_direction == axis =>
+      {
+        DropPlacement::Insert {
           parent_id: node.id,
-          start: 0,
-          end: node.children.len(),
-          tiling_direction: axis,
-          after,
-        },
-        Group::Run { parent, start, end } => {
-          if parent.tiling_direction == axis {
-            DropPlacement::Insert {
-              parent_id: parent.id,
-              index: if after { end } else { start },
-            }
-          } else {
-            DropPlacement::Wrap {
-              parent_id: parent.id,
-              start,
-              end,
-              tiling_direction: axis,
-              after,
-            }
+          index: if after { node.children.len() } else { 0 },
+        }
+      }
+      Group::Node {
+        node,
+        parent: Some(parent),
+      } => {
+        let index = parent
+          .children
+          .iter()
+          .position(|child| child.id == node.id)?;
+
+        if parent.tiling_direction == axis {
+          DropPlacement::Insert {
+            parent_id: parent.id,
+            index: index + usize::from(after),
+          }
+        } else if node.kind == DropNodeKind::Window {
+          DropPlacement::Split {
+            anchor_id: node.id,
+            tiling_direction: axis,
+            after,
+          }
+        } else {
+          DropPlacement::Wrap {
+            parent_id: parent.id,
+            start: index,
+            end: index + 1,
+            tiling_direction: axis,
+            after,
           }
         }
-      };
+      }
+      Group::Node { node, parent: None } => DropPlacement::Wrap {
+        parent_id: node.id,
+        start: 0,
+        end: node.children.len(),
+        tiling_direction: axis,
+        after,
+      },
+      Group::Run { parent, start, end } => {
+        if parent.tiling_direction == axis {
+          DropPlacement::Insert {
+            parent_id: parent.id,
+            index: if after { end } else { start },
+          }
+        } else {
+          DropPlacement::Wrap {
+            parent_id: parent.id,
+            start,
+            end,
+            tiling_direction: axis,
+            after,
+          }
+        }
+      }
+    };
 
     Some(DropTarget {
       workspace_id,
@@ -583,7 +633,7 @@ fn snapshot(
   let monitor =
     workspace.monitor().context("Workspace has no monitor.")?;
   let checkpoint = TreeCheckpoint::capture(&workspace);
-  let origin_slot = OriginSlot::of(window)?;
+  let origin_slot = OriginSlot::of(window, grab_point)?;
   let rect = window.to_rect()?;
   let scale_factor = monitor.native_properties().scale_factor;
 
@@ -1556,22 +1606,96 @@ mod tests {
   }
 
   #[test]
-  fn moving_up_from_middle_of_three_wraps_the_rest() {
-    // `H[a x b]`: up gives `V[x H[a b]]`; cancel restores exactly.
-    let (mut state, workspace, [a, x, b]) = three_windows();
-    let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
-    let before = sizes(&[&a, &x, &b]);
+  fn moving_up_from_middle_of_three_stacks_with_grabbed_side() {
+    // `H[a x b]`: up stacks `x` with the neighbour on the side it was
+    // grabbed on (`a` at the center); cancel restores exactly.
+    let expected = [
+      (-20, "H[V[x a] b]"),
+      (0, "H[V[x a] b]"),
+      (20, "H[a V[x b]]"),
+    ];
+
+    for (grab_dx, shape) in expected {
+      let (mut state, workspace, [a, x, b]) = three_windows();
+      let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
+      let before = sizes(&[&a, &x, &b]);
+      let center = x.to_rect().expect("Window has a rect.").center_point();
+      let grab = offset(&center, grab_dx, 0);
+
+      start_at(&x, &grab, &mut state);
+
+      let shapes = rest_each(
+        &[offset(&grab, 0, -80)],
+        &workspace,
+        &names,
+        &mut state,
+      );
+      assert_eq!(shapes, [shape], "grabbed at {grab_dx}");
+
+      cancel_drag_preview(&mut state).expect("Cancel should work.");
+      assert_eq!(describe(&workspace.clone().into(), &names), "H[a x b]");
+      assert_eq!(sizes(&[&a, &x, &b]), before);
+    }
+  }
+
+  /// Live feedback: in a row of three, moving the last window down put
+  /// it under both others instead of under the window next to it.
+  #[test]
+  fn moving_down_from_end_of_three_stacks_with_neighbour() {
+    let a = TilingWindow::mock().tiling_size(1.0 / 3.0).call();
+    let b = TilingWindow::mock().tiling_size(1.0 / 3.0).call();
+    let x = TilingWindow::mock().tiling_size(1.0 / 3.0).call();
+    let (mut state, workspace) = state_with(
+      TilingDirection::Horizontal,
+      vec![a.clone().into(), b.clone().into(), x.clone().into()],
+    );
+    drag(&x);
+    let names = [(a.id(), "a"), (b.id(), "b"), (x.id(), "x")];
     let grab = x.to_rect().expect("Window has a rect.").center_point();
 
     start_at(&x, &grab, &mut state);
+    let shapes = rest_each(
+      &[offset(&grab, 0, 80), offset(&grab, 0, -80)],
+      &workspace,
+      &names,
+      &mut state,
+    );
 
+    assert_eq!(shapes, ["H[a V[b x]]", "H[a V[x b]]"]);
+  }
+
+  /// In `H[a V[b c] x]`, moving `x` down joins the stack next to it.
+  #[test]
+  fn moving_down_beside_stack_joins_it() {
+    let a = TilingWindow::mock().tiling_size(1.0 / 3.0).call();
+    let b = TilingWindow::mock().tiling_size(0.5).call();
+    let c = TilingWindow::mock().tiling_size(0.5).call();
+    let x = TilingWindow::mock().tiling_size(1.0 / 3.0).call();
+    let stack = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![b.clone().into(), c.clone().into()])
+      .call();
+    let (mut state, workspace) = state_with(
+      TilingDirection::Horizontal,
+      vec![a.clone().into(), stack.clone().into(), x.clone().into()],
+    );
+    stack.set_tiling_size(1.0 / 3.0);
+    drag(&x);
+    let names =
+      [(a.id(), "a"), (b.id(), "b"), (c.id(), "c"), (x.id(), "x")];
+    let grab = x.to_rect().expect("Window has a rect.").center_point();
+
+    start_at(&x, &grab, &mut state);
     let shapes =
-      rest_each(&[offset(&grab, 0, -80)], &workspace, &names, &mut state);
-    assert_eq!(shapes, ["V[x H[a b]]"]);
+      rest_each(&[offset(&grab, 0, 80)], &workspace, &names, &mut state);
+
+    assert_eq!(shapes, ["H[a V[b c x]]"]);
 
     cancel_drag_preview(&mut state).expect("Cancel should work.");
-    assert_eq!(describe(&workspace.clone().into(), &names), "H[a x b]");
-    assert_eq!(sizes(&[&a, &x, &b]), before);
+    assert_eq!(
+      describe(&workspace.clone().into(), &names),
+      "H[a V[b c] x]"
+    );
   }
 
   #[test]
@@ -1650,7 +1774,7 @@ mod tests {
     let config = GapsConfig::default();
     rest_at(&up, Instant::now(), &mut state, &config);
     let shown = describe(&left.clone().into(), &names);
-    assert_eq!(shown, "V[x H[a b]]");
+    assert_eq!(shown, "H[V[x a] b]");
 
     // Workspace switch on the other monitor; the cursor rests.
     set_focused_descendant(&hidden_right.into(), None);
@@ -1917,7 +2041,7 @@ mod tests {
   }
 
   #[test]
-  fn workspace_wrap_drop_keeps_sizes_whole() {
+  fn direction_drop_keeps_sizes_whole() {
     let config = GapsConfig::default();
     let (mut state, workspace, [a, x, b]) = three_windows();
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
@@ -1929,7 +2053,7 @@ mod tests {
     finish_drag_preview(Some(&down), &mut state, &config)
       .expect("Finish should work.");
 
-    assert_eq!(describe(&workspace.clone().into(), &names), "V[H[a b] x]");
+    assert_eq!(describe(&workspace.clone().into(), &names), "H[V[a x] b]");
 
     let totals = std::iter::once(workspace.clone().into())
       .chain(workspace.descendants().filter(Container::is_split))

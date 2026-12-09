@@ -7,8 +7,8 @@
 //!
 //! - Below a threshold, the target is the origin (dead zone).
 //! - Past it, the dominant axis picks a direction, and the target is "the
-//!   window on that side of the group it was in" (see `direction_target`
-//!   in `session` for the rule in nested layouts).
+//!   window on that side of the sibling next to it" (see `neighbour` and
+//!   `direction_target` in `session` for the rules).
 //!
 //! Only the axis perpendicular to the group's tiling direction has
 //! direction targets (up and down in a horizontal group, left and right
