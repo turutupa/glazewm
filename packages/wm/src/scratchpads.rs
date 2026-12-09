@@ -465,11 +465,8 @@ fn min_resized_length(total: i32, scale_factor: Option<f32>) -> i32 {
 /// A scratchpad docked to an edge of the workspace with the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dock {
-  /// The edge it's docked to (never `Center`).
+  /// The edge it's docked to, or `Center` once it's taken off an edge.
   pub edge: ScratchpadPosition,
-
-  /// Where it was before it was docked, to go back to when undocked.
-  pub undocked: Option<RelativePlacement>,
 }
 
 /// A scratchpad whose `launch` command was run and whose window hasn't
@@ -1033,25 +1030,10 @@ pub fn dock_position(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DockAction {
   /// Dock it to the given edge.
-  DockTo {
-    edge: ScratchpadPosition,
-    undocked: UndockedPlacement,
-  },
+  DockTo(ScratchpadPosition),
 
-  /// Take it off its edge, back to the given placement, or else to the
-  /// center at the default size.
-  Undock { to: Option<RelativePlacement> },
-}
-
-/// Where a scratchpad goes back to once it's taken off an edge.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum UndockedPlacement {
-  /// Its current placement, since it isn't docked to an edge yet.
-  Current,
-
-  /// The placement it had before it was first docked, when it's docked
-  /// from one edge to another.
-  Kept(Option<RelativePlacement>),
+  /// Take it off its edge, to the center (at its size there).
+  Center,
 }
 
 /// Gets what moving a scratchpad in a direction does.
@@ -1071,26 +1053,9 @@ pub fn dock_action(
     .or(configured_edge)
     .unwrap_or(ScratchpadPosition::Center);
 
-  let position = dock_position(current, direction);
-
-  if position == ScratchpadPosition::Center {
-    return DockAction::Undock {
-      to: dock.and_then(|dock| dock.undocked),
-    };
-  }
-
-  let undocked = match dock {
-    Some(dock) => UndockedPlacement::Kept(dock.undocked),
-    None if current == ScratchpadPosition::Center => {
-      UndockedPlacement::Current
-    }
-    // At its configured edge, it has no other placement to go back to.
-    None => UndockedPlacement::Kept(None),
-  };
-
-  DockAction::DockTo {
-    edge: position,
-    undocked,
+  match dock_position(current, direction) {
+    ScratchpadPosition::Center => DockAction::Center,
+    edge => DockAction::DockTo(edge),
   }
 }
 
@@ -1181,7 +1146,7 @@ mod tests {
     resized_scratchpad_rect, scratchpad_rect, Dock, DockAction,
     PlacementKey, RelativePlacement, ResizeAnchor, ResizedSize,
     ScratchpadEntry, ScratchpadFrame, Scratchpads, SizeChange, StashStep,
-    UndockedPlacement, LAUNCH_TIMEOUT,
+    LAUNCH_TIMEOUT,
   };
   use crate::models::NonTilingWindow;
 
@@ -1759,45 +1724,29 @@ mod tests {
   }
 
   #[test]
-  fn docks_free_scratchpad_saving_its_placement() {
-    use ScratchpadPosition::Left;
-
+  fn docks_free_scratchpad() {
     assert_eq!(
       dock_action(None, None, &Direction::Left),
-      DockAction::DockTo {
-        edge: Left,
-        undocked: UndockedPlacement::Current,
-      }
+      DockAction::DockTo(ScratchpadPosition::Left)
     );
   }
 
   #[test]
-  fn undocks_back_to_saved_placement() {
-    let area = Rect::from_xy(0, 0, 1000, 1000);
-    let saved = RelativePlacement::from_rect(
-      &Rect::from_xy(250, 250, 500, 500),
-      &area,
-    )
-    .expect("non-empty area");
-
+  fn undocks_to_the_center() {
     let dock = Dock {
       edge: ScratchpadPosition::Left,
-      undocked: Some(saved),
     };
 
+    // Wherever it was before it was docked.
     assert_eq!(
       dock_action(Some(dock), None, &Direction::Right),
-      DockAction::Undock { to: Some(saved) }
+      DockAction::Center
     );
 
-    // Docking to another edge keeps the placement from before the first
-    // dock.
+    // Other directions dock it to another edge.
     assert_eq!(
       dock_action(Some(dock), None, &Direction::Up),
-      DockAction::DockTo {
-        edge: ScratchpadPosition::Top,
-        undocked: UndockedPlacement::Kept(Some(saved)),
-      }
+      DockAction::DockTo(ScratchpadPosition::Top)
     );
   }
 
@@ -1805,45 +1754,24 @@ mod tests {
   fn scratchpad_at_configured_edge_counts_as_docked_there() {
     use ScratchpadPosition::{Bottom, Left};
 
-    // The opposite direction centers it at the default size.
+    // The opposite direction centers it.
     assert_eq!(
       dock_action(None, Some(Bottom), &Direction::Up),
-      DockAction::Undock { to: None }
+      DockAction::Center
     );
-
-    // Docked elsewhere, its configured spot isn't saved as the placement
-    // to go back to, so the opposite direction centers it too.
-    let action = dock_action(None, Some(Bottom), &Direction::Left);
     assert_eq!(
-      action,
-      DockAction::DockTo {
-        edge: Left,
-        undocked: UndockedPlacement::Kept(None),
-      }
-    );
-
-    let dock = Dock {
-      edge: Left,
-      undocked: None,
-    };
-    assert_eq!(
-      dock_action(Some(dock), None, &Direction::Right),
-      DockAction::Undock { to: None }
+      dock_action(None, Some(Bottom), &Direction::Left),
+      DockAction::DockTo(Left)
     );
   }
 
   #[test]
   fn moved_scratchpad_docks_from_the_center() {
-    use ScratchpadPosition::Top;
-
     // Once moved (no configured edge), up docks to the top rather than
     // undocking from its configured bottom edge.
     assert_eq!(
       dock_action(None, None, &Direction::Up),
-      DockAction::DockTo {
-        edge: Top,
-        undocked: UndockedPlacement::Current,
-      }
+      DockAction::DockTo(ScratchpadPosition::Top)
     );
   }
 
@@ -1859,7 +1787,6 @@ mod tests {
     let key = unnamed.placement_key();
     let dock = Dock {
       edge: ScratchpadPosition::Left,
-      undocked: Some(placement),
     };
 
     scratchpads.insert(unnamed.clone());
@@ -1876,7 +1803,6 @@ mod tests {
   fn forgets_docks_with_placements() {
     let dock = Dock {
       edge: ScratchpadPosition::Top,
-      undocked: None,
     };
 
     let mut scratchpads = Scratchpads::default();
@@ -2212,10 +2138,7 @@ mod tests {
   fn resize_anchor_prefers_dock_over_configured_position() {
     use ScratchpadPosition::{Bottom, Center, Left};
 
-    let dock = Dock {
-      edge: Left,
-      undocked: None,
-    };
+    let dock = Dock { edge: Left };
 
     assert_eq!(
       resize_anchor(Some(dock), Some(Bottom)),

@@ -10,7 +10,7 @@ use crate::{
     dock_action, inner_area, resize_anchor, resized_scratchpad_rect,
     scratchpad_rect, Dock, DockAction, PlacementKey, RelativePlacement,
     ResizeAnchor, ResizedSize, ScratchpadEntry, ScratchpadFrame,
-    Scratchpads, SizeChange, UndockedPlacement,
+    Scratchpads, SizeChange,
   },
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
@@ -134,7 +134,6 @@ pub fn dock_scratchpad(
 
   let key = entry.placement_key();
   let workspace = window.workspace().context("No workspace.")?;
-  let area = workspace.max_workspace_rect()?;
 
   let configured_edge =
     unmoved_configured_position(&entry, &state.scratchpads, config)
@@ -145,46 +144,22 @@ pub fn dock_scratchpad(
 
   info!("Docking scratchpad ({action:?}): {window}");
 
-  match action {
-    DockAction::Undock { to } => {
-      let placement = match to {
-        Some(undocked) => undocked.to_rect(&area),
-        None => placement_at(
-          ScratchpadPosition::Center,
-          &entry,
-          &workspace,
-          &state.scratchpads,
-          config,
-        )?,
-      };
+  // Taken off an edge, it's kept at the center like at an edge: its size
+  // there is the center's, and `resize-scratchpad` keeps it centered.
+  let edge = match action {
+    DockAction::DockTo(edge) => edge,
+    DockAction::Center => ScratchpadPosition::Center,
+  };
 
-      set_scratchpad_placement(window, placement, state);
-      remember_scratchpad_placement(window, state)
-    }
-    DockAction::DockTo { edge, undocked } => {
-      let undocked = match undocked {
-        UndockedPlacement::Current => {
-          RelativePlacement::from_rect(&window.floating_placement(), &area)
-        }
-        UndockedPlacement::Kept(undocked) => undocked,
-      };
+  let placement =
+    placement_at(edge, &entry, &workspace, &state.scratchpads, config)?;
+  set_scratchpad_placement(window, placement, state);
 
-      let placement = placement_at(
-        edge,
-        &entry,
-        &workspace,
-        &state.scratchpads,
-        config,
-      )?;
-      set_scratchpad_placement(window, placement, state);
+  // Recording the placement undocks it, so it's docked afterwards.
+  remember_scratchpad_placement(window, state)?;
+  state.scratchpads.set_dock(key, Dock { edge });
 
-      // Recording the placement undocks it, so it's docked afterwards.
-      remember_scratchpad_placement(window, state)?;
-      state.scratchpads.set_dock(key, Dock { edge, undocked });
-
-      Ok(())
-    }
-  }
+  Ok(())
 }
 
 /// Moves a shown scratchpad window to the given placement.
@@ -580,9 +555,14 @@ pub fn remembers_placement(
 mod tests {
   use tokio::sync::mpsc;
   use wm_common::ScratchpadPosition;
-  use wm_platform::{Dispatcher, LengthValue, NativeWindow, Rect};
+  use wm_platform::{
+    Direction, Dispatcher, LengthValue, NativeWindow, Rect,
+  };
 
-  use super::{is_refused_shrink, resize_scratchpad};
+  use super::{
+    dock_scratchpad, is_refused_shrink, remember_scratchpad_placement,
+    resize_scratchpad,
+  };
   use crate::{
     models::{Monitor, NonTilingWindow, WindowContainer, Workspace},
     scratchpads::{
@@ -728,7 +708,6 @@ mod tests {
       RelativePlacement::from_rect(&left, &setup.area).expect("area");
     let dock = Dock {
       edge: ScratchpadPosition::Left,
-      undocked: None,
     };
     setup
       .state
@@ -859,6 +838,50 @@ mod tests {
         .resized_size(&setup.key, ScratchpadPosition::Right),
       Some(setup.expected_size(&flush, ScratchpadPosition::Right))
     );
+  }
+
+  /// Asserts that the rect is centered in the area.
+  fn assert_centered(rect: &Rect, area: &Rect) {
+    assert_eq!(rect.left - area.left, area.right - rect.right);
+    assert_eq!(rect.top - area.top, area.bottom - rect.bottom);
+  }
+
+  #[test]
+  fn taken_off_an_edge_goes_to_the_center() {
+    let mut setup = Setup::new(Some("term"));
+
+    // Dragged somewhere first: that spot isn't where it goes back to.
+    setup.place(Rect::from_xy(10, 10, 300, 200));
+    remember_scratchpad_placement(&setup.window, &mut setup.state)
+      .expect("remembered");
+
+    for direction in [Direction::Left, Direction::Right] {
+      dock_scratchpad(
+        &setup.window,
+        &direction,
+        &mut setup.state,
+        &setup.config,
+      )
+      .expect("dock succeeds");
+    }
+
+    assert_centered(&setup.window.floating_placement(), &setup.area);
+    assert_eq!(
+      setup.state.scratchpads.dock(&setup.key),
+      Some(Dock {
+        edge: ScratchpadPosition::Center
+      })
+    );
+
+    // Resizing keeps it centered, and the size belongs to the center.
+    setup.resize(SizeChange::Grow, None);
+
+    assert_centered(&setup.window.floating_placement(), &setup.area);
+    assert!(setup
+      .state
+      .scratchpads
+      .resized_size(&setup.key, ScratchpadPosition::Center)
+      .is_some());
   }
 
   #[test]
