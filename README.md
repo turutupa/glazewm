@@ -1,3 +1,6 @@
+> [!NOTE]
+> **This is the `extras` branch of a personal fork, not an official GlazeWM release.** It's upstream GlazeWM plus features from pull requests that are still waiting for review, combined so they can be tried together. Tested on Windows only. See [What's added in this branch](#whats-added-in-this-branch).
+
 <div align="center">
 
 > V3 is finally out - check out the changelog [here](https://github.com/glzr-io/GlazeWM/releases) 🔥
@@ -33,6 +36,41 @@ GlazeWM lets you easily organize windows and adjust their layout on the fly by u
 - Customizable rules for specific windows
 - Easy one-click installation
 - Integration with [Zebar](https://github.com/glzr-io/zebar) as a status bar
+
+## What's added in this branch
+
+Everything below is off by default or only runs when you use its command, so an existing config behaves as before. The [sample config](resources/assets/sample-config.yaml) documents every option.
+
+| Feature | How to use it | Upstream PR |
+|---|---|---|
+| **Accordion layout**: windows stacked on top of each other, with the ones behind peeking out | `set-tiling-layout accordion\|tiles\|horizontal\|vertical`, `toggle-tiling-layout`, `gaps.accordion_padding`, `tiling_layout` per workspace | [#1480](https://github.com/glzr-io/glazewm/pull/1480) |
+| **Window animations**: moves, fullscreen, accordion focus, workspace switches, focus fade and glow | `animations` section, each one opt-in | [#1480](https://github.com/glzr-io/glazewm/pull/1480) |
+| **Scratchpads**: hide windows and bring them back with a key, named ones that launch their app, docked to an edge or centered | `scratchpads`, `send-to-scratchpad`, `toggle-scratchpad`, `cycle-scratchpad`, `reorder-scratchpad`, `reset-scratchpad`, `resize-scratchpad --grow\|--shrink` | [#1481](https://github.com/glzr-io/glazewm/pull/1481) |
+| **Sticky windows**: floating windows that follow you across workspaces | `toggle-sticky`, `set-sticky`, `unset-sticky` | [#1481](https://github.com/glzr-io/glazewm/pull/1481) |
+| **Scratchpad animations**: slide in when shown, grow and shrink smoothly | `animations.scratchpad`, `animations.scratchpad_resize` | - |
+| **Grab and move**: hold a modifier and drag a window from anywhere; right-drag resizes | `general.grab_and_move` | based on [#1407](https://github.com/glzr-io/glazewm/pull/1407) by @KhangHLe |
+| **Drag preview**: the other windows make room live while you drag a tiling window, like browser tabs | `general.drag_preview` | - |
+| **Monitor restore**: workspaces go back to their monitor when it's reconnected | automatic | based on [#1284](https://github.com/glzr-io/glazewm/pull/1284) by @durdn |
+| **Cursor jump per focus change**: e.g. follow window focus but not workspace switches; remember the cursor's place in each window | `general.cursor_jump.on_window_focus`, `on_workspace_focus`, `on_monitor_focus`, `remember_position`, `wm-set-cursor-jump`, `wm-set-focus-follows-cursor` | - |
+| **Focus or launch**: focus an app's window, or start it if it isn't running | `focus-or-launch --process <name> [--workspace <name>] <launch command>` | - |
+| Smaller fixes: windows uncloaked when the WM exits, IPC socket no longer inherited by launched apps, `GLAZEWM_IPC_PORT`, Zebar opt-in in the installer | - | [#1480](https://github.com/glzr-io/glazewm/pull/1480) |
+
+### Building it
+
+There are no installers for this branch. To build it on Windows:
+
+1. Install [Rust](https://rustup.rs) and the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the "Desktop development with C++" workload.
+2. Clone this branch and build:
+
+   ```sh
+   git clone -b extras https://github.com/turutupa/glazewm.git
+   cd glazewm
+   cargo build --release
+   ```
+
+3. Quit any running GlazeWM, then run `target\release\glazewm.exe`. It uses the same config file as GlazeWM (`%USERPROFILE%\.glzr\glazewm\config.yaml`).
+
+Please don't report problems with these features in the upstream GlazeWM issue tracker: they aren't part of GlazeWM yet.
 
 ## Installation
 
