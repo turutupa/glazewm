@@ -22,7 +22,10 @@ use crate::{
     attach_container, detach_container, flatten_child_split_containers,
     flatten_split_container, wrap_in_split_container,
   },
-  models::{Container, Monitor, SplitContainer, TilingWindow, Workspace},
+  models::{
+    Container, Monitor, SplitContainer, TilingContainer, TilingWindow,
+    Workspace,
+  },
   traits::{
     CommonGetters, PositionGetters, TilingDirectionGetters,
     TilingSizeGetters,
@@ -203,18 +206,6 @@ pub fn attach_dragged_window(
       tiling_direction,
       after,
     } => {
-      if let Some(Container::Workspace(workspace)) =
-        containers.get(anchor_id)
-      {
-        return attach_beside_workspace_children(
-          window,
-          workspace,
-          tiling_direction,
-          *after,
-          gaps_config,
-        );
-      }
-
       let anchor = containers
         .get(anchor_id)
         .and_then(|anchor| anchor.as_tiling_container().ok())
@@ -223,53 +214,97 @@ pub fn attach_dragged_window(
       let parent =
         anchor.parent().context("Drop target has no parent.")?;
 
-      let split_container =
-        SplitContainer::new(tiling_direction.clone(), gaps_config.clone());
+      attach_beside(
+        window,
+        &parent,
+        &[anchor],
+        tiling_direction,
+        *after,
+        gaps_config,
+      )
+    }
+    DropPlacement::Wrap {
+      parent_id,
+      start,
+      end,
+      tiling_direction,
+      after,
+    } => {
+      let parent = containers
+        .get(parent_id)
+        .context("Drop target parent no longer exists.")?;
 
-      wrap_in_split_container(&split_container, &parent, &[anchor])?;
+      let tiling_children = parent.tiling_children().collect::<Vec<_>>();
+      let run = tiling_children
+        .get(*start..*end)
+        .filter(|run| !run.is_empty())
+        .context("Drop target children no longer exist.")?;
 
-      attach_container(
-        &window.clone().into(),
-        &split_container.into(),
-        Some(usize::from(*after)),
+      attach_beside(
+        window,
+        parent,
+        run,
+        tiling_direction,
+        *after,
+        gaps_config,
       )
     }
   }
 }
 
-/// Wraps all of a workspace's tiling children in a new split container
-/// with the workspace's direction, turns the workspace to the given
-/// direction, and inserts the window before or after the new split.
+/// Puts a window beside a run of a parent's tiling children, along a
+/// direction (see `DropPlacement::Wrap`).
 ///
-/// E.g. `H[a b]` with `Vertical` and `after = false` gives `V[x H[a b]]`.
-fn attach_beside_workspace_children(
+/// A run of several children is first wrapped in a new split container
+/// with the parent's direction. If the run is all of a workspace's
+/// tiling children, the workspace takes the direction and the window is
+/// inserted beside the run, as workspaces are kept flattened.
+/// Otherwise, the run is wrapped with the window in a new split container
+/// with the direction.
+fn attach_beside(
   window: &TilingWindow,
-  workspace: &Workspace,
+  parent: &Container,
+  run: &[TilingContainer],
   tiling_direction: &TilingDirection,
   after: bool,
   gaps_config: &GapsConfig,
 ) -> anyhow::Result<()> {
-  let children = workspace.tiling_children().collect::<Vec<_>>();
+  let direction_parent = parent.as_direction_container()?;
+  let is_whole_workspace =
+    parent.is_workspace() && parent.tiling_children().count() == run.len();
 
-  if children.is_empty() {
-    anyhow::bail!("Drop target workspace has no tiling children.");
+  let target: TilingContainer = match run {
+    [] => anyhow::bail!("No containers to put the window beside."),
+    [single] => single.clone(),
+    _ => {
+      let split_container = SplitContainer::new(
+        direction_parent.tiling_direction(),
+        gaps_config.clone(),
+      );
+      wrap_in_split_container(&split_container, parent, run)?;
+      split_container.into()
+    }
+  };
+
+  if is_whole_workspace {
+    direction_parent.set_tiling_direction(tiling_direction.clone());
+
+    return attach_container(
+      &window.clone().into(),
+      parent,
+      Some(target.index() + usize::from(after)),
+    );
   }
 
   let split_container =
-    SplitContainer::new(workspace.tiling_direction(), gaps_config.clone());
+    SplitContainer::new(tiling_direction.clone(), gaps_config.clone());
 
-  wrap_in_split_container(
-    &split_container,
-    &workspace.clone().into(),
-    &children,
-  )?;
-
-  workspace.set_tiling_direction(tiling_direction.clone());
+  wrap_in_split_container(&split_container, parent, &[target])?;
 
   attach_container(
     &window.clone().into(),
-    &workspace.clone().into(),
-    Some(split_container.index() + usize::from(after)),
+    &split_container.into(),
+    Some(usize::from(after)),
   )
 }
 

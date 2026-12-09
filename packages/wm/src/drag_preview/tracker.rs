@@ -302,7 +302,19 @@ impl PreviewTracker {
     now: Instant,
   ) -> Option<PreviewTarget> {
     self.observe(cursor);
+    self.step(layouts, cursor, now)
+  }
 
+  /// Updates the candidate for the cursor position (with the direction
+  /// already classified) and commits it once its dwell has passed.
+  ///
+  /// Returns the new committed target if it changed.
+  fn step(
+    &mut self,
+    layouts: &[DropLayout],
+    cursor: &Point,
+    now: Instant,
+  ) -> Option<PreviewTarget> {
     match self.stable_target_at(layouts, cursor) {
       Some((candidate, from_zone)) if candidate == self.committed => {
         // Back in the committed zone: forget any candidate.
@@ -362,11 +374,16 @@ impl PreviewTracker {
     Some(pending.target)
   }
 
-  /// Settles the target for a drop at the given cursor position.
+  /// Settles the target for a drop at the given cursor position and
+  /// time.
   ///
-  /// A drop can't flicker, so a candidate that is clearly under the
-  /// cursor wins without waiting for its dwell. Near a boundary, the
-  /// committed (visible) target wins.
+  /// Outside the origin zone, a drop can't flicker, so a candidate that
+  /// is clearly under the cursor wins without waiting for its dwell; near
+  /// a boundary, the committed (visible) target wins. Inside the origin
+  /// zone, the target depends on how the window was moved rather than on
+  /// where it is, so a quick move and release would drop at a layout
+  /// never shown: the committed target wins, unless a candidate's dwell
+  /// has passed by `now`.
   ///
   /// Returns `None` if the cursor isn't over any monitor, i.e. there is
   /// no valid drop target.
@@ -374,11 +391,14 @@ impl PreviewTracker {
     &mut self,
     layouts: &[DropLayout],
     cursor: &Point,
+    now: Instant,
   ) -> Option<PreviewTarget> {
     self.observe(cursor);
     self.target_at(layouts, cursor)?;
 
-    if let Some((stable, from_zone)) =
+    if self.origin_zone_at(cursor).is_some() {
+      self.step(layouts, cursor, now);
+    } else if let Some((stable, from_zone)) =
       self.stable_target_at(layouts, cursor)
     {
       self.committed = stable;
@@ -755,14 +775,37 @@ mod tests {
   }
 
   #[test]
-  fn settle_uses_direction_inside_own_rect() {
+  fn settle_inside_own_rect_drops_shown_or_dwelled_target() {
     let layouts = [lone_window()];
-    let mut tracker = h_pair_tracker();
+    let t0 = Instant::now();
+    let right = PreviewTarget::Drop(insert(100, 1));
 
+    // Released right away: the shown origin is dropped.
+    let mut tracker = h_pair_tracker();
     assert_eq!(
-      tracker.settle(&layouts, &p(400, 500)),
-      Some(PreviewTarget::Drop(insert(100, 1)))
+      feed(&mut tracker, &layouts, t0, [(400, 500, 0)]),
+      NO_CHANGES
     );
+    assert_eq!(
+      tracker.settle(&layouts, &p(400, 500), t0 + ms_after(10)),
+      Some(PreviewTarget::Origin)
+    );
+
+    // Released once the dwell has passed (before the tick showed it).
+    let mut tracker = h_pair_tracker();
+    assert_eq!(
+      feed(&mut tracker, &layouts, t0, [(400, 500, 0)]),
+      NO_CHANGES
+    );
+    assert_eq!(
+      tracker.settle(&layouts, &p(400, 500), t0 + DEFAULT_DWELL),
+      Some(right)
+    );
+  }
+
+  /// A duration in milliseconds.
+  fn ms_after(value: u64) -> Duration {
+    Duration::from_millis(value)
   }
 
   #[test]
@@ -789,7 +832,7 @@ mod tests {
       }
 
       assert_eq!(
-        tracker.settle(&layouts, &p(500, y)),
+        tracker.settle(&layouts, &p(500, y), t0 + ms_after(300)),
         Some(PreviewTarget::Origin)
       );
     }
@@ -1069,7 +1112,7 @@ mod tests {
       NO_CHANGES
     );
     assert_eq!(
-      tracker.settle(&layouts, &p(750, 500)),
+      tracker.settle(&layouts, &p(750, 500), t0),
       Some(PreviewTarget::Drop(insert(100, 3)))
     );
   }
@@ -1081,7 +1124,7 @@ mod tests {
 
     // On window 1's left/top diagonal: not clearly in either zone.
     assert_eq!(
-      tracker.settle(&layouts, &p(50, 300)),
+      tracker.settle(&layouts, &p(50, 300), Instant::now()),
       Some(PreviewTarget::Origin)
     );
   }
@@ -1091,7 +1134,10 @@ mod tests {
     let layouts = [two_windows()];
     let mut tracker = tracker(None);
 
-    assert_eq!(tracker.settle(&layouts, &p(5000, 500)), None);
+    assert_eq!(
+      tracker.settle(&layouts, &p(5000, 500), Instant::now()),
+      None
+    );
   }
 
   #[test]
