@@ -47,10 +47,6 @@ pub struct WmState {
   /// workspace focus.
   pub recent_workspace_name: Option<String>,
 
-  /// Container to return focus to when `focus-or-launch` is invoked
-  /// while its window is already focused.
-  pub focus_or_launch_return: Option<Uuid>,
-
   /// Launches by `focus-or-launch` whose window hasn't appeared yet.
   pub pending_launches: Vec<PendingLaunch>,
 
@@ -133,7 +129,6 @@ impl WmState {
       pending_scratchpad_reveal: None,
       pending_scratchpad_resize: None,
       recent_workspace_name: None,
-      focus_or_launch_return: None,
       pending_launches: Vec::new(),
       unmanaged_or_minimized_timestamp: None,
       binding_modes: Vec::new(),

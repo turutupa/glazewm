@@ -164,9 +164,6 @@ pub enum InvokeCommand {
   Focus(InvokeFocusCommand),
   /// Focuses a window matching the given filter, or runs the launch
   /// command if no such window exists.
-  ///
-  /// Invoking it while the matching window is already focused returns
-  /// focus to where it was before.
   FocusOrLaunch(InvokeFocusOrLaunchCommand),
   Ignore,
   Move(InvokeMoveCommand),
