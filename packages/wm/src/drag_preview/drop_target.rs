@@ -206,7 +206,68 @@ fn drop_position(point: &Point, rect: &Rect) -> DropPosition {
 
 /// Fraction of an accordion's width and height, around its center, where
 /// a drop adds the window to the accordion instead of placing it beside.
-const ACCORDION_JOIN_FRACTION: f32 = 0.5;
+/// Kept small: the rest of the accordion is for placing beside it.
+const ACCORDION_JOIN_FRACTION: f32 = 0.1;
+
+/// Fraction of an accordion's extent along its parent's direction, at
+/// each end, where a drop goes beside it in the parent (e.g. the left
+/// and right fifths of an accordion in a horizontal workspace).
+const ACCORDION_SIDE_FRACTION: f32 = 0.2;
+
+/// Gets the drop position for a point relative to an accordion in a
+/// parent with the given direction.
+///
+/// Unlike the quadrants of `drop_position`, the accordion is split into
+/// halves across the parent's direction (e.g. top and bottom halves in a
+/// horizontal workspace), with a band at each end along it (see
+/// `ACCORDION_SIDE_FRACTION`): an accordion is usually a tall column or a
+/// wide row, where the quadrants would leave little room above or below.
+fn accordion_drop_position(
+  point: &Point,
+  rect: &Rect,
+  parent_direction: &TilingDirection,
+) -> DropPosition {
+  let center = rect.center_point();
+
+  #[allow(clippy::cast_precision_loss)]
+  let is_in_band = |offset: i32, extent: i32| {
+    (offset.abs() as f32) * 2.0
+      >= extent as f32 * (1.0 - 2.0 * ACCORDION_SIDE_FRACTION)
+  };
+
+  match parent_direction {
+    TilingDirection::Horizontal => {
+      let delta_x = point.x - center.x;
+
+      if is_in_band(delta_x, rect.width()) {
+        if delta_x > 0 {
+          DropPosition::Right
+        } else {
+          DropPosition::Left
+        }
+      } else if point.y > center.y {
+        DropPosition::Bottom
+      } else {
+        DropPosition::Top
+      }
+    }
+    TilingDirection::Vertical => {
+      let delta_y = point.y - center.y;
+
+      if is_in_band(delta_y, rect.height()) {
+        if delta_y > 0 {
+          DropPosition::Bottom
+        } else {
+          DropPosition::Top
+        }
+      } else if point.x > center.x {
+        DropPosition::Right
+      } else {
+        DropPosition::Left
+      }
+    }
+  }
+}
 
 /// Gets whether a point is in the middle of a rect (see
 /// `ACCORDION_JOIN_FRACTION`).
@@ -252,9 +313,10 @@ fn deepest_parent_at<'a>(
 ///  4. A quadrant perpendicular to the parent's direction on a window
 ///     splits that window; any other quadrant inserts beside the child.
 ///
-/// An accordion is one block (see `DropNode::is_accordion`): its middle
-/// adds the window to it, a perpendicular quadrant puts the window beside
-/// the whole accordion, and in an accordion workspace every drop inserts.
+/// An accordion is one block (see `DropNode::is_accordion`): its center
+/// adds the window to it, a half across the parent's direction puts the
+/// window beside the whole accordion (see `accordion_drop_position`), and
+/// in an accordion workspace every drop inserts.
 #[must_use]
 pub fn drop_hit_in_layout(layout: &DropLayout, point: &Point) -> DropHit {
   let workspace_id = layout.workspace.id;
@@ -287,7 +349,11 @@ pub fn drop_hit_in_layout(layout: &DropLayout, point: &Point) -> DropHit {
     };
   };
 
-  let position = drop_position(point, &nearest.rect);
+  let position = if nearest.is_accordion {
+    accordion_drop_position(point, &nearest.rect, &parent.tiling_direction)
+  } else {
+    drop_position(point, &nearest.rect)
+  };
   let is_after =
     matches!(position, DropPosition::Bottom | DropPosition::Right);
 
@@ -679,14 +745,21 @@ pub(crate) mod tests {
       },
     };
 
-    // Bottom and top of the accordion: beside the whole accordion.
+    // Bottom and top halves: beside the whole accordion.
     assert_eq!(target(&layout, 750, 980), Some(wrap(true)));
     assert_eq!(target(&layout, 750, 20), Some(wrap(false)));
-    // Middle: added to the accordion.
+    // Live feedback: just below the middle was taken as joining it.
+    assert_eq!(target(&layout, 760, 650), Some(wrap(true)));
+    assert_eq!(target(&layout, 700, 520), Some(wrap(true)));
+    assert_eq!(target(&layout, 650, 300), Some(wrap(false)));
+    // Lower half, off to the side but outside the side bands.
+    assert_eq!(target(&layout, 880, 800), Some(wrap(true)));
+    // Center: added to the accordion.
     assert_eq!(target(&layout, 750, 500), Some(insert(200, 2)));
-    assert_eq!(target(&layout, 650, 300), Some(insert(200, 2)));
-    // Left and right sides: beside it in the workspace.
+    assert_eq!(target(&layout, 770, 530), Some(insert(200, 2)));
+    // Left and right fifths: beside it in the workspace.
     assert_eq!(target(&layout, 510, 500), Some(insert(100, 1)));
+    assert_eq!(target(&layout, 590, 900), Some(insert(100, 1)));
     assert_eq!(target(&layout, 990, 500), Some(insert(100, 2)));
     // Window 1 is unaffected.
     assert_eq!(
