@@ -95,7 +95,7 @@ pub fn focus_workspace(
 
     // Save the currently focused workspace as recent.
     state.recent_workspace_name = Some(focused_workspace.config().name);
-    state.pending_sync.queue_cursor_jump();
+    state.pending_sync.queue_workspace_cursor_jump();
   }
 
   Ok(())

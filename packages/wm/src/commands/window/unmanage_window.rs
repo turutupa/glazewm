@@ -32,6 +32,7 @@ pub fn unmanage_window(
 
   detach_container(window.clone().into())?;
   state.scratchpads.remove(window.id());
+  state.cursor.forget_position(window.id());
 
   // After detaching the container, flatten any redundant split containers.
   // For example, in the layout V[1 H[2]] where container 1 is detached to

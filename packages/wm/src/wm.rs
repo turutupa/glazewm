@@ -22,7 +22,8 @@ use crate::{
     },
     general::{
       cycle_focus, disable_binding_mode, enable_binding_mode,
-      platform_sync, reload_config, shell_exec, toggle_pause,
+      platform_sync, reload_config, set_cursor_jump,
+      set_focus_follows_cursor, shell_exec, toggle_pause,
     },
     monitor::focus_monitor,
     scratchpad::{
@@ -893,6 +894,14 @@ impl WindowManager {
         Ok(())
       }
       InvokeCommand::WmReloadConfig => reload_config(state, config),
+      InvokeCommand::WmSetCursorJump { value } => {
+        set_cursor_jump(*value, state, config);
+        Ok(())
+      }
+      InvokeCommand::WmSetFocusFollowsCursor { value } => {
+        set_focus_follows_cursor(*value, state, config);
+        Ok(())
+      }
       InvokeCommand::WmTogglePause => {
         toggle_pause(state);
         Ok(())

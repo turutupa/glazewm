@@ -366,8 +366,52 @@ pub struct CursorJumpConfig {
   /// Whether to automatically move the cursor on the specified trigger.
   pub enabled: bool,
 
-  /// Trigger for cursor jump.
+  /// Trigger for cursor jump. Sets the defaults of the `on_*` options:
+  /// `monitor_focus` jumps only on monitor focus, and `window_focus` on
+  /// every focus change.
   pub trigger: CursorJumpTrigger,
+
+  /// Whether to jump when focus moves to another window on the monitor
+  /// the cursor is on. Defaults to the `trigger`'s setting.
+  pub on_window_focus: Option<bool>,
+
+  /// Whether to jump when another workspace is focused on the monitor
+  /// the cursor is on. Defaults to the `trigger`'s setting.
+  pub on_workspace_focus: Option<bool>,
+
+  /// Whether to jump when focus moves to another monitor than the one the
+  /// cursor is on. Defaults to the `trigger`'s setting.
+  pub on_monitor_focus: Option<bool>,
+
+  /// Whether to place the cursor back where it last was within a window,
+  /// instead of at its center, when jumping to it.
+  pub remember_position: bool,
+}
+
+impl CursorJumpConfig {
+  /// Whether the cursor jumps on the given kind of focus change.
+  #[must_use]
+  pub fn jumps_on(&self, kind: CursorJumpKind) -> bool {
+    let default = match (&self.trigger, kind) {
+      (CursorJumpTrigger::WindowFocus, _)
+      | (CursorJumpTrigger::MonitorFocus, CursorJumpKind::Monitor) => true,
+      (CursorJumpTrigger::MonitorFocus, _) => false,
+    };
+
+    match kind {
+      CursorJumpKind::Window => self.on_window_focus,
+      CursorJumpKind::Workspace => self.on_workspace_focus,
+      CursorJumpKind::Monitor => self.on_monitor_focus,
+    }
+    .unwrap_or(default)
+  }
+
+  /// Whether a jump to another monitor goes to the focused window, rather
+  /// than to the center of the monitor.
+  #[must_use]
+  pub fn targets_window_on_monitor_focus(&self) -> bool {
+    self.jumps_on(CursorJumpKind::Window)
+  }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -376,6 +420,20 @@ pub enum CursorJumpTrigger {
   #[default]
   MonitorFocus,
   WindowFocus,
+}
+
+/// A kind of focus change, for which the cursor can jump to the newly
+/// focused container (see `CursorJumpConfig`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CursorJumpKind {
+  /// Focus moved to another window on the monitor the cursor is on.
+  Window,
+
+  /// Another workspace was focused on the monitor the cursor is on.
+  Workspace,
+
+  /// Focus moved to another monitor than the one the cursor is on.
+  Monitor,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -1015,5 +1073,83 @@ mod tests {
     assert!(!grab_and_move.enabled);
     assert_eq!(grab_and_move.modifier, GrabAndMoveModifier::Alt);
     assert!(grab_and_move.resize);
+  }
+}
+
+#[cfg(test)]
+mod cursor_jump_tests {
+  use super::{CursorJumpConfig, CursorJumpKind, CursorJumpTrigger};
+
+  const KINDS: [CursorJumpKind; 3] = [
+    CursorJumpKind::Window,
+    CursorJumpKind::Workspace,
+    CursorJumpKind::Monitor,
+  ];
+
+  /// Gets a config with the given trigger and no other options set.
+  fn with_trigger(trigger: CursorJumpTrigger) -> CursorJumpConfig {
+    CursorJumpConfig {
+      enabled: true,
+      trigger,
+      ..CursorJumpConfig::default()
+    }
+  }
+
+  #[test]
+  fn monitor_focus_trigger_jumps_only_between_monitors() {
+    let config = with_trigger(CursorJumpTrigger::MonitorFocus);
+
+    assert_eq!(
+      KINDS.map(|kind| config.jumps_on(kind)),
+      [false, false, true]
+    );
+    assert!(!config.targets_window_on_monitor_focus());
+  }
+
+  #[test]
+  fn window_focus_trigger_jumps_on_every_focus_change() {
+    let config = with_trigger(CursorJumpTrigger::WindowFocus);
+
+    assert_eq!(
+      KINDS.map(|kind| config.jumps_on(kind)),
+      [true, true, true]
+    );
+    assert!(config.targets_window_on_monitor_focus());
+  }
+
+  #[test]
+  fn options_override_the_trigger() {
+    // The combination asked for in #957: follow window and monitor focus,
+    // but leave the cursor alone on workspace switches.
+    let config = CursorJumpConfig {
+      on_workspace_focus: Some(false),
+      ..with_trigger(CursorJumpTrigger::WindowFocus)
+    };
+
+    assert_eq!(
+      KINDS.map(|kind| config.jumps_on(kind)),
+      [true, false, true]
+    );
+
+    let config = CursorJumpConfig {
+      on_window_focus: Some(true),
+      ..with_trigger(CursorJumpTrigger::MonitorFocus)
+    };
+    assert_eq!(
+      KINDS.map(|kind| config.jumps_on(kind)),
+      [true, false, true]
+    );
+  }
+
+  #[test]
+  fn defaults_keep_existing_behavior() {
+    let config = CursorJumpConfig::default();
+
+    assert!(!config.enabled);
+    assert!(!config.remember_position);
+    assert_eq!(
+      KINDS.map(|kind| config.jumps_on(kind)),
+      [false, false, true]
+    );
   }
 }

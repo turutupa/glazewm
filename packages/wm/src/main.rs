@@ -128,6 +128,7 @@ fn process_mouse_drag_event(
 
 mod animations;
 mod commands;
+mod cursor;
 mod events;
 mod ipc_server;
 mod models;
@@ -377,6 +378,7 @@ async fn start_wm(
           WmEvent::UserConfigChanged { .. }
             | WmEvent::BindingModesChanged { .. }
             | WmEvent::PauseChanged { .. }
+            | WmEvent::CursorSettingsChanged { .. }
         ) {
           keybinding_listener.update(
             &config
@@ -386,7 +388,7 @@ async fn start_wm(
           );
 
           mouse_listener.set_enabled_events(
-            if config.value.general.focus_follows_cursor {
+            if wm.state.cursor.focus_follows_cursor(&config) {
               &[MouseEventKind::Move, MouseEventKind::LeftButtonUp]
             } else {
               &[MouseEventKind::LeftButtonUp]

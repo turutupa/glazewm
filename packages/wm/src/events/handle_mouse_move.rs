@@ -75,7 +75,7 @@ pub fn handle_mouse_move(
     if pressed_buttons.contains(&MouseButton::Left)
       || pressed_buttons.contains(&MouseButton::Right)
       || !state.is_focus_synced
-      || !config.value.general.focus_follows_cursor
+      || !state.cursor.focus_follows_cursor(config)
     {
       return Ok(());
     }

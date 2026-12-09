@@ -6,6 +6,7 @@ use wm_common::{WindowRuleEvent, WmEvent};
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 
+use super::emit_cursor_settings;
 use crate::{
   commands::{
     scratchpad::update_scratchpads_on_reload, window::run_window_rules,
@@ -69,6 +70,10 @@ pub fn reload_config(
 
   // Clear active binding modes.
   state.binding_modes = Vec::new();
+
+  // Go back to the config's cursor settings.
+  state.cursor.clear_overrides();
+  emit_cursor_settings(state, config);
 
   // Redraw full container tree.
   state

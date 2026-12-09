@@ -19,6 +19,7 @@ use crate::{
     monitor::{add_monitor, move_bounded_workspaces_to_new_monitor},
     window::{manage_window, unmanage_window},
   },
+  cursor::CursorState,
   models::{
     Container, DisconnectedMonitors, Monitor, MonitorIdentity,
     NativeMonitorProperties, RootContainer, WindowContainer, Workspace,
@@ -87,6 +88,10 @@ pub struct WmState {
   /// workspaces and floating window placements when they reconnect.
   pub disconnected_monitors: DisconnectedMonitors,
 
+  /// Cursor behavior overridden at runtime, and where the cursor last was
+  /// within each window.
+  pub cursor: CursorState,
+
   /// Whether the initial state has been populated.
   has_initialized: bool,
 
@@ -119,6 +124,7 @@ impl WmState {
       is_paused: false,
       is_focus_synced: false,
       disconnected_monitors: DisconnectedMonitors::default(),
+      cursor: CursorState::default(),
       has_initialized: false,
       event_tx,
       exit_tx,

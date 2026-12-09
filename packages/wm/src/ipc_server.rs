@@ -360,6 +360,9 @@ impl IpcServer {
       WmEvent::BindingModesChanged { .. } => {
         SubscribableEvent::BindingModesChanged
       }
+      WmEvent::CursorSettingsChanged { .. } => {
+        SubscribableEvent::CursorSettingsChanged
+      }
       WmEvent::FocusChanged { .. } => SubscribableEvent::FocusChanged,
       WmEvent::FocusedContainerMoved { .. } => {
         SubscribableEvent::FocusedContainerMoved

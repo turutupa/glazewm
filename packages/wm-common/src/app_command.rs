@@ -138,6 +138,7 @@ pub enum SubscribableEvent {
   All,
   ApplicationExiting,
   BindingModesChanged,
+  CursorSettingsChanged,
   FocusChanged,
   FocusedContainerMoved,
   MonitorAdded,
@@ -313,7 +314,40 @@ pub enum InvokeCommand {
   WmExit,
   WmRedraw,
   WmReloadConfig,
+  /// Turns `general.cursor_jump` on or off until the config is reloaded.
+  WmSetCursorJump {
+    #[clap(required = true, value_enum)]
+    value: OnOffToggle,
+  },
+  /// Turns `general.focus_follows_cursor` on or off until the config is
+  /// reloaded.
+  WmSetFocusFollowsCursor {
+    #[clap(required = true, value_enum)]
+    value: OnOffToggle,
+  },
   WmTogglePause,
+}
+
+/// Turns a setting on or off, or switches it to the other one.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, ValueEnum)]
+#[clap(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum OnOffToggle {
+  On,
+  Off,
+  Toggle,
+}
+
+impl OnOffToggle {
+  /// Gets the setting's new value, given its current one.
+  #[must_use]
+  pub fn apply(self, current: bool) -> bool {
+    match self {
+      OnOffToggle::On => true,
+      OnOffToggle::Off => false,
+      OnOffToggle::Toggle => !current,
+    }
+  }
 }
 
 impl<'de> Deserialize<'de> for InvokeCommand {

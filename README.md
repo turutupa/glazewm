@@ -128,6 +128,28 @@ general:
     # - 'monitor_focus': Jump when focus changes between monitors.
     # - 'window_focus': Jump when focus changes between windows.
     trigger: "monitor_focus"
+
+    # Optional: choose per kind of focus change. Each defaults to the
+    # trigger's setting.
+    on_window_focus: true # another window on the cursor's monitor
+    on_workspace_focus: false # another workspace on the cursor's monitor
+    on_monitor_focus: true # another monitor than the cursor's
+
+    # Whether to place the cursor back where it last was within a window,
+    # instead of at its center.
+    remember_position: false
+```
+
+On a monitor change, the cursor goes to the focused window if it jumps on window focus, and otherwise to the center of the monitor. Focusing a workspace that's on another monitor counts as a monitor change.
+
+`focus_follows_cursor` and `cursor_jump` can also be turned on or off while the WM runs, e.g. to keep focus where it is while you use a tray menu or a launcher with the mouse. The change lasts until the config is reloaded, and is emitted as a `cursor_settings_changed` event (e.g. for a status bar indicator).
+
+```yaml
+keybindings:
+  - commands: ["wm-set-focus-follows-cursor toggle"] # or `on` / `off`
+    bindings: ["alt+control+f"]
+  - commands: ["wm-set-cursor-jump toggle"]
+    bindings: ["alt+control+j"]
 ```
 
 ### Config: Keybindings
