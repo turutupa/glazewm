@@ -47,6 +47,11 @@ pub struct DropNode {
   /// Tiling size of the container (`1.0` for the workspace).
   pub tiling_size: f32,
 
+  /// Whether the node is a workspace or split container with the
+  /// accordion layout. An accordion's windows overlap, so it's treated as
+  /// one block: windows are dropped beside it or into it, never split.
+  pub is_accordion: bool,
+
   /// Tiling children, in tree order.
   pub children: Vec<DropNode>,
 }
@@ -124,8 +129,8 @@ pub enum DropPlacement {
   ///
   /// If the run is all of a workspace's tiling children, the workspace
   /// takes the given direction instead of holding a single split
-  /// container (e.g. `H[a b]` up gives `V[x H[a b]]`). Only produced by
-  /// direction targets (see `grab_move`).
+  /// container (e.g. `H[a b]` up gives `V[x H[a b]]`). Produced by
+  /// direction targets (see `grab_move`) and drops beside an accordion.
   Wrap {
     /// ID of the workspace or split container.
     parent_id: Uuid,
@@ -199,6 +204,24 @@ fn drop_position(point: &Point, rect: &Rect) -> DropPosition {
   }
 }
 
+/// Fraction of an accordion's width and height, around its center, where
+/// a drop adds the window to the accordion instead of placing it beside.
+const ACCORDION_JOIN_FRACTION: f32 = 0.5;
+
+/// Gets whether a point is in the middle of a rect (see
+/// `ACCORDION_JOIN_FRACTION`).
+fn is_in_middle(point: &Point, rect: &Rect) -> bool {
+  let center = rect.center_point();
+
+  #[allow(clippy::cast_precision_loss)]
+  let is_within = |offset: i32, extent: i32| {
+    (offset.abs() as f32) * 2.0 <= extent as f32 * ACCORDION_JOIN_FRACTION
+  };
+
+  is_within(point.x - center.x, rect.width())
+    && is_within(point.y - center.y, rect.height())
+}
+
 /// Gets the deepest workspace or split container whose rect contains the
 /// point, defaulting to the workspace.
 fn deepest_parent_at<'a>(
@@ -207,8 +230,11 @@ fn deepest_parent_at<'a>(
 ) -> &'a DropNode {
   let mut current = workspace;
 
+  // An accordion is one block: its windows are never the nearest child.
   while let Some(child) = current.children.iter().find(|child| {
-    child.is_direction_container() && child.rect.contains_point(point)
+    child.is_direction_container()
+      && !child.is_accordion
+      && child.rect.contains_point(point)
   }) {
     current = child;
   }
@@ -225,6 +251,10 @@ fn deepest_parent_at<'a>(
 ///     and the point's quadrant on it decides the side.
 ///  4. A quadrant perpendicular to the parent's direction on a window
 ///     splits that window; any other quadrant inserts beside the child.
+///
+/// An accordion is one block (see `DropNode::is_accordion`): its middle
+/// adds the window to it, a perpendicular quadrant puts the window beside
+/// the whole accordion, and in an accordion workspace every drop inserts.
 #[must_use]
 pub fn drop_hit_in_layout(layout: &DropLayout, point: &Point) -> DropHit {
   let workspace_id = layout.workspace.id;
@@ -271,13 +301,37 @@ pub fn drop_hit_in_layout(layout: &DropLayout, point: &Point) -> DropHit {
   };
 
   let placement =
-    if nearest.kind == DropNodeKind::Window && is_perpendicular {
-      DropPlacement::Split {
-        anchor_id: nearest.id,
-        tiling_direction: parent.tiling_direction.inverse(),
-        after: is_after,
+    if nearest.is_accordion && is_in_middle(point, &nearest.rect) {
+      // The middle of an accordion adds the window to it.
+      DropPlacement::Insert {
+        parent_id: nearest.id,
+        index: nearest.children.len(),
+      }
+    } else if is_perpendicular && !parent.is_accordion {
+      if nearest.kind == DropNodeKind::Window {
+        DropPlacement::Split {
+          anchor_id: nearest.id,
+          tiling_direction: parent.tiling_direction.inverse(),
+          after: is_after,
+        }
+      } else if nearest.is_accordion {
+        // Beside the whole accordion, never between its windows.
+        DropPlacement::Wrap {
+          parent_id: parent.id,
+          start: nearest_index,
+          end: nearest_index + 1,
+          tiling_direction: parent.tiling_direction.inverse(),
+          after: is_after,
+        }
+      } else {
+        DropPlacement::Insert {
+          parent_id: parent.id,
+          index: nearest_index + usize::from(is_after),
+        }
       }
     } else {
+      // In a workspace with the accordion layout, every drop adds the
+      // window to it, beside the nearest window.
       DropPlacement::Insert {
         parent_id: parent.id,
         index: nearest_index + usize::from(is_after),
@@ -483,6 +537,7 @@ pub(crate) mod tests {
       rect,
       tiling_direction: TilingDirection::Horizontal,
       tiling_size: 0.0,
+      is_accordion: false,
       children: vec![],
     }
   }
@@ -501,6 +556,7 @@ pub(crate) mod tests {
       rect,
       tiling_direction: direction,
       tiling_size: 1.0,
+      is_accordion: false,
       children,
     }
   }
@@ -598,6 +654,55 @@ pub(crate) mod tests {
   /// Hit-tests a point in a single layout.
   fn target(layout: &DropLayout, x: i32, y: i32) -> Option<DropTarget> {
     drop_target_at(std::slice::from_ref(layout), &Point { x, y })
+  }
+
+  /// Like `nested`, with the right split (ID 200) an accordion.
+  fn nested_accordion() -> DropLayout {
+    let mut layout = nested();
+    layout.workspace.children[1].is_accordion = true;
+    layout
+  }
+
+  /// Live feedback: dropping a window under a vertical accordion split
+  /// the accordion's bottom window, nesting a split in the accordion.
+  #[test]
+  fn accordion_is_one_block() {
+    let layout = nested_accordion();
+    let wrap = |after| DropTarget {
+      workspace_id: Uuid::from_u128(100),
+      placement: DropPlacement::Wrap {
+        parent_id: Uuid::from_u128(100),
+        start: 1,
+        end: 2,
+        tiling_direction: TilingDirection::Vertical,
+        after,
+      },
+    };
+
+    // Bottom and top of the accordion: beside the whole accordion.
+    assert_eq!(target(&layout, 750, 980), Some(wrap(true)));
+    assert_eq!(target(&layout, 750, 20), Some(wrap(false)));
+    // Middle: added to the accordion.
+    assert_eq!(target(&layout, 750, 500), Some(insert(200, 2)));
+    assert_eq!(target(&layout, 650, 300), Some(insert(200, 2)));
+    // Left and right sides: beside it in the workspace.
+    assert_eq!(target(&layout, 510, 500), Some(insert(100, 1)));
+    assert_eq!(target(&layout, 990, 500), Some(insert(100, 2)));
+    // Window 1 is unaffected.
+    assert_eq!(
+      target(&layout, 250, 980),
+      Some(split(1, TilingDirection::Vertical, true))
+    );
+  }
+
+  #[test]
+  fn accordion_workspace_only_inserts() {
+    let mut layout = two_windows();
+    layout.workspace.is_accordion = true;
+
+    assert_eq!(target(&layout, 250, 50), Some(insert(100, 0)));
+    assert_eq!(target(&layout, 750, 950), Some(insert(100, 2)));
+    assert_eq!(target(&layout, 950, 500), Some(insert(100, 2)));
   }
 
   #[test]

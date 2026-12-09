@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use anyhow::Context;
 use uuid::Uuid;
-use wm_common::{GapsConfig, TilingDirection, VecDequeExt};
+use wm_common::{GapsConfig, TilingDirection, TilingLayout, VecDequeExt};
 
 use super::drop_target::{
   DropLayout, DropNode, DropNodeKind, DropPlacement, DropTarget,
@@ -87,6 +87,9 @@ fn drop_node(container: &Container) -> anyhow::Result<DropNode> {
     tiling_size: container
       .as_tiling_container()
       .map_or(1.0, |tiling| tiling.tiling_size()),
+    is_accordion: container.as_direction_container().is_ok_and(
+      |direction| direction.tiling_layout() == TilingLayout::Accordion,
+    ),
     children,
   })
 }

@@ -23,7 +23,7 @@ use std::{collections::HashSet, time::Instant};
 use anyhow::Context;
 use tracing::{info, warn};
 use uuid::Uuid;
-use wm_common::{GapsConfig, TilingDirection, WmEvent};
+use wm_common::{GapsConfig, TilingDirection, TilingLayout, WmEvent};
 use wm_platform::{Point, Rect};
 
 use super::{
@@ -254,18 +254,23 @@ impl OriginSlot {
     grab_point: &Point,
   ) -> anyhow::Result<Self> {
     let parent = window.parent().context("No parent.")?;
-    let parent_direction =
-      parent.as_direction_container()?.tiling_direction();
+    let direction_parent = parent.as_direction_container()?;
+    let parent_direction = direction_parent.tiling_direction();
+
+    // A window in an accordion has no direction targets: its own area is
+    // shared with the other windows of the accordion.
+    let neighbour =
+      if direction_parent.tiling_layout() == TilingLayout::Accordion {
+        None
+      } else {
+        neighbour(window, grab_point, &parent_direction)?
+      };
 
     Ok(Self {
-      neighbour_window_ids: neighbour(
-        window,
-        grab_point,
-        &parent_direction,
-      )?
-      .map_or_else(HashSet::new, |neighbour| {
-        tiling_window_ids(&neighbour)
-      }),
+      neighbour_window_ids: neighbour
+        .map_or_else(HashSet::new, |neighbour| {
+          tiling_window_ids(&neighbour)
+        }),
       parent_direction,
       sibling_ids: window.tiling_siblings().map(|s| s.id()).collect(),
       index: window
@@ -392,8 +397,11 @@ impl OriginSlot {
       None,
       &self.neighbour_window_ids,
     )? {
+      // An accordion running along `axis` isn't joined: the window goes
+      // beside it, like beside a window.
       Group::Node { node, .. }
         if node.kind != DropNodeKind::Window
+          && !node.is_accordion
           && node.tiling_direction == axis =>
       {
         DropPlacement::Insert {
