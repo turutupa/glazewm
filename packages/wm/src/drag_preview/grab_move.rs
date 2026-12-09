@@ -60,8 +60,13 @@ pub const AXIS_SWITCH_RATIO: f32 = 1.4;
 /// moving the cursor at least 11 px up, while smaller moves don't.
 pub const EDGE_ROOM_FRACTION: f32 = 0.75;
 
-/// Floor of the edge-capped threshold in pixels at 96 DPI.
+/// Floor of the edge-capped threshold in pixels at 96 DPI, unless the
+/// room left is smaller (then the threshold is the room itself).
 pub const EDGE_MIN_THRESHOLD_PX: f32 = 8.0;
+
+/// Smallest threshold in pixels: with no room left at all, a direction
+/// can't be reached, rather than be picked without any movement.
+const MIN_EDGE_ROOM_PX: f32 = 1.0;
 
 /// A direction the window was moved in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,10 +187,13 @@ pub fn thresholds(
     .min(side * MAX_THRESHOLD_FRACTION);
 
   room.map(|room| {
-    base.min(
-      (room * EDGE_ROOM_FRACTION)
-        .max(EDGE_MIN_THRESHOLD_PX * scale_factor),
-    )
+    // The floor never exceeds the room itself, so the direction stays
+    // reachable (by moving the cursor to the edge) whenever there's room.
+    let floor = (EDGE_MIN_THRESHOLD_PX * scale_factor).min(room);
+
+    base
+      .min((room * EDGE_ROOM_FRACTION).max(floor))
+      .max(MIN_EDGE_ROOM_PX)
   })
 }
 
@@ -411,7 +419,7 @@ mod tests {
   #[test]
   fn thresholds_shrink_towards_close_screen_edge() {
     let window = Rect::from_xy(0, 0, 1000, 800);
-    let room = [40.0, f32::INFINITY, 2.0, 500.0];
+    let room = [40.0, f32::INFINITY, 20.0, 500.0];
     let thresholds = thresholds(&window, 2.25, room);
 
     // Up: three quarters of the 40 px left.
@@ -420,6 +428,30 @@ mod tests {
     // Left: floor of 8 px at 225%.
     assert!((thresholds[2] - 18.0).abs() < 0.01);
     assert!((thresholds[3] - 54.0).abs() < 0.01);
+  }
+
+  /// Review finding: under 8 px (DPI-scaled) from an edge, the floor
+  /// exceeded the room, so that direction was unreachable.
+  #[test]
+  fn direction_towards_edge_is_reachable_with_any_room() {
+    let window = Rect::from_xy(0, 0, 1000, 800);
+
+    for room in [1.0, 2.0, 5.0, 12.0, 17.0] {
+      let thresholds =
+        thresholds(&window, 2.25, [room, f32::INFINITY, 0.0, 500.0]);
+
+      // Moving the cursor all the way up to the edge.
+      assert_eq!(
+        classify((0.0, -room), None, &thresholds),
+        Some(GrabDirection::Up),
+        "room {room}"
+      );
+    }
+
+    // With no room at all, nothing is picked without moving.
+    let thresholds =
+      thresholds(&window, 2.25, [0.0, f32::INFINITY, 0.0, 500.0]);
+    assert_eq!(classify((0.0, 0.0), None, &thresholds), None);
   }
 
   #[test]

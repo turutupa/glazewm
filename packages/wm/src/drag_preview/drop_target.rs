@@ -102,17 +102,44 @@ pub enum DropPlacement {
   /// Wrap the given window in a new split container with the given
   /// direction, and insert the dragged window before or after it.
   ///
-  /// With a workspace as the anchor (only from direction targets, see
-  /// `grab_move`), its tiling children are wrapped in a new split with
-  /// its current direction, and the workspace takes the given direction.
+  /// If the window is the only tiling child of its workspace, the
+  /// workspace takes the given direction instead of holding a single
+  /// split container (e.g. `H[b]` gives `V[x b]`, not `H[V[x b]]`).
   Split {
-    /// ID of the window (or workspace) to wrap.
+    /// ID of the window to wrap.
     anchor_id: Uuid,
 
     /// Tiling direction of the new split container.
     tiling_direction: TilingDirection,
 
     /// Whether the dragged window goes after the anchor window.
+    after: bool,
+  },
+
+  /// Put the dragged window beside a run of a container's tiling
+  /// children (`start..end`), along the given direction: the run is
+  /// wrapped in a new split container with the container's direction
+  /// (unless it's a single child), and that is wrapped with the dragged
+  /// window in a new split with the given direction.
+  ///
+  /// If the run is all of a workspace's tiling children, the workspace
+  /// takes the given direction instead of holding a single split
+  /// container (e.g. `H[a b]` up gives `V[x H[a b]]`). Only produced by
+  /// direction targets (see `grab_move`).
+  Wrap {
+    /// ID of the workspace or split container.
+    parent_id: Uuid,
+
+    /// Index of the run's first tiling child.
+    start: usize,
+
+    /// Index after the run's last tiling child.
+    end: usize,
+
+    /// Direction the dragged window is placed along.
+    tiling_direction: TilingDirection,
+
+    /// Whether the dragged window goes after the run.
     after: bool,
   },
 }
