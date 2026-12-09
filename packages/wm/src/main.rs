@@ -79,6 +79,17 @@ fn sync_mouse_drag_hook(
   }
 }
 
+/// Sleeps until the given deadline, or forever if there is none.
+async fn sleep_until_deadline(deadline: Option<std::time::Instant>) {
+  match deadline {
+    Some(deadline) => {
+      tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
+        .await;
+    }
+    None => std::future::pending().await,
+  }
+}
+
 /// Gets the IDs of all windows managed by the WM.
 fn managed_window_ids(wm: &WindowManager) -> Vec<WindowId> {
   wm.state
@@ -98,9 +109,12 @@ fn process_mouse_drag_event(
 ) -> anyhow::Result<()> {
   tracing::debug!("Received mouse drag event: {:?}", event);
 
-  let (window_id, is_start) = match event {
-    MouseDragEvent::Started { window_id } => (window_id, true),
-    MouseDragEvent::Ended { window_id } => (window_id, false),
+  let (window_id, is_start, is_cancelled) = match event {
+    MouseDragEvent::Started { window_id } => (window_id, true, false),
+    MouseDragEvent::Ended {
+      window_id,
+      is_cancelled,
+    } => (window_id, false, is_cancelled),
   };
 
   // The hook only starts drags on managed windows, but the window can
@@ -113,6 +127,9 @@ fn process_mouse_drag_event(
     .map(|window| window.native().clone());
 
   match native_window {
+    Some(native_window) if is_cancelled => {
+      wm.process_window_drag_cancelled(&native_window, config)
+    }
     Some(native_window) => wm.process_event(
       PlatformEvent::Window(WindowEvent::MovedOrResized {
         window: native_window,
@@ -127,6 +144,7 @@ fn process_mouse_drag_event(
 }
 
 mod commands;
+mod drag_preview;
 mod events;
 mod ipc_server;
 mod models;
@@ -287,6 +305,10 @@ async fn start_wm(
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
   loop {
+    // Wakes the loop when a pending drag preview target's dwell passes,
+    // so it commits even while the cursor rests.
+    let drag_preview_deadline = wm.state.drag_preview_deadline();
+
     let res = tokio::select! {
       _ = signal::ctrl_c() => {
         tracing::info!("Received SIGINT signal.");
@@ -330,6 +352,11 @@ async fn start_wm(
         tracing::debug!("Received keyboard event: {:?}", event);
         wm.process_event(PlatformEvent::Keybinding(event), &mut config)
       }
+      () = sleep_until_deadline(drag_preview_deadline),
+        if drag_preview_deadline.is_some() =>
+      {
+        wm.process_drag_preview_tick(&config)
+      },
       _ = cleanup_interval.tick() => {
         if wm.state.is_paused {
           Ok(())

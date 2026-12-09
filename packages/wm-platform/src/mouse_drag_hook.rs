@@ -36,7 +36,14 @@ pub enum MouseDragEvent {
   /// lost, another button pressed, Esc, the window refused to move, or
   /// the hook was uninstalled mid-drag). Every `Started` is followed by
   /// exactly one `Ended`.
-  Ended { window_id: WindowId },
+  Ended {
+    window_id: WindowId,
+
+    /// Whether the drag was cancelled with Esc. The window has then been
+    /// moved back to its initial rect, and the drag should leave no
+    /// trace (e.g. a tiling window returns to its original position).
+    is_cancelled: bool,
+  },
 }
 
 /// A hook for grab-and-move: holding a modifier key and left-dragging

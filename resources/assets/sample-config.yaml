@@ -45,6 +45,12 @@ general:
     # release.
     resize: true
 
+  # Whether the other tiling windows make room live while a tiling window
+  # is dragged (by its title bar or with grab-and-move), showing where it
+  # will land if dropped. Esc (grab-and-move) or releasing off screen
+  # puts it back where it was.
+  drag_preview: false
+
   # How windows should be hidden when switching workspaces.
   # - 'cloak': (Windows-only) Recommended option for Windows.
   # - 'hide': (Windows-only) Legacy option for Windows. Has stability issues with some apps.

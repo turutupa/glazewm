@@ -6,6 +6,7 @@ use crate::{
     detach_container, flatten_child_split_containers,
     set_focused_descendant,
   },
+  drag_preview::cancel_drag_preview,
   models::WindowContainer,
   traits::{CommonGetters, WindowGetters},
   wm_state::WmState,
@@ -16,6 +17,14 @@ pub fn unmanage_window(
   window: WindowContainer,
   state: &mut WmState,
 ) -> anyhow::Result<()> {
+  // A window closing mid-drag first goes back to its original position,
+  // so the others reflow from the layout they had before the drag.
+  if state.drag_preview_window_id() == Some(window.id()) {
+    if let Err(err) = cancel_drag_preview(state) {
+      tracing::warn!("Failed to cancel drag preview: {err}");
+    }
+  }
+
   // Create iterator of parent, grandparent, and great-grandparent.
   let ancestors = window.ancestors().take(3).collect::<Vec<_>>();
 

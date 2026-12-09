@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use anyhow::Context;
 use wm_common::{
   try_warn, ActiveDrag, ActiveDragOperation, DisplayState,
@@ -14,6 +16,7 @@ use crate::{
     container::{flatten_split_container, move_container_within_tree},
     window::update_window_state,
   },
+  drag_preview::{start_drag_preview, update_drag_preview},
   events::handle_window_moved_or_resized_end,
   models::{Monitor, NonTilingWindow, WindowContainer},
   traits::{CommonGetters, WindowGetters},
@@ -403,8 +406,10 @@ pub fn update_floating_window_position(
 /// Updates the window operation based on changes in frame position.
 ///
 /// This function determines whether a window is being moved or resized and
-/// updates its operation state accordingly. If the window is being moved,
-/// it's set to floating mode.
+/// updates its operation state accordingly. If a tiling window is being
+/// moved, it either gets a live drag preview (`general.drag_preview`) or
+/// is set to floating mode until it's dropped.
+#[allow(clippy::too_many_lines)]
 fn update_drag_state(
   window: &WindowContainer,
   frame_position: &Rect,
@@ -461,6 +466,40 @@ fn update_drag_state(
         ..
       })
     );
+
+    // With the drag preview enabled, a tiling window stays tiling and the
+    // other windows make room live instead.
+    // Any failure falls through to the drag without preview below.
+    if config.value.general.drag_preview {
+      if let WindowContainer::TilingWindow(tiling_window) = window {
+        let has_preview =
+          state.drag_preview_window_id() == Some(window.id());
+
+        if !has_preview {
+          if move_distance < 10.0 {
+            return Ok(());
+          }
+
+          if let Err(err) = start_drag_preview(tiling_window, state) {
+            tracing::warn!("Failed to start drag preview: {err}");
+          }
+        }
+
+        if state.drag_preview_window_id() == Some(window.id()) {
+          let cursor = state.dispatcher.cursor_position()?;
+
+          match update_drag_preview(
+            &cursor,
+            Instant::now(),
+            state,
+            &config.value.gaps,
+          ) {
+            Ok(()) => return Ok(()),
+            Err(err) => tracing::warn!("Drag preview stopped: {err}"),
+          }
+        }
+      }
+    }
 
     if move_distance >= 10.0 || is_maximized {
       let parent = window.parent().context("No parent")?;

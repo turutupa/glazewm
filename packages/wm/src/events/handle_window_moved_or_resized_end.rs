@@ -1,22 +1,15 @@
 use anyhow::Context;
-use wm_common::{
-  try_warn, FullscreenStateConfig, TilingDirection, WindowState,
-};
-use wm_platform::{LengthValue, Point, Rect};
+use wm_common::{try_warn, FullscreenStateConfig, WindowState};
+use wm_platform::{LengthValue, NativeWindow};
 
 use crate::{
-  commands::{
-    container::{move_container_within_tree, wrap_in_split_container},
-    window::{set_window_size, update_window_state},
+  commands::window::{set_window_size, update_window_state},
+  drag_preview::{
+    cancel_drag_preview, drop_dragged_window, finish_drag_preview,
   },
   events::update_floating_window_position,
-  models::{
-    DirectionContainer, NonTilingWindow, SplitContainer, TilingContainer,
-    WindowContainer,
-  },
-  traits::{
-    CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
-  },
+  models::{NonTilingWindow, WindowContainer},
+  traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -126,6 +119,23 @@ pub fn handle_window_moved_or_resized_end(
         result?;
       }
     }
+    WindowContainer::TilingWindow(window)
+      if state.drag_preview_window_id() == Some(window.id()) =>
+    {
+      // On Windows, Esc during a native title-bar drag puts the window
+      // back at its initial rect before the drag ends; treat that as a
+      // cancel. (The preview never repositions the dragged window, so it
+      // can't be at that rect for any other reason than ending up
+      // exactly where it started, which is the origin anyway.)
+      if window.native_properties().frame == active_drag.initial_position {
+        cancel_drag_preview(state)?;
+      } else {
+        let cursor = state.dispatcher.cursor_position().ok();
+        finish_drag_preview(cursor.as_ref(), state, &config.value.gaps)?;
+      }
+
+      window.set_active_drag(None);
+    }
     WindowContainer::TilingWindow(window) => {
       tracing::info!(
         "Tiling window move/resize ended: {}",
@@ -159,9 +169,72 @@ pub fn handle_window_moved_or_resized_end(
   Ok(())
 }
 
+/// Handles the end of a drag that was cancelled (e.g. Esc during a
+/// grab-and-move drag): the window goes back to where it was.
+///
+/// - With a drag preview, the tree is restored exactly.
+/// - A tiling window that was made temporarily floating goes back to its
+///   remembered tiling position, regardless of the cursor.
+/// - Other drags end as usual (the window was already moved back to its
+///   initial rect).
+pub fn handle_window_drag_cancelled(
+  native_window: &NativeWindow,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  let Some(window) = state.window_from_native(native_window) else {
+    return Ok(());
+  };
+
+  if state.is_paused {
+    return Ok(());
+  }
+
+  let Some(active_drag) = window.active_drag() else {
+    return Ok(());
+  };
+
+  let frame = try_warn!(window.native().frame());
+  window.update_native_properties(|properties| {
+    properties.frame = frame;
+  });
+
+  if state.drag_preview_window_id() == Some(window.id()) {
+    cancel_drag_preview(state)?;
+    window.set_active_drag(None);
+    return Ok(());
+  }
+
+  if let WindowContainer::NonTilingWindow(non_tiling) = &window {
+    let is_temporary_floating = !active_drag.is_from_floating
+      && matches!(non_tiling.state(), WindowState::Floating(_));
+
+    if is_temporary_floating {
+      tracing::info!("Tiling window drag cancelled: {window}");
+
+      let window = update_window_state(
+        window.clone(),
+        WindowState::Tiling,
+        state,
+        config,
+      );
+
+      // Clear the drag state on whichever container now represents the
+      // window, even if the conversion failed.
+      non_tiling.set_active_drag(None);
+      if let Ok(window) = &window {
+        window.set_active_drag(None);
+      }
+
+      return window.map(|_| ());
+    }
+  }
+
+  handle_window_moved_or_resized_end(&window, state, config)
+}
+
 /// Handles transition from temporary floating window to tiling window on
 /// drag end.
-#[allow(clippy::too_many_lines)]
 fn drop_as_tiling_window(
   moved_window: &NonTilingWindow,
   state: &mut WmState,
@@ -173,11 +246,6 @@ fn drop_as_tiling_window(
   );
 
   let mouse_pos = state.dispatcher.cursor_position()?;
-  let mouse_workspace = state
-    .monitor_at_point(&mouse_pos)
-    .and_then(|monitor| monitor.displayed_workspace())
-    .or_else(|| moved_window.workspace())
-    .context("Couldn't find workspace for window drop.")?;
 
   // Convert the window back to tiling BEFORE resolving drop targets.
   // `update_window_state` re-inserts the window at its remembered
@@ -193,148 +261,14 @@ fn drop_as_tiling_window(
     config,
   )?;
 
-  // Get the workspace, split containers, and other windows under the
-  // dragged window.
-  let containers_at_pos = state
-    .containers_at_point(&mouse_workspace.clone().into(), &mouse_pos)
-    .into_iter()
-    .filter(|container| container.id() != moved_window.id());
+  let tiling_window = moved_window
+    .as_tiling_window()
+    .context("Window is not tiling after conversion.")?;
 
-  // Get the deepest direction container under the dragged window.
-  let target_parent: DirectionContainer = containers_at_pos
-    .filter_map(|container| container.as_direction_container().ok())
-    .fold(mouse_workspace.into(), |acc, container| {
-      if container.ancestors().count() > acc.ancestors().count() {
-        container
-      } else {
-        acc
-      }
-    });
-
-  // If the target parent has no other tiling children (i.e. an empty
-  // workspace, or only the moved window itself), then add the window
-  // directly.
-  let has_other_tiling_children = target_parent
-    .tiling_children()
-    .any(|container| container.id() != moved_window.id());
-
-  if !has_other_tiling_children {
-    move_container_within_tree(
-      &moved_window.clone().into(),
-      &target_parent.clone().into(),
-      0,
-      state,
-    )?;
-
-    // (The pre-drag insertion target was already consumed by the
-    // tiling conversion above; tiling windows don't carry one.)
-    return Ok(moved_window);
-  }
-
-  let nearest_container = target_parent
-    .children()
-    .into_iter()
-    .filter_map(|container| container.as_tiling_container().ok())
-    .filter(|container| container.id() != moved_window.id())
-    .try_fold(None, |acc: Option<TilingContainer>, container| match acc {
-      Some(acc) => {
-        let is_nearer = acc.to_rect()?.distance_to_point(&mouse_pos)
-          < container.to_rect()?.distance_to_point(&mouse_pos);
-
-        anyhow::Ok(Some(if is_nearer { acc } else { container }))
-      }
-      None => Ok(Some(container)),
-    })?
-    .context("No nearest container.")?;
-
-  let tiling_direction = target_parent.tiling_direction();
-  let drop_position =
-    drop_position(&mouse_pos, &nearest_container.to_rect()?);
-
-  let should_split = nearest_container.is_tiling_window()
-    && match tiling_direction {
-      TilingDirection::Horizontal => {
-        drop_position == DropPosition::Top
-          || drop_position == DropPosition::Bottom
-      }
-      TilingDirection::Vertical => {
-        drop_position == DropPosition::Left
-          || drop_position == DropPosition::Right
-      }
-    };
-
-  if should_split {
-    let split_container = SplitContainer::new(
-      tiling_direction.inverse(),
-      config.value.gaps.clone(),
-    );
-
-    wrap_in_split_container(
-      &split_container,
-      &target_parent.clone().into(),
-      &[nearest_container],
-    )?;
-
-    let target_index = match drop_position {
-      DropPosition::Top | DropPosition::Left => 0,
-      _ => 1,
-    };
-
-    move_container_within_tree(
-      &moved_window.clone().into(),
-      &split_container.into(),
-      target_index,
-      state,
-    )?;
-  } else {
-    let target_index = match drop_position {
-      DropPosition::Top | DropPosition::Left => nearest_container.index(),
-      _ => nearest_container.index() + 1,
-    };
-
-    move_container_within_tree(
-      &moved_window.clone().into(),
-      &target_parent.clone().into(),
-      target_index,
-      state,
-    )?;
-  }
-
-  state.pending_sync.queue_container_to_redraw(target_parent);
+  // Same drop target computation as the live drag preview. Targets are
+  // resolved by ID after the window is taken out again, so they always
+  // refer to the current tree.
+  drop_dragged_window(tiling_window, &mouse_pos, state, config)?;
 
   Ok(moved_window)
-}
-
-/// Represents where the window was dropped over another.
-#[derive(Debug, Clone, PartialEq)]
-enum DropPosition {
-  Top,
-  Bottom,
-  Left,
-  Right,
-}
-
-/// Gets the drop position for a window based on the mouse position.
-///
-/// This approach divides the window rect into an "X", creating four
-/// triangular quadrants, to determine which side the cursor is closest to.
-fn drop_position(mouse_pos: &Point, rect: &Rect) -> DropPosition {
-  let delta_x = mouse_pos.x - rect.center_point().x;
-  let delta_y = mouse_pos.y - rect.center_point().y;
-
-  if delta_x.abs() > delta_y.abs() {
-    // Window is in the left or right triangle.
-    if delta_x > 0 {
-      DropPosition::Right
-    } else {
-      DropPosition::Left
-    }
-  } else {
-    // Window is in the top or bottom triangle.
-    if delta_y > 0 {
-      DropPosition::Bottom
-    } else {
-      DropPosition::Top
-    }
-  }
 }
