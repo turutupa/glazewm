@@ -10,13 +10,23 @@
 //!   window on that side of the group it was in" (see `direction_target`
 //!   in `session` for the rule in nested layouts).
 //!
+//! Only the axis perpendicular to the group's tiling direction has
+//! direction targets (up and down in a horizontal group, left and right
+//! in a vertical one): that's what the neighbour zones can't express.
+//! Along the group's own axis, the own area stays the origin and windows
+//! are reordered through the neighbour zones once the cursor reaches a
+//! neighbour; otherwise a move of a few dozen pixels would swap windows
+//! while the dragged one still covers its own area.
+//!
 //! Two hysteresis bands keep this from flickering:
 //!
 //! - Radius: leaving the origin needs `threshold`, returning to it needs
 //!   `RETURN_RATIO * threshold` (a Schmitt trigger).
 //! - Angle: switching to the other axis needs that axis' component to be
 //!   more than `AXIS_SWITCH_RATIO` times the current one, i.e. a dead band
-//!   around the 45° diagonals.
+//!   around the 45° diagonals. Moves along the group's axis are still
+//!   classified (and map to the origin), so this band also applies when
+//!   turning from them to the perpendicular axis.
 
 use wm_common::TilingDirection;
 use wm_platform::{Point, Rect};
@@ -24,26 +34,22 @@ use wm_platform::{Point, Rect};
 use super::drop_target::DropTarget;
 
 /// Minimum threshold in pixels at 96 DPI (scaled by the monitor's scale
-/// factor, e.g. 54 px at 225%).
+/// factor, e.g. 72 px at 225%).
 ///
-/// Same as the hysteresis margin of the drop zones: larger than hand
-/// jitter and than the OS drag thresholds (4-10 px), so a grab followed
-/// by small adjustments never reflows.
-pub const MIN_THRESHOLD_PX: f32 = 24.0;
+/// Well above hand jitter and the OS drag thresholds (4-10 px), and above
+/// the incidental drift of a drag that's meant to go elsewhere, so a grab
+/// followed by adjustments never reflows.
+pub const MIN_THRESHOLD_PX: f32 = 32.0;
 
-/// Threshold as a fraction of the window's smaller side, for large
-/// windows (where moving 24 px is a tiny fraction of the window).
-pub const THRESHOLD_FRACTION: f32 = 0.04;
-
-/// Upper bound of the threshold as a fraction of the window's smaller
-/// side, so every direction stays reachable from a grab point anywhere
-/// on a small window.
-pub const MAX_THRESHOLD_FRACTION: f32 = 0.08;
+/// Threshold as a fraction of the window's extent along the direction's
+/// axis, for large windows (e.g. 139 px for a 2310 px tall window when
+/// moving up or down).
+pub const THRESHOLD_FRACTION: f32 = 0.06;
 
 /// Returning to the origin needs the displacement to drop to this
-/// fraction of the threshold. The 40% band (about 22 px at 225% DPI) is
-/// far larger than the jitter of a resting hand (a few px), so hovering
-/// at the threshold radius can't toggle.
+/// fraction of the threshold. The 40% band (at least 29 px at 225% DPI)
+/// is far larger than the jitter of a resting hand (a few px), so
+/// hovering at the threshold radius can't toggle.
 pub const RETURN_RATIO: f32 = 0.6;
 
 /// Switching to the other axis needs that axis' component to exceed the
@@ -166,11 +172,12 @@ impl GrabMoves {
 
 /// Gets the threshold per direction (indexed by `GrabDirection::index`).
 ///
-/// The base threshold is `MIN_THRESHOLD_PX` (DPI-scaled), growing to
-/// `THRESHOLD_FRACTION` of the window's smaller side on large windows,
-/// and capped to `MAX_THRESHOLD_FRACTION` of it. Towards a screen edge
-/// it's further capped to `EDGE_ROOM_FRACTION` of the room left (`room`
-/// per direction, `f32::INFINITY` if another monitor lies beyond).
+/// The base threshold is `MIN_THRESHOLD_PX` (DPI-scaled), or
+/// `THRESHOLD_FRACTION` of the window's extent along the direction's
+/// axis (its height for up and down, its width for left and right) if
+/// that's larger. Towards a screen edge it's capped to
+/// `EDGE_ROOM_FRACTION` of the room left (`room` per direction,
+/// `f32::INFINITY` if another monitor lies beyond).
 #[must_use]
 pub fn thresholds(
   window_rect: &Rect,
@@ -179,14 +186,19 @@ pub fn thresholds(
 ) -> [f32; 4] {
   let scale_factor = scale_factor.max(0.0);
 
-  #[allow(clippy::cast_precision_loss)]
-  let side = window_rect.width().min(window_rect.height()).max(0) as f32;
+  GrabDirection::ALL.map(|direction| {
+    let extent = match direction.axis() {
+      TilingDirection::Horizontal => window_rect.width(),
+      TilingDirection::Vertical => window_rect.height(),
+    };
 
-  let base = (MIN_THRESHOLD_PX * scale_factor)
-    .max(side * THRESHOLD_FRACTION)
-    .min(side * MAX_THRESHOLD_FRACTION);
+    #[allow(clippy::cast_precision_loss)]
+    let extent = extent.max(0) as f32;
 
-  room.map(|room| {
+    let base =
+      (MIN_THRESHOLD_PX * scale_factor).max(extent * THRESHOLD_FRACTION);
+    let room = room[direction.index()];
+
     // The floor never exceeds the room itself, so the direction stays
     // reachable (by moving the cursor to the edge) whenever there's room.
     let floor = (EDGE_MIN_THRESHOLD_PX * scale_factor).min(room);
@@ -403,17 +415,21 @@ mod tests {
   #[test]
   fn thresholds_scale_with_dpi_and_size() {
     let room = [f32::INFINITY; 4];
-    let window = Rect::from_xy(0, 0, 1000, 800);
+    let near = |value: f32, expected: f32| (value - expected).abs() < 0.1;
 
-    // 24 px at 100%, 54 px at 225%.
-    assert!((thresholds(&window, 1.0, room)[0] - 32.0).abs() < 0.01);
-    assert!((thresholds(&window, 2.25, room)[0] - 54.0).abs() < 0.01);
-    // Small window: 8% of its smaller side.
+    // A small window: 32 px at 100%, 72 px at 225%, on both axes.
     let small = Rect::from_xy(0, 0, 400, 300);
-    assert!((thresholds(&small, 2.25, room)[0] - 24.0).abs() < 0.01);
-    // A medium window at 100%: the 24 px floor.
-    let medium = Rect::from_xy(0, 0, 500, 500);
-    assert!((thresholds(&medium, 1.0, room)[0] - 24.0).abs() < 0.01);
+    assert!(thresholds(&small, 1.0, room).iter().all(|t| near(*t, 32.0)));
+    assert!(thresholds(&small, 2.25, room)
+      .iter()
+      .all(|t| near(*t, 72.0)));
+
+    // The window from the 4K report (1853 x 2310 at 225%): 6% of its
+    // height up and down, 6% of its width left and right.
+    let large = Rect::from_xy(45, 45, 1853, 2310);
+    let [up, down, left, right] = thresholds(&large, 2.25, room);
+    assert!(near(up, 138.6) && near(down, 138.6), "{up} {down}");
+    assert!(near(left, 111.2) && near(right, 111.2), "{left} {right}");
   }
 
   #[test]
@@ -424,10 +440,10 @@ mod tests {
 
     // Up: three quarters of the 40 px left.
     assert!((thresholds[0] - 30.0).abs() < 0.01);
-    assert!((thresholds[1] - 54.0).abs() < 0.01);
+    assert!((thresholds[1] - 72.0).abs() < 0.01);
     // Left: floor of 8 px at 225%.
     assert!((thresholds[2] - 18.0).abs() < 0.01);
-    assert!((thresholds[3] - 54.0).abs() < 0.01);
+    assert!((thresholds[3] - 72.0).abs() < 0.01);
   }
 
   /// Review finding: under 8 px (DPI-scaled) from an edge, the floor

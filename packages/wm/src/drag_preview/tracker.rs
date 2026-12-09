@@ -494,8 +494,8 @@ mod tests {
   }
 
   /// `a` in `H[a b]` grabbed at its center, with its real direction
-  /// targets: up and down split `b`, left is the origin, right inserts
-  /// after `b`.
+  /// targets: up and down split `b`; left and right are along the group's
+  /// axis, so the origin.
   fn h_pair_tracker() -> PreviewTracker {
     grab_tracker(
       p(250, 500),
@@ -504,7 +504,7 @@ mod tests {
         Some(split(2, TilingDirection::Vertical, false)),
         Some(split(2, TilingDirection::Vertical, true)),
         None,
-        Some(insert(100, 1)),
+        None,
       ],
       Some(insert(100, 0)),
     )
@@ -746,8 +746,8 @@ mod tests {
 
   #[test]
   fn threshold_scales_with_dpi() {
-    // A 45 px move up on a 600 px window: past the 24 px threshold at
-    // 100%, under the (capped) 48 px one at 225%.
+    // A 45 px move up on a 600 px tall window: past the 36 px threshold
+    // (6% of its height) at 100%, under the 72 px one at 225%.
     let zone = Rect::from_xy(0, 0, 600, 600);
     let room = [f32::INFINITY; 4];
 
@@ -783,28 +783,29 @@ mod tests {
   fn settle_inside_own_rect_drops_shown_or_dwelled_target() {
     let layouts = [lone_window()];
     let t0 = Instant::now();
-    let right = PreviewTarget::Drop(insert(100, 1));
+    let below =
+      PreviewTarget::Drop(split(2, TilingDirection::Vertical, true));
 
     // Released right away: the shown origin is dropped.
     let mut tracker = h_pair_tracker();
     assert_eq!(
-      feed(&mut tracker, &layouts, t0, [(400, 500, 0)]),
+      feed(&mut tracker, &layouts, t0, [(250, 650, 0)]),
       NO_CHANGES
     );
     assert_eq!(
-      tracker.settle(&layouts, &p(400, 500), t0 + ms_after(10)),
+      tracker.settle(&layouts, &p(250, 650), t0 + ms_after(10)),
       Some(PreviewTarget::Origin)
     );
 
     // Released once the dwell has passed (before the tick showed it).
     let mut tracker = h_pair_tracker();
     assert_eq!(
-      feed(&mut tracker, &layouts, t0, [(400, 500, 0)]),
+      feed(&mut tracker, &layouts, t0, [(250, 650, 0)]),
       NO_CHANGES
     );
     assert_eq!(
-      tracker.settle(&layouts, &p(400, 500), t0 + DEFAULT_DWELL),
-      Some(right)
+      tracker.settle(&layouts, &p(250, 650), t0 + DEFAULT_DWELL),
+      Some(below)
     );
   }
 

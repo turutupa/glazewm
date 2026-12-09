@@ -301,8 +301,10 @@ impl OriginSlot {
   /// taking the window out may have flattened the parent away or merged
   /// the group into its grandparent. With `axis` the direction's axis:
   ///
-  ///  1. If the parent already runs along `axis` and the window is at that
-  ///     end of it, nothing changes (`None`).
+  ///  1. If the original parent runs along `axis` (the window would only
+  ///     be reordered within its group), or the window was alone in its
+  ///     workspace, there's no target (`None`): the own area stays the
+  ///     origin, and reordering goes through the neighbour zones.
   ///  2. A group running along `axis` gets the window at that end.
   ///  3. Else, if the group's parent runs along `axis`, the window goes
   ///     beside the group in it.
@@ -311,10 +313,10 @@ impl OriginSlot {
   ///     with its old children wrapped beside the window).
   ///
   /// The result is flattened as the tree normally is, e.g. `H[a b]` up
-  /// gives `V[a b]`, down `V[b a]`; `V[a b]` left gives `H[a b]`; `H[a V[b
-  /// c]]` up gives `V[a b c]`; `H[a b c]` up gives `V[a H[b c]]`. Moving
-  /// `b` left in `H[a V[b c]]` gives `H[a b c]`, and down in
-  /// `H[a V[b H[c d]]]` gives `H[a V[H[c d] b]]`.
+  /// gives `V[a b]`, down `V[b a]`; `V[a b]` left gives `H[a b]`;
+  /// `H[a V[b c]]` up gives `V[a b c]`; `H[a b c]` up gives
+  /// `V[a H[b c]]`. Moving `b` left in `H[a V[b c]]` gives `H[a b c]`, and
+  /// in `H[a V[b H[c d]]]` gives `H[a b c d]`.
   ///
   /// Returns `None` if the target is the original layout or can't be
   /// expressed in the frozen layout.
@@ -327,15 +329,10 @@ impl OriginSlot {
     let axis = direction.axis();
     let after = direction.is_after();
 
-    let is_at_end = if after {
-      self.index == self.sibling_ids.len()
-    } else {
-      self.index == 0
-    };
-
-    if (self.parent_direction == axis && is_at_end)
-      || self.group_window_ids.is_empty()
-    {
+    // Along the group's own axis, reordering goes through the neighbour
+    // zones. A window alone in its workspace has no group, so its own area
+    // is always the origin.
+    if self.parent_direction == axis || self.group_window_ids.is_empty() {
       return None;
     }
 
@@ -1518,9 +1515,9 @@ mod tests {
 
     let shapes = rest_each(
       &[
-        // Up: `x` is already on top.
+        // Up: along the group's own axis, so no direction target.
         offset(&grab, 0, -80),
-        offset(&grab, -80, 0),
+        offset(&grab, -150, 0),
       ],
       &workspace,
       &names,
@@ -1532,7 +1529,8 @@ mod tests {
 
   #[test]
   fn moving_up_from_column_beside_split_stacks_all() {
-    // `H[x V[a b]]`: up gives `V[x a b]`, right `H[V[a b] x]`.
+    // `H[x V[a b]]`: up gives `V[x a b]`, down `V[a b x]`; right is along
+    // the group's axis, so the origin.
     let (mut state, workspace, [a, x, b]) = two_columns();
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
     let grab = x.to_rect().expect("Window has a rect.").center_point();
@@ -1540,13 +1538,21 @@ mod tests {
     start_at(&x, &grab, &mut state);
 
     let shapes = rest_each(
-      &[offset(&grab, 0, -80), offset(&grab, 80, 0), grab.clone()],
+      &[
+        offset(&grab, 0, -80),
+        offset(&grab, 0, 80),
+        offset(&grab, 150, 0),
+        grab.clone(),
+      ],
       &workspace,
       &names,
       &mut state,
     );
 
-    assert_eq!(shapes, ["V[x a b]", "H[V[a b] x]", "H[x V[a b]]"]);
+    assert_eq!(
+      shapes,
+      ["V[x a b]", "V[a b x]", "H[x V[a b]]", "H[x V[a b]]"]
+    );
   }
 
   #[test]
@@ -1668,12 +1674,12 @@ mod tests {
     let grab = x.to_rect().expect("Window has a rect.").center_point();
 
     start_at(&x, &grab, &mut state);
-    let right = offset(&grab, 40, 0);
-    update_drag_preview(&right, Instant::now(), &mut state, &config)
+    let up = offset(&grab, 0, -80);
+    update_drag_preview(&up, Instant::now(), &mut state, &config)
       .expect("Update should work.");
     let shown = describe(&workspace.clone().into(), &names);
 
-    finish_drag_preview(Some(&right), &mut state, &config)
+    finish_drag_preview(Some(&up), &mut state, &config)
       .expect("Finish should work.");
 
     assert_eq!(shown, "H[a x b]");
@@ -1711,7 +1717,7 @@ mod tests {
   fn directions_survive_merged_group() {
     let expected = [
       ((0, -80), "H[a V[x H[b c]]]"),
-      ((0, 80), "H[a V[H[b c] x]]"),
+      ((0, 80), "H[a V[x H[b c]]]"),
       ((-80, 0), "H[a x b c]"),
       ((80, 0), "H[a b c x]"),
     ];
@@ -1780,7 +1786,8 @@ mod tests {
       &mut state,
     );
 
-    assert_eq!(shapes, ["H[a b x c]", "H[V[H[a b] x] c]", "H[x a b c]"]);
+    // Down is along the original group's axis: the origin.
+    assert_eq!(shapes, ["H[a b x c]", "H[V[x H[a b]] c]", "H[x a b c]"]);
   }
 
   /// Review finding: moving up in `H[x b]` dropped as `H[V[x b]]`
@@ -1808,6 +1815,105 @@ mod tests {
     finish_drag_preview(Some(&up), &mut state, &config)
       .expect("Finish should work.");
     assert_eq!(describe(&workspace.clone().into(), &names), "V[x b]");
+  }
+
+  /// Live feedback: in `H[x b]`, a 72 px move right right after the grab
+  /// swapped the windows while `x` still covered its own area.
+  #[test]
+  fn small_move_along_group_axis_stays_origin() {
+    let (mut state, workspace, [x, b]) = pair(TilingDirection::Horizontal);
+    let names = [(x.id(), "x"), (b.id(), "b")];
+    let grab = x.to_rect().expect("Window has a rect.").center_point();
+
+    start_at(&x, &grab, &mut state);
+    let shapes = rest_each(
+      &[offset(&grab, 72, 19), offset(&grab, -123, 0)],
+      &workspace,
+      &names,
+      &mut state,
+    );
+
+    assert_eq!(shapes, ["H[x b]", "H[x b]"]);
+  }
+
+  /// Live feedback: moving up across the group's axis still stacks, but
+  /// only after the dwell.
+  #[test]
+  fn move_across_group_axis_targets_after_dwell() {
+    let config = GapsConfig::default();
+    let (mut state, workspace, [x, b]) = pair(TilingDirection::Horizontal);
+    let names = [(x.id(), "x"), (b.id(), "b")];
+    let grab = x.to_rect().expect("Window has a rect.").center_point();
+    let up = offset(&grab, 0, -150);
+    let t0 = Instant::now();
+
+    start_at(&x, &grab, &mut state);
+    update_drag_preview(&up, t0, &mut state, &config)
+      .expect("Update should work.");
+    assert_eq!(describe(&workspace.clone().into(), &names), "H[x b]");
+
+    update_drag_preview(
+      &up,
+      t0 + Duration::from_millis(100),
+      &mut state,
+      &config,
+    )
+    .expect("Update should work.");
+    assert_eq!(describe(&workspace.clone().into(), &names), "V[x b]");
+  }
+
+  /// Live feedback: in `V[x b]`, moving left puts the windows side by
+  /// side.
+  #[test]
+  fn move_left_across_vertical_group_targets_left() {
+    let (mut state, workspace, [x, b]) = pair(TilingDirection::Vertical);
+    let names = [(x.id(), "x"), (b.id(), "b")];
+    let grab = x.to_rect().expect("Window has a rect.").center_point();
+
+    start_at(&x, &grab, &mut state);
+    let shapes =
+      rest_each(&[offset(&grab, -150, 0)], &workspace, &names, &mut state);
+
+    assert_eq!(shapes, ["H[x b]"]);
+  }
+
+  /// Live feedback: wandering along the group's axis inside the own area
+  /// cycled through targets.
+  #[test]
+  fn wandering_along_group_axis_never_commits() {
+    let config = GapsConfig::default();
+    let (mut state, workspace, [x, b]) = pair(TilingDirection::Horizontal);
+    let names = [(x.id(), "x"), (b.id(), "b")];
+    let grab = x.to_rect().expect("Window has a rect.").center_point();
+    let t0 = Instant::now();
+
+    start_at(&x, &grab, &mut state);
+
+    // ±400 px along the axis (a 400 ms triangle wave) with ±20 px of
+    // drift across it, every 8 ms for 2 s.
+    let mut changed = vec![];
+    for i in 0..250i32 {
+      let phase = (i * 8) % 400;
+      let dx = if phase < 200 {
+        -400 + phase * 4
+      } else {
+        400 - (phase - 200) * 4
+      };
+      let dy = (i % 5) * 10 - 20;
+      let cursor = offset(&grab, dx, dy);
+      let now =
+        t0 + Duration::from_millis(u64::try_from(i * 8).unwrap_or(0));
+
+      update_drag_preview(&cursor, now, &mut state, &config)
+        .expect("Update should work.");
+
+      let shape = describe(&workspace.clone().into(), &names);
+      if shape != "H[x b]" {
+        changed.push((dx, dy, shape));
+      }
+    }
+
+    assert_eq!(changed, Vec::<(i32, i32, String)>::new());
   }
 
   #[test]
