@@ -40,23 +40,47 @@ pub struct PendingLaunch {
 /// Focuses the most recently focused window matching the filter, or runs
 /// the launch command if no window matches.
 ///
-/// An existing window is focused on whichever workspace it's on. If
-/// `workspace` is set, a launched window is placed there once it appears.
+/// With `workspace` set, the command always goes to that workspace:
+/// - A matching window on the workspace is focused.
+/// - If a matching window exists only on other workspaces, the workspace
+///   is focused and the window is left where it is.
+/// - If no window matches, the app is launched and its window is placed on
+///   the workspace once it appears.
+///
+/// Without `workspace`, an existing window is focused wherever it is.
 pub fn focus_or_launch(
   args: &InvokeFocusOrLaunchCommand,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
-  let focused_container =
-    state.focused_container().context("No focused container.")?;
-
-  let existing_window = state
+  let matching_windows = state
     .root_container
     .descendant_focus_order()
     .filter_map(|container| container.as_window_container().ok())
-    .find(|window| is_match(&args.filter, window));
+    .filter(|window| is_match(&args.filter, window))
+    .collect::<Vec<_>>();
 
-  if let Some(window) = existing_window {
+  let existing_window = match &args.workspace {
+    Some(name) => matching_windows.iter().find(|window| {
+      window
+        .workspace()
+        .is_some_and(|workspace| workspace.config().name == *name)
+    }),
+    None => matching_windows.first(),
+  };
+
+  if let (Some(name), None, false) = (
+    &args.workspace,
+    existing_window,
+    matching_windows.is_empty(),
+  ) {
+    info!(
+      "`focus-or-launch` window is on another workspace; showing {name}."
+    );
+    return show_workspace(name, state, config);
+  }
+
+  if let Some(window) = existing_window.cloned() {
     info!("Focusing existing window for `focus-or-launch`: {window}");
 
     let window = if window.state() == WindowState::Minimized {
@@ -89,16 +113,8 @@ pub fn focus_or_launch(
 
   // Switch to the target workspace first, so that the window appears there
   // if the app opens it on the focused workspace.
-  // The name is compared first, since refocusing the focused workspace
-  // can toggle away from it (`general.toggle_workspace_on_refocus`).
   if let Some(name) = &args.workspace {
-    let focused_name = focused_container
-      .workspace()
-      .map(|workspace| workspace.config().name);
-
-    if focused_name.as_ref() != Some(name) {
-      focus_workspace(WorkspaceTarget::Name(name.clone()), state, config)?;
-    }
+    show_workspace(name, state, config)?;
   }
 
   shell_exec(&args.command.join(" "), args.hide_window, state)?;
@@ -110,6 +126,27 @@ pub fn focus_or_launch(
   });
 
   Ok(())
+}
+
+/// Focuses the named workspace unless it's already focused.
+///
+/// Refocusing the focused workspace is skipped, since it can toggle away
+/// from it (`general.toggle_workspace_on_refocus`).
+fn show_workspace(
+  name: &str,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  let focused_name = state
+    .focused_container()
+    .and_then(|container| container.workspace())
+    .map(|workspace| workspace.config().name);
+
+  if focused_name.as_deref() == Some(name) {
+    return Ok(());
+  }
+
+  focus_workspace(WorkspaceTarget::Name(name.to_string()), state, config)
 }
 
 /// Places and focuses a newly managed window if it belongs to a pending
