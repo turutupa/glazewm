@@ -15,6 +15,12 @@ use crate::{
 )]
 pub enum WmEvent {
   ApplicationExiting,
+  /// Focus following the cursor or cursor jumps were turned on or off at
+  /// runtime, or the config was reloaded.
+  CursorSettingsChanged {
+    focus_follows_cursor: bool,
+    cursor_jump_enabled: bool,
+  },
   BindingModesChanged {
     new_binding_modes: Vec<BindingModeConfig>,
   },

@@ -2,7 +2,7 @@ use anyhow::Context;
 #[cfg(target_os = "windows")]
 use wm_common::WindowEffectConfig;
 use wm_common::{
-  CursorJumpTrigger, DisplayState, HideCorner, HideMethod, UniqueExt,
+  CursorJumpKind, DisplayState, HideCorner, HideMethod, UniqueExt,
   WindowState, WmEvent,
 };
 #[cfg(target_os = "windows")]
@@ -12,7 +12,9 @@ use wm_platform::{CornerStyle, OpacityValue};
 use wm_platform::{Rect, WindowZOrder};
 
 use crate::{
+  cursor::jump_kind,
   models::{Container, WindowContainer},
+  pending_sync::CursorJumpReason,
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -35,11 +37,26 @@ pub fn platform_sync(
     redraw_containers(&focused_container, state, config)?;
   }
 
-  if state.pending_sync.needs_cursor_jump()
-    && config.value.general.cursor_jump.enabled
+  let focused_window_id = focused_container
+    .as_window_container()
+    .ok()
+    .map(|window| window.id());
+
+  // Remember where the cursor was within the window that lost focus,
+  // before a cursor jump moves it.
+  if config.value.general.cursor_jump.remember_position
+    && state.cursor.last_focused_window() != focused_window_id
   {
-    jump_cursor(focused_container.clone(), state, config)?;
+    remember_cursor_position(state);
   }
+
+  if let Some(reason) = state.pending_sync.cursor_jump() {
+    if state.cursor.cursor_jump_enabled(config) {
+      jump_cursor(focused_container.clone(), reason, state, config)?;
+    }
+  }
+
+  state.cursor.set_last_focused_window(focused_window_id);
 
   if state.pending_sync.needs_focused_effect_update()
     || state.pending_sync.needs_all_effects_update()
@@ -471,41 +488,84 @@ fn reposition_window(
   Ok(())
 }
 
+/// Moves the cursor to the focused container, if `cursor_jump` is set to
+/// jump for this kind of focus change (see `CursorJumpConfig`).
+///
+/// The cursor goes to the center of the focused container, or of its
+/// monitor on a monitor change if it doesn't jump on window focus. With
+/// `remember_position`, it goes back to where it last was within a window
+/// instead.
 fn jump_cursor(
   focused_container: Container,
-  state: &WmState,
+  reason: CursorJumpReason,
+  state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
   let cursor_jump = &config.value.general.cursor_jump;
+  let cursor_position = state.dispatcher.cursor_position().ok();
 
-  let jump_target = match cursor_jump.trigger {
-    CursorJumpTrigger::WindowFocus => Some(focused_container),
-    CursorJumpTrigger::MonitorFocus => {
-      let target_monitor =
-        focused_container.monitor().context("No monitor.")?;
+  let target_monitor =
+    focused_container.monitor().context("No monitor.")?;
 
-      let cursor_monitor = state
-        .dispatcher
-        .cursor_position()
-        .ok()
-        .and_then(|pos| state.monitor_at_point(&pos));
+  let cursor_on_target_monitor = cursor_position
+    .as_ref()
+    .and_then(|position| state.monitor_at_point(position))
+    .map(|monitor| monitor.id() == target_monitor.id());
 
-      // Jump to the target monitor if the cursor is not already on it.
-      cursor_monitor
-        .filter(|monitor| monitor.id() != target_monitor.id())
-        .map(|_| target_monitor.into())
+  let kind = jump_kind(reason, cursor_on_target_monitor);
+
+  if !cursor_jump.jumps_on(kind) {
+    return Ok(());
+  }
+
+  let jump_target = match kind {
+    CursorJumpKind::Monitor
+      if !cursor_jump.targets_window_on_monitor_focus() =>
+    {
+      target_monitor.into()
     }
+    _ => focused_container,
   };
 
-  if let Some(jump_target) = jump_target {
-    let center = jump_target.to_rect()?.center_point();
+  let target_rect = jump_target.to_rect()?;
 
-    if let Err(err) = state.dispatcher.set_cursor_position(&center) {
-      tracing::warn!("Failed to set cursor position: {}", err);
-    }
+  let remembered = jump_target
+    .as_window_container()
+    .ok()
+    .filter(|_| cursor_jump.remember_position)
+    .and_then(|window| {
+      state.cursor.remembered_position(window.id(), &target_rect)
+    });
+
+  let position = remembered.unwrap_or_else(|| target_rect.center_point());
+
+  if let Err(err) = state.dispatcher.set_cursor_position(&position) {
+    tracing::warn!("Failed to set cursor position: {}", err);
   }
 
   Ok(())
+}
+
+/// Remembers where the cursor is within the window that had focus before
+/// the current focus change, if it's within it.
+fn remember_cursor_position(state: &mut WmState) {
+  let Ok(cursor_position) = state.dispatcher.cursor_position() else {
+    return;
+  };
+
+  let previous_window = state
+    .cursor
+    .last_focused_window()
+    .and_then(|window_id| state.container_by_id(window_id))
+    .and_then(|container| container.as_window_container().ok());
+
+  if let Some(window) = previous_window {
+    if let Ok(rect) = window.to_rect() {
+      state
+        .cursor
+        .remember_position(window.id(), &rect, &cursor_position);
+    }
+  }
 }
 
 fn apply_window_effects(

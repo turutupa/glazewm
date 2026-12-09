@@ -27,9 +27,19 @@ pub struct PendingSync {
   /// Whether window effects for all windows should be updated.
   needs_all_effects_update: bool,
 
-  /// Whether to jump the cursor to the focused container (if enabled in
-  /// user config).
-  needs_cursor_jump: bool,
+  /// Why to jump the cursor to the focused container (if enabled in user
+  /// config), or `None` if it shouldn't jump.
+  cursor_jump: Option<CursorJumpReason>,
+}
+
+/// Why the cursor should jump to the focused container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CursorJumpReason {
+  /// Focus moved to another window (or the workspace was moved).
+  FocusChange,
+
+  /// Another workspace was focused.
+  WorkspaceFocus,
 }
 
 impl PendingSync {
@@ -39,7 +49,7 @@ impl PendingSync {
       || self.needs_focus_update
       || self.needs_focused_effect_update
       || self.needs_all_effects_update
-      || self.needs_cursor_jump
+      || self.cursor_jump.is_some()
   }
 
   pub fn clear(&mut self) -> &mut Self {
@@ -48,7 +58,7 @@ impl PendingSync {
     self.needs_focus_update = false;
     self.needs_focused_effect_update = false;
     self.needs_all_effects_update = false;
-    self.needs_cursor_jump = false;
+    self.cursor_jump = None;
     self
   }
 
@@ -111,8 +121,19 @@ impl PendingSync {
     self
   }
 
+  /// Queues a cursor jump for a focus change.
   pub fn queue_cursor_jump(&mut self) -> &mut Self {
-    self.needs_cursor_jump = true;
+    self
+      .cursor_jump
+      .get_or_insert(CursorJumpReason::FocusChange);
+    self
+  }
+
+  /// Queues a cursor jump for focusing another workspace. This takes
+  /// precedence over other focus changes queued in the same sync, since
+  /// focusing a workspace also focuses a window in it.
+  pub fn queue_workspace_cursor_jump(&mut self) -> &mut Self {
+    self.cursor_jump = Some(CursorJumpReason::WorkspaceFocus);
     self
   }
 
@@ -128,8 +149,9 @@ impl PendingSync {
     self.needs_all_effects_update
   }
 
-  pub fn needs_cursor_jump(&self) -> bool {
-    self.needs_cursor_jump
+  /// Gets why the cursor should jump, if it should.
+  pub fn cursor_jump(&self) -> Option<CursorJumpReason> {
+    self.cursor_jump
   }
 
   pub fn containers_to_redraw(&self) -> &HashMap<Uuid, Container> {

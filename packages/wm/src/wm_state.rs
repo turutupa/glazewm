@@ -18,6 +18,7 @@ use crate::{
     monitor::{add_monitor, move_bounded_workspaces_to_new_monitor},
     window::{manage_window, unmanage_window},
   },
+  cursor::CursorState,
   models::{
     Container, Monitor, NativeMonitorProperties, RootContainer,
     WindowContainer, Workspace, WorkspaceTarget,
@@ -67,6 +68,10 @@ pub struct WmState {
   /// Whether the OS focused window is the same as the WM focused window.
   pub is_focus_synced: bool,
 
+  /// Cursor behavior overridden at runtime, and where the cursor last was
+  /// within each window.
+  pub cursor: CursorState,
+
   /// Whether the initial state has been populated.
   has_initialized: bool,
 
@@ -94,6 +99,7 @@ impl WmState {
       ignored_windows: Vec::new(),
       is_paused: false,
       is_focus_synced: false,
+      cursor: CursorState::default(),
       has_initialized: false,
       event_tx,
       exit_tx,
