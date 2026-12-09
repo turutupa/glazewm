@@ -469,8 +469,9 @@ pub struct InvokeFocusOrLaunchCommand {
 #[derive(Args, Clone, Debug, Default, PartialEq, Serialize)]
 #[group(required = true, multiple = true)]
 pub struct WindowFilter {
-  /// Process name, compared case-insensitively and without the `.exe`
-  /// extension (e.g. `spotify`).
+  /// Process name, compared case-insensitively, without the `.exe`
+  /// extension and ignoring spaces, dashes and underscores (e.g.
+  /// `spotify`, or `hermes-agent` for `Hermes Agent`).
   #[clap(long)]
   pub process: Option<String>,
 
@@ -498,7 +499,7 @@ impl WindowFilter {
     title: &str,
   ) -> bool {
     let is_process_match = self.process.as_ref().is_none_or(|expected| {
-      strip_exe(expected).eq_ignore_ascii_case(strip_exe(process))
+      normalize_process(expected) == normalize_process(process)
     });
 
     let is_class_match = self.class.as_ref().is_none_or(|pattern| {
@@ -512,6 +513,19 @@ impl WindowFilter {
 
     is_process_match && is_class_match && is_title_match
   }
+}
+
+/// Normalizes a process name for comparison.
+///
+/// Config commands are split on whitespace, so a name with spaces (e.g.
+/// `Hermes Agent`) can only be written with the spaces left out or
+/// replaced (e.g. `hermes-agent`).
+fn normalize_process(process: &str) -> String {
+  strip_exe(process)
+    .chars()
+    .filter(|c| !matches!(c, ' ' | '-' | '_'))
+    .flat_map(char::to_lowercase)
+    .collect()
 }
 
 /// Removes a trailing `.exe` extension (any case) from a process name.
@@ -915,6 +929,18 @@ mod focus_or_launch_tests {
     assert!(filter.is_match("spotify", None, "Spotify Premium"));
     assert!(filter.is_match("SPOTIFY.EXE", None, ""));
     assert!(!filter.is_match("spotifyd", None, ""));
+  }
+
+  #[test]
+  fn filter_matches_process_names_with_spaces() {
+    let filter = WindowFilter {
+      process: Some("hermes-agent".to_string()),
+      ..WindowFilter::default()
+    };
+
+    assert!(filter.is_match("Hermes Agent", None, ""));
+    assert!(filter.is_match("HermesAgent.exe", None, ""));
+    assert!(!filter.is_match("Hermes", None, ""));
   }
 
   #[test]
