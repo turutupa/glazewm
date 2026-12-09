@@ -101,8 +101,12 @@ pub enum DropPlacement {
 
   /// Wrap the given window in a new split container with the given
   /// direction, and insert the dragged window before or after it.
+  ///
+  /// With a workspace as the anchor (only from direction targets, see
+  /// `grab_move`), its tiling children are wrapped in a new split with
+  /// its current direction, and the workspace takes the given direction.
   Split {
-    /// ID of the window to wrap.
+    /// ID of the window (or workspace) to wrap.
     anchor_id: Uuid,
 
     /// Tiling direction of the new split container.

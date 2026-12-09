@@ -9,7 +9,7 @@ use wm_common::{
 use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "macos")]
 use wm_platform::{LengthValue, MouseButton, RectDelta};
-use wm_platform::{NativeWindow, Rect};
+use wm_platform::{NativeWindow, Point, Rect};
 
 use crate::{
   animations::AnimationKind,
@@ -520,18 +520,35 @@ fn update_drag_state(
         let has_preview =
           state.drag_preview_window_id() == Some(window.id());
 
-        if !has_preview {
-          if move_distance < 10.0 {
-            return Ok(());
-          }
+        if !has_preview && move_distance < 10.0 {
+          return Ok(());
+        }
 
-          if let Err(err) = start_drag_preview(tiling_window, state) {
+        let cursor = state.dispatcher.cursor_position();
+
+        if !has_preview {
+          // The window follows the cursor, so the cursor grabbed the
+          // window where it is now, minus how far the window moved.
+          let started = cursor
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("No cursor position: {err}"))
+            .and_then(|cursor| {
+              let initial = &active_drag.initial_position;
+              let grab_point = Point {
+                x: cursor.x - (frame_position.x() - initial.x()),
+                y: cursor.y - (frame_position.y() - initial.y()),
+              };
+
+              start_drag_preview(tiling_window, &grab_point, state)
+            });
+
+          if let Err(err) = started {
             tracing::warn!("Failed to start drag preview: {err}");
           }
         }
 
         if state.drag_preview_window_id() == Some(window.id()) {
-          let cursor = state.dispatcher.cursor_position()?;
+          let cursor = cursor?;
 
           match update_drag_preview(
             &cursor,

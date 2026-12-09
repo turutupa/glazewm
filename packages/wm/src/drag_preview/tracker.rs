@@ -18,15 +18,27 @@
 //! so without this zone its area would belong to its neighbours' zones
 //! and the layout would reshuffle as soon as the drag starts.
 //!
+//! Inside the origin zone, the target is picked by the direction the
+//! window was moved in (see `grab_move`): the origin in the dead zone
+//! around the grab point, else the window on that side of its group. The
+//! direction has its own hysteresis, and the same dwell applies. Once
+//! the committed target was picked inside the zone, direction changes
+//! inside it don't need the zone's margin (which only guards entering
+//! and leaving it), so they also work with the cursor near the zone's
+//! edge, e.g. on a title bar.
+//!
 //! The layout is only changed when the committed target changes.
 
 use std::time::{Duration, Instant};
 
 use wm_platform::{Point, Rect};
 
-use super::drop_target::{
-  drop_hit_at, drop_target_at, is_stable_at, DropLayout, DropTarget,
-  Hysteresis,
+use super::{
+  drop_target::{
+    drop_hit_at, drop_target_at, is_stable_at, DropLayout, DropTarget,
+    Hysteresis,
+  },
+  grab_move::{classify, displacement, GrabDirection, GrabMoves},
 };
 
 /// Default dwell before a new target is committed.
@@ -48,13 +60,17 @@ pub enum PreviewTarget {
 }
 
 /// The dragged window's original rect, frozen at drag start.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct OriginZone {
   /// Rect of the window at its origin.
   pub rect: Rect,
 
   /// Scale factor of the monitor the rect is on.
   pub scale_factor: f32,
+
+  /// Direction targets inside the rect, if any. Without them, the whole
+  /// rect maps to the origin.
+  pub moves: Option<GrabMoves>,
 }
 
 /// A candidate target waiting for its dwell to pass.
@@ -65,6 +81,9 @@ struct PendingTarget {
 
   /// When the candidate first became the stable target.
   since: Instant,
+
+  /// Whether the candidate was last picked inside the origin zone.
+  from_zone: bool,
 }
 
 /// Tracks the committed preview target from cursor positions over time.
@@ -89,10 +108,21 @@ pub struct PreviewTracker {
 
   /// Hysteresis margins.
   hysteresis: Hysteresis,
+
+  /// Direction the window was moved in from the grab point (`None` in
+  /// the dead zone), classified from every cursor sample.
+  grab_direction: Option<GrabDirection>,
+
+  /// Whether the committed target was picked inside the origin zone.
+  /// While it is, targets inside the zone don't need its margin.
+  committed_in_zone: bool,
 }
 
 impl PreviewTracker {
   /// Creates a tracker whose committed target is the original position.
+  ///
+  /// The drag starts with the cursor at the grab point inside the origin
+  /// zone, so the origin counts as picked inside the zone.
   #[must_use]
   pub fn new(
     origin_zone: Option<OriginZone>,
@@ -107,6 +137,8 @@ impl PreviewTracker {
       origin_equivalent,
       dwell,
       hysteresis,
+      grab_direction: None,
+      committed_in_zone: true,
     }
   }
 
@@ -130,7 +162,14 @@ impl PreviewTracker {
 
   /// Sets the origin zone (`None` while it isn't on screen, e.g. its
   /// workspace is no longer displayed).
+  ///
+  /// Once the zone was off screen, the cursor has left it: coming back
+  /// needs its margin again.
   pub fn set_origin_zone(&mut self, origin_zone: Option<OriginZone>) {
+    if origin_zone.is_none() {
+      self.committed_in_zone = false;
+    }
+
     self.origin_zone = origin_zone;
   }
 
@@ -142,6 +181,42 @@ impl PreviewTracker {
       .filter(|zone| zone.rect.contains_point(point))
   }
 
+  /// Classifies the cursor's displacement from the grab point, with
+  /// hysteresis relative to the previous direction.
+  ///
+  /// Every sample is classified, inside the origin zone or not, so the
+  /// direction is current whenever the cursor is inside it.
+  fn observe(&mut self, cursor: &Point) {
+    let direction = self
+      .origin_zone
+      .as_ref()
+      .and_then(|zone| zone.moves.as_ref())
+      .map(|moves| {
+        classify(
+          displacement(&moves.grab_point, cursor),
+          self.grab_direction,
+          &moves.thresholds,
+        )
+      });
+
+    if let Some(direction) = direction {
+      self.grab_direction = direction;
+    }
+  }
+
+  /// Gets the target inside the origin zone: the target of the current
+  /// direction, or the origin in the dead zone.
+  fn zone_target(&self, zone: &OriginZone) -> PreviewTarget {
+    zone
+      .moves
+      .as_ref()
+      .zip(self.grab_direction)
+      .and_then(|(moves, direction)| moves.target(direction))
+      .map_or(PreviewTarget::Origin, |target| {
+        self.normalize(target.clone())
+      })
+  }
+
   /// Gets the target under a point, without hysteresis.
   ///
   /// Returns `None` if the point isn't on any monitor.
@@ -150,15 +225,19 @@ impl PreviewTracker {
     layouts: &[DropLayout],
     point: &Point,
   ) -> Option<PreviewTarget> {
-    if self.origin_zone_at(point).is_some() {
-      return Some(PreviewTarget::Origin);
+    if let Some(zone) = self.origin_zone_at(point) {
+      return Some(self.zone_target(zone));
     }
 
     drop_target_at(layouts, point).map(|target| self.normalize(target))
   }
 
   /// Gets the target under a point, but only if the point is clearly
-  /// inside its zone (see `is_stable_at`).
+  /// inside its zone (see `is_stable_at`), and whether it was picked
+  /// inside the origin zone.
+  ///
+  /// Inside the origin zone, the target is stable without the margin if
+  /// the committed target was also picked inside it.
   ///
   /// Returns `None` when the point is within the margin of a zone
   /// boundary or off screen.
@@ -166,22 +245,29 @@ impl PreviewTracker {
     &self,
     layouts: &[DropLayout],
     point: &Point,
-  ) -> Option<PreviewTarget> {
-    let (target, margin) = if let Some(zone) = self.origin_zone_at(point) {
-      let margin = self
-        .hysteresis
-        .margin_for_rect(Some(&zone.rect), zone.scale_factor);
-      (PreviewTarget::Origin, margin)
-    } else {
-      let hit = drop_hit_at(layouts, point)?;
-      let margin = self.hysteresis.margin_for(&hit);
-      (self.normalize(hit.target), margin)
-    };
+  ) -> Option<(PreviewTarget, bool)> {
+    let (target, margin, from_zone) =
+      if let Some(zone) = self.origin_zone_at(point) {
+        let target = self.zone_target(zone);
+
+        if self.committed_in_zone {
+          return Some((target, true));
+        }
+
+        let margin = self
+          .hysteresis
+          .margin_for_rect(Some(&zone.rect), zone.scale_factor);
+        (target, margin, true)
+      } else {
+        let hit = drop_hit_at(layouts, point)?;
+        let margin = self.hysteresis.margin_for(&hit);
+        (self.normalize(hit.target), margin, false)
+      };
 
     is_stable_at(point, margin, &target, |probe| {
       self.target_at(layouts, probe)
     })
-    .then_some(target)
+    .then_some((target, from_zone))
   }
 
   /// Gets when the pending candidate's dwell passes, if there is one.
@@ -215,23 +301,27 @@ impl PreviewTracker {
     cursor: &Point,
     now: Instant,
   ) -> Option<PreviewTarget> {
+    self.observe(cursor);
+
     match self.stable_target_at(layouts, cursor) {
-      Some(candidate) if candidate == self.committed => {
+      Some((candidate, from_zone)) if candidate == self.committed => {
         // Back in the committed zone: forget any candidate.
         self.pending = None;
+        self.committed_in_zone = from_zone;
         None
       }
-      Some(candidate) => {
-        let is_same_candidate = self
-          .pending
-          .as_ref()
-          .is_some_and(|pending| pending.target == candidate);
-
-        if !is_same_candidate {
-          self.pending = Some(PendingTarget {
-            target: candidate,
-            since: now,
-          });
+      Some((candidate, from_zone)) => {
+        match self.pending.as_mut() {
+          Some(pending) if pending.target == candidate => {
+            pending.from_zone = from_zone;
+          }
+          _ => {
+            self.pending = Some(PendingTarget {
+              target: candidate,
+              since: now,
+              from_zone,
+            });
+          }
         }
 
         self.commit_if_dwelled(now)
@@ -268,6 +358,7 @@ impl PreviewTracker {
 
     let pending = self.pending.take()?;
     self.committed = pending.target.clone();
+    self.committed_in_zone = pending.from_zone;
     Some(pending.target)
   }
 
@@ -284,10 +375,14 @@ impl PreviewTracker {
     layouts: &[DropLayout],
     cursor: &Point,
   ) -> Option<PreviewTarget> {
+    self.observe(cursor);
     self.target_at(layouts, cursor)?;
 
-    if let Some(stable) = self.stable_target_at(layouts, cursor) {
+    if let Some((stable, from_zone)) =
+      self.stable_target_at(layouts, cursor)
+    {
       self.committed = stable;
+      self.committed_in_zone = from_zone;
     }
 
     self.pending = None;
@@ -302,9 +397,12 @@ mod tests {
   use wm_platform::Rect;
 
   use super::*;
-  use crate::drag_preview::drop_target::{
-    tests::{container, insert, layout, split, two_windows, window},
-    DropNodeKind,
+  use crate::drag_preview::{
+    drop_target::{
+      tests::{container, insert, layout, split, two_windows, window},
+      DropNodeKind,
+    },
+    grab_move::thresholds,
   };
 
   /// Builds a tracker whose origin equals the given target.
@@ -320,11 +418,351 @@ mod tests {
       Some(OriginZone {
         rect: Rect::from_xy(333, 0, 334, 1000),
         scale_factor: 1.0,
+        moves: None,
       }),
       Some(insert(100, 1)),
       DEFAULT_DWELL,
       Hysteresis::DEFAULT,
     )
+  }
+
+  /// Frozen layout of `H[a b]` without `a`: window 2 (`b`) fills the
+  /// workspace.
+  fn lone_window() -> DropLayout {
+    layout(container(
+      100,
+      DropNodeKind::Workspace,
+      TilingDirection::Horizontal,
+      Rect::from_xy(0, 0, 1000, 1000),
+      vec![window(2, Rect::from_xy(0, 0, 1000, 1000))],
+    ))
+  }
+
+  /// Rect of `a` in `H[a b]`.
+  fn left_half() -> Rect {
+    Rect::from_xy(0, 0, 500, 1000)
+  }
+
+  /// Builds a tracker for `a` in `H[a b]` grabbed at the given point,
+  /// with the given thresholds and direction targets (up, down, left,
+  /// right).
+  fn grab_tracker(
+    grab_point: Point,
+    thresholds: [f32; 4],
+    targets: [Option<DropTarget>; 4],
+    origin_equivalent: Option<DropTarget>,
+  ) -> PreviewTracker {
+    PreviewTracker::new(
+      Some(OriginZone {
+        rect: left_half(),
+        scale_factor: 1.0,
+        moves: Some(GrabMoves {
+          grab_point,
+          thresholds,
+          targets,
+        }),
+      }),
+      origin_equivalent,
+      DEFAULT_DWELL,
+      Hysteresis::DEFAULT,
+    )
+  }
+
+  /// `a` in `H[a b]` grabbed at its center, with its real direction
+  /// targets: up and down split `b`, left is the origin, right inserts
+  /// after `b`.
+  fn h_pair_tracker() -> PreviewTracker {
+    grab_tracker(
+      p(250, 500),
+      [24.0; 4],
+      [
+        Some(split(2, TilingDirection::Vertical, false)),
+        Some(split(2, TilingDirection::Vertical, true)),
+        None,
+        Some(insert(100, 1)),
+      ],
+      Some(insert(100, 0)),
+    )
+  }
+
+  /// Distinct synthetic targets in all four directions, grabbed at the
+  /// given point.
+  fn four_way_tracker(grab_point: Point) -> PreviewTracker {
+    grab_tracker(grab_point, [24.0; 4], four_way_targets(), None)
+  }
+
+  /// Targets of `four_way_tracker` (up, down, left, right).
+  fn four_way_targets() -> [Option<DropTarget>; 4] {
+    [
+      Some(split(2, TilingDirection::Vertical, false)),
+      Some(split(2, TilingDirection::Vertical, true)),
+      Some(insert(100, 0)),
+      Some(insert(100, 1)),
+    ]
+  }
+
+  /// Gets the committed target of a direction of `four_way_tracker`.
+  fn four_way(direction: GrabDirection) -> PreviewTarget {
+    four_way_targets()[direction.index()]
+      .clone()
+      .map_or(PreviewTarget::Origin, PreviewTarget::Drop)
+  }
+
+  #[test]
+  fn moving_up_inside_own_rect_targets_above_group() {
+    let layouts = [lone_window()];
+    let t0 = Instant::now();
+    let mut tracker = h_pair_tracker();
+
+    let changes = feed(
+      &mut tracker,
+      &layouts,
+      t0,
+      [
+        (250, 500, 0),
+        (250, 460, 10),
+        (250, 460, 50),
+        (250, 460, 90),
+      ],
+    );
+
+    assert_eq!(
+      changes,
+      vec![PreviewTarget::Drop(split(
+        2,
+        TilingDirection::Vertical,
+        false
+      ))]
+    );
+  }
+
+  #[test]
+  fn small_moves_around_grab_point_change_nothing() {
+    let layouts = [lone_window()];
+    let t0 = Instant::now();
+    let mut tracker = h_pair_tracker();
+
+    // Every point within 20 px of the grab point, resting on each.
+    let samples = (-20..=20)
+      .step_by(4)
+      .flat_map(|dx: i32| {
+        (-20..=20).step_by(4).map(move |dy: i32| (dx, dy))
+      })
+      .filter(|(dx, dy)| dx * dx + dy * dy <= 400)
+      .enumerate()
+      .flat_map(|(i, (dx, dy))| {
+        let t = u64::try_from(i).unwrap_or(0) * 200;
+        [(250 + dx, 500 + dy, t), (250 + dx, 500 + dy, t + 150)]
+      });
+
+    assert_eq!(feed(&mut tracker, &layouts, t0, samples), NO_CHANGES);
+  }
+
+  #[test]
+  fn returning_to_grab_point_restores_origin() {
+    let layouts = [lone_window()];
+    let t0 = Instant::now();
+    let mut tracker = h_pair_tracker();
+
+    let changes = feed(
+      &mut tracker,
+      &layouts,
+      t0,
+      [
+        (250, 440, 0),
+        (250, 440, 100),
+        (250, 500, 200),
+        (250, 500, 300),
+      ],
+    );
+
+    assert_eq!(
+      changes,
+      vec![
+        PreviewTarget::Drop(split(2, TilingDirection::Vertical, false)),
+        PreviewTarget::Origin
+      ]
+    );
+  }
+
+  #[test]
+  fn direction_giving_origin_layout_is_origin() {
+    // Moving `a` left in `H[a b]` gives `H[a b]`.
+    let layouts = [lone_window()];
+    let t0 = Instant::now();
+    let mut tracker = h_pair_tracker();
+
+    let changes =
+      feed(&mut tracker, &layouts, t0, [(150, 500, 0), (150, 500, 200)]);
+
+    assert_eq!(changes, NO_CHANGES);
+  }
+
+  #[test]
+  fn equivalent_target_outside_own_rect_doesnt_reflow() {
+    // Up inside `a` and the top of `b` are the same target.
+    let layouts = [lone_window()];
+    let t0 = Instant::now();
+    let mut tracker = h_pair_tracker();
+
+    let changes = feed(
+      &mut tracker,
+      &layouts,
+      t0,
+      [
+        (250, 440, 0),
+        (250, 440, 100),
+        (700, 60, 200),
+        (700, 60, 400),
+      ],
+    );
+
+    assert_eq!(
+      changes,
+      vec![PreviewTarget::Drop(split(
+        2,
+        TilingDirection::Vertical,
+        false
+      ))]
+    );
+  }
+
+  #[test]
+  fn diagonal_jitter_commits_at_most_once() {
+    // Up-left of the grab point at 60 px, ±5 px for 4 s at 125 Hz.
+    let layouts = [lone_window()];
+    let t0 = Instant::now();
+    let mut tracker = four_way_tracker(p(250, 500));
+
+    let samples = (0..500u64).map(|i| {
+      let offset = if i % 2 == 0 { 5 } else { -5 };
+      (250 - 42 + offset, 500 - 42 - offset, i * 8)
+    });
+
+    let changes = feed(&mut tracker, &layouts, t0, samples);
+    assert!(changes.len() <= 1, "flipped: {changes:?}");
+  }
+
+  #[test]
+  fn threshold_radius_jitter_commits_at_most_once() {
+    let layouts = [lone_window()];
+    let t0 = Instant::now();
+    let mut tracker = four_way_tracker(p(250, 500));
+
+    for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+      let samples = (0..500u64).map(|i| {
+        let radius = if i % 2 == 0 { 20 } else { 28 };
+        (250 + dx * radius, 500 + dy * radius, i * 8)
+      });
+
+      let changes = feed(&mut tracker, &layouts, t0, samples);
+      assert!(changes.len() <= 1, "flipped: {changes:?}");
+
+      // Back to the grab point before the next direction.
+      feed(
+        &mut tracker,
+        &layouts,
+        t0,
+        [(250, 500, 4000), (250, 500, 4100)],
+      );
+      tracker.reset(PreviewTarget::Origin);
+    }
+  }
+
+  #[test]
+  fn fast_flick_across_directions_commits_final_one() {
+    let layouts = [lone_window()];
+    let t0 = Instant::now();
+    let mut tracker = four_way_tracker(p(250, 500));
+
+    let changes = feed(
+      &mut tracker,
+      &layouts,
+      t0,
+      [
+        (250, 450, 0),
+        (250, 450, 30),
+        (200, 500, 40),
+        (200, 500, 70),
+        (300, 500, 80),
+        (300, 500, 110),
+        (250, 550, 120),
+        (250, 550, 300),
+      ],
+    );
+
+    assert_eq!(changes, vec![four_way(GrabDirection::Down)]);
+  }
+
+  #[test]
+  fn title_bar_grab_tiny_moves_never_reflow_then_direction_works() {
+    // Grabbed near the top right corner of `a`: within the zone's margin
+    // of the edge shared with `b`.
+    let layouts = [lone_window()];
+    let t0 = Instant::now();
+    let mut tracker = four_way_tracker(p(485, 15));
+
+    let tiny = (0..200u64).map(|i| {
+      let offset = i32::try_from(i % 11).unwrap_or(0) - 5;
+      (485 + offset, 15 + offset / 2, i * 8)
+    });
+    assert_eq!(feed(&mut tracker, &layouts, t0, tiny), NO_CHANGES);
+
+    // Down along the shared edge: still within the zone's margin, yet
+    // the direction commits.
+    let changes = feed(
+      &mut tracker,
+      &layouts,
+      t0,
+      [(485, 60, 2000), (485, 60, 2100)],
+    );
+    assert_eq!(changes, vec![four_way(GrabDirection::Down)]);
+  }
+
+  #[test]
+  fn threshold_scales_with_dpi() {
+    // A 45 px move up on a 600 px window: past the 24 px threshold at
+    // 100%, under the (capped) 48 px one at 225%.
+    let zone = Rect::from_xy(0, 0, 600, 600);
+    let room = [f32::INFINITY; 4];
+
+    let commits = |scale_factor: f32| {
+      let mut tracker = PreviewTracker::new(
+        Some(OriginZone {
+          rect: zone.clone(),
+          scale_factor,
+          moves: Some(GrabMoves {
+            grab_point: p(300, 300),
+            thresholds: thresholds(&zone, scale_factor, room),
+            targets: four_way_targets(),
+          }),
+        }),
+        None,
+        DEFAULT_DWELL,
+        Hysteresis::DEFAULT,
+      );
+
+      feed(
+        &mut tracker,
+        &[lone_window()],
+        Instant::now(),
+        [(300, 255, 0), (300, 255, 200)],
+      )
+    };
+
+    assert_eq!(commits(1.0), vec![four_way(GrabDirection::Up)]);
+    assert_eq!(commits(2.25), NO_CHANGES);
+  }
+
+  #[test]
+  fn settle_uses_direction_inside_own_rect() {
+    let layouts = [lone_window()];
+    let mut tracker = h_pair_tracker();
+
+    assert_eq!(
+      tracker.settle(&layouts, &p(400, 500)),
+      Some(PreviewTarget::Drop(insert(100, 1)))
+    );
   }
 
   #[test]

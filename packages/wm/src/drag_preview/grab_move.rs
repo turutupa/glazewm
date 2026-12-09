@@ -1,0 +1,434 @@
+//! Direction targets inside the dragged window's own area.
+//!
+//! While the cursor is inside the window's original rect (the origin
+//! zone), the target isn't picked by where the cursor is, but by which
+//! way the window was moved: the cursor's displacement from the grab
+//! point (where the window was grabbed, wherever on the window that is).
+//!
+//! - Below a threshold, the target is the origin (dead zone).
+//! - Past it, the dominant axis picks a direction, and the target is "the
+//!   window on that side of the group it was in" (see `direction_target`
+//!   in `session` for the rule in nested layouts).
+//!
+//! Two hysteresis bands keep this from flickering:
+//!
+//! - Radius: leaving the origin needs `threshold`, returning to it needs
+//!   `RETURN_RATIO * threshold` (a Schmitt trigger).
+//! - Angle: switching to the other axis needs that axis' component to be
+//!   more than `AXIS_SWITCH_RATIO` times the current one, i.e. a dead band
+//!   around the 45° diagonals.
+
+use wm_common::TilingDirection;
+use wm_platform::{Point, Rect};
+
+use super::drop_target::DropTarget;
+
+/// Minimum threshold in pixels at 96 DPI (scaled by the monitor's scale
+/// factor, e.g. 54 px at 225%).
+///
+/// Same as the hysteresis margin of the drop zones: larger than hand
+/// jitter and than the OS drag thresholds (4-10 px), so a grab followed
+/// by small adjustments never reflows.
+pub const MIN_THRESHOLD_PX: f32 = 24.0;
+
+/// Threshold as a fraction of the window's smaller side, for large
+/// windows (where moving 24 px is a tiny fraction of the window).
+pub const THRESHOLD_FRACTION: f32 = 0.04;
+
+/// Upper bound of the threshold as a fraction of the window's smaller
+/// side, so every direction stays reachable from a grab point anywhere
+/// on a small window.
+pub const MAX_THRESHOLD_FRACTION: f32 = 0.08;
+
+/// Returning to the origin needs the displacement to drop to this
+/// fraction of the threshold. The 40% band (about 22 px at 225% DPI) is
+/// far larger than the jitter of a resting hand (a few px), so hovering
+/// at the threshold radius can't toggle.
+pub const RETURN_RATIO: f32 = 0.6;
+
+/// Switching to the other axis needs that axis' component to exceed the
+/// current axis' component by this ratio: the direction only changes
+/// once the movement is more than ~54.5° away from the current axis
+/// (`atan(1.4)`), leaving a 19° dead band around each 45° diagonal. The
+/// same ratio is commonly used for direction locking of pan gestures.
+pub const AXIS_SWITCH_RATIO: f32 = 1.4;
+
+/// Near a screen edge (with no monitor beyond), the threshold towards
+/// that edge is capped to this fraction of the room left before the
+/// edge, since the cursor can't move further. E.g. a title bar grabbed
+/// 15 px below the top of the screen can still move the window up, by
+/// moving the cursor at least 11 px up, while smaller moves don't.
+pub const EDGE_ROOM_FRACTION: f32 = 0.75;
+
+/// Floor of the edge-capped threshold in pixels at 96 DPI.
+pub const EDGE_MIN_THRESHOLD_PX: f32 = 8.0;
+
+/// A direction the window was moved in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrabDirection {
+  /// Towards the top.
+  Up,
+
+  /// Towards the bottom.
+  Down,
+
+  /// Towards the left.
+  Left,
+
+  /// Towards the right.
+  Right,
+}
+
+impl GrabDirection {
+  /// All directions, in `index` order.
+  pub const ALL: [GrabDirection; 4] = [
+    GrabDirection::Up,
+    GrabDirection::Down,
+    GrabDirection::Left,
+    GrabDirection::Right,
+  ];
+
+  /// Gets the index of the direction in `ALL`.
+  #[must_use]
+  pub fn index(self) -> usize {
+    match self {
+      GrabDirection::Up => 0,
+      GrabDirection::Down => 1,
+      GrabDirection::Left => 2,
+      GrabDirection::Right => 3,
+    }
+  }
+
+  /// Gets the tiling direction of the axis the direction is on.
+  #[must_use]
+  pub fn axis(self) -> TilingDirection {
+    match self {
+      GrabDirection::Up | GrabDirection::Down => TilingDirection::Vertical,
+      GrabDirection::Left | GrabDirection::Right => {
+        TilingDirection::Horizontal
+      }
+    }
+  }
+
+  /// Gets whether the direction points to the end of its axis (down or
+  /// right), i.e. the window goes after the others.
+  #[must_use]
+  pub fn is_after(self) -> bool {
+    matches!(self, GrabDirection::Down | GrabDirection::Right)
+  }
+
+  /// Gets the direction on the horizontal axis with the sign of `dx`.
+  fn horizontal(dx: f32) -> Self {
+    if dx < 0.0 {
+      GrabDirection::Left
+    } else {
+      GrabDirection::Right
+    }
+  }
+
+  /// Gets the direction on the vertical axis with the sign of `dy`.
+  fn vertical(dy: f32) -> Self {
+    if dy < 0.0 {
+      GrabDirection::Up
+    } else {
+      GrabDirection::Down
+    }
+  }
+}
+
+/// The direction targets of a drag, frozen at drag start.
+#[derive(Clone, Debug)]
+pub struct GrabMoves {
+  /// Cursor position when the drag started.
+  pub grab_point: Point,
+
+  /// Threshold per direction (indexed by `GrabDirection::index`), see
+  /// `thresholds`.
+  pub thresholds: [f32; 4],
+
+  /// Target per direction (indexed by `GrabDirection::index`). `None`
+  /// where moving that way gives the original layout.
+  pub targets: [Option<DropTarget>; 4],
+}
+
+impl GrabMoves {
+  /// Gets the target for a direction.
+  #[must_use]
+  pub fn target(&self, direction: GrabDirection) -> Option<&DropTarget> {
+    self.targets[direction.index()].as_ref()
+  }
+}
+
+/// Gets the threshold per direction (indexed by `GrabDirection::index`).
+///
+/// The base threshold is `MIN_THRESHOLD_PX` (DPI-scaled), growing to
+/// `THRESHOLD_FRACTION` of the window's smaller side on large windows,
+/// and capped to `MAX_THRESHOLD_FRACTION` of it. Towards a screen edge
+/// it's further capped to `EDGE_ROOM_FRACTION` of the room left (`room`
+/// per direction, `f32::INFINITY` if another monitor lies beyond).
+#[must_use]
+pub fn thresholds(
+  window_rect: &Rect,
+  scale_factor: f32,
+  room: [f32; 4],
+) -> [f32; 4] {
+  let scale_factor = scale_factor.max(0.0);
+
+  #[allow(clippy::cast_precision_loss)]
+  let side = window_rect.width().min(window_rect.height()).max(0) as f32;
+
+  let base = (MIN_THRESHOLD_PX * scale_factor)
+    .max(side * THRESHOLD_FRACTION)
+    .min(side * MAX_THRESHOLD_FRACTION);
+
+  room.map(|room| {
+    base.min(
+      (room * EDGE_ROOM_FRACTION)
+        .max(EDGE_MIN_THRESHOLD_PX * scale_factor),
+    )
+  })
+}
+
+/// Gets the room in pixels between a point and each edge of its monitor
+/// (indexed by `GrabDirection::index`), or `f32::INFINITY` where another
+/// monitor lies beyond that edge.
+#[must_use]
+pub fn edge_room(
+  point: &Point,
+  monitor_rect: &Rect,
+  monitor_rects: &[Rect],
+) -> [f32; 4] {
+  GrabDirection::ALL.map(|direction| {
+    let (room, beyond) = match direction {
+      GrabDirection::Up => (
+        point.y - monitor_rect.top,
+        Point {
+          x: point.x,
+          y: monitor_rect.top - 1,
+        },
+      ),
+      GrabDirection::Down => (
+        monitor_rect.bottom - point.y,
+        Point {
+          x: point.x,
+          y: monitor_rect.bottom + 1,
+        },
+      ),
+      GrabDirection::Left => (
+        point.x - monitor_rect.left,
+        Point {
+          x: monitor_rect.left - 1,
+          y: point.y,
+        },
+      ),
+      GrabDirection::Right => (
+        monitor_rect.right - point.x,
+        Point {
+          x: monitor_rect.right + 1,
+          y: point.y,
+        },
+      ),
+    };
+
+    let has_monitor_beyond = monitor_rects
+      .iter()
+      .any(|rect| rect.contains_point(&beyond));
+
+    if has_monitor_beyond {
+      f32::INFINITY
+    } else {
+      #[allow(clippy::cast_precision_loss)]
+      let room = room.max(0) as f32;
+      room
+    }
+  })
+}
+
+/// Classifies a displacement from the grab point into a direction, with
+/// hysteresis relative to the previous classification.
+///
+/// Returns `None` for the dead zone around the grab point (the origin).
+#[must_use]
+pub fn classify(
+  displacement: (f32, f32),
+  previous: Option<GrabDirection>,
+  thresholds: &[f32; 4],
+) -> Option<GrabDirection> {
+  let (dx, dy) = displacement;
+  let radius = dx.hypot(dy);
+
+  let Some(previous) = previous else {
+    let dominant = if dx.abs() > dy.abs() {
+      GrabDirection::horizontal(dx)
+    } else {
+      GrabDirection::vertical(dy)
+    };
+
+    return (radius >= thresholds[dominant.index()]).then_some(dominant);
+  };
+
+  if radius <= RETURN_RATIO * thresholds[previous.index()] {
+    return None;
+  }
+
+  let is_horizontal = previous.axis() == TilingDirection::Horizontal;
+  let (along, across) = if is_horizontal { (dx, dy) } else { (dy, dx) };
+
+  let direction = if across.abs() > AXIS_SWITCH_RATIO * along.abs() {
+    if is_horizontal {
+      GrabDirection::vertical(dy)
+    } else {
+      GrabDirection::horizontal(dx)
+    }
+  } else if is_horizontal {
+    GrabDirection::horizontal(dx)
+  } else {
+    GrabDirection::vertical(dy)
+  };
+
+  (radius > RETURN_RATIO * thresholds[direction.index()])
+    .then_some(direction)
+}
+
+/// Gets the displacement of a point from the grab point.
+#[must_use]
+pub fn displacement(grab_point: &Point, point: &Point) -> (f32, f32) {
+  #[allow(clippy::cast_precision_loss)]
+  let displacement = (
+    (point.x - grab_point.x) as f32,
+    (point.y - grab_point.y) as f32,
+  );
+
+  displacement
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Uniform thresholds.
+  const T: [f32; 4] = [30.0; 4];
+
+  /// Feeds displacements in order and collects the classifications.
+  fn run(samples: &[(f32, f32)]) -> Vec<Option<GrabDirection>> {
+    let mut previous = None;
+
+    samples
+      .iter()
+      .map(|sample| {
+        previous = classify(*sample, previous, &T);
+        previous
+      })
+      .collect()
+  }
+
+  #[test]
+  fn dead_zone_and_dominant_axis() {
+    assert_eq!(classify((10.0, -20.0), None, &T), None);
+    assert_eq!(classify((10.0, -40.0), None, &T), Some(GrabDirection::Up));
+    assert_eq!(
+      classify((-40.0, 10.0), None, &T),
+      Some(GrabDirection::Left)
+    );
+    assert_eq!(classify((0.0, 31.0), None, &T), Some(GrabDirection::Down));
+    assert_eq!(
+      classify((31.0, 0.0), None, &T),
+      Some(GrabDirection::Right)
+    );
+  }
+
+  #[test]
+  fn return_needs_smaller_radius() {
+    let up = Some(GrabDirection::Up);
+
+    // Between 0.6 and 1.0 of the threshold: keeps the direction.
+    assert_eq!(classify((0.0, -20.0), up, &T), up);
+    // Below 0.6 of the threshold: back to the origin.
+    assert_eq!(classify((0.0, -17.0), up, &T), None);
+  }
+
+  #[test]
+  fn axis_switch_needs_clear_angle() {
+    let up = Some(GrabDirection::Up);
+
+    // 45° and slightly past it: stays on the current axis.
+    assert_eq!(classify((-40.0, -40.0), up, &T), up);
+    assert_eq!(classify((-50.0, -40.0), up, &T), up);
+    // Past 1.4x: switches.
+    assert_eq!(
+      classify((-57.0, -40.0), up, &T),
+      Some(GrabDirection::Left)
+    );
+  }
+
+  #[test]
+  fn diagonal_jitter_never_flips() {
+    // Around the up-left diagonal at 60 px, ±5 px (±7°) for 1000 steps.
+    let samples = (0..1000)
+      .map(|i| {
+        let offset = if i % 2 == 0 { 5.0 } else { -5.0 };
+        (-42.0 + offset, -42.0 - offset)
+      })
+      .collect::<Vec<_>>();
+
+    let mut changes = run(&samples);
+    changes.dedup();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+  }
+
+  #[test]
+  fn threshold_radius_jitter_never_flips() {
+    // Straight up, jittering ±5 px around the threshold radius.
+    let samples = (0..1000)
+      .map(|i| {
+        let offset = if i % 2 == 0 { 5.0 } else { -5.0 };
+        (0.0, -30.0 + offset)
+      })
+      .collect::<Vec<_>>();
+
+    // Starts inside the radius, leaves it once and never returns.
+    let mut changes = run(&samples);
+    changes.dedup();
+    assert_eq!(changes, vec![None, Some(GrabDirection::Up)]);
+  }
+
+  #[test]
+  fn thresholds_scale_with_dpi_and_size() {
+    let room = [f32::INFINITY; 4];
+    let window = Rect::from_xy(0, 0, 1000, 800);
+
+    // 24 px at 100%, 54 px at 225%.
+    assert!((thresholds(&window, 1.0, room)[0] - 32.0).abs() < 0.01);
+    assert!((thresholds(&window, 2.25, room)[0] - 54.0).abs() < 0.01);
+    // Small window: 8% of its smaller side.
+    let small = Rect::from_xy(0, 0, 400, 300);
+    assert!((thresholds(&small, 2.25, room)[0] - 24.0).abs() < 0.01);
+    // A medium window at 100%: the 24 px floor.
+    let medium = Rect::from_xy(0, 0, 500, 500);
+    assert!((thresholds(&medium, 1.0, room)[0] - 24.0).abs() < 0.01);
+  }
+
+  #[test]
+  fn thresholds_shrink_towards_close_screen_edge() {
+    let window = Rect::from_xy(0, 0, 1000, 800);
+    let room = [40.0, f32::INFINITY, 2.0, 500.0];
+    let thresholds = thresholds(&window, 2.25, room);
+
+    // Up: three quarters of the 40 px left.
+    assert!((thresholds[0] - 30.0).abs() < 0.01);
+    assert!((thresholds[1] - 54.0).abs() < 0.01);
+    // Left: floor of 8 px at 225%.
+    assert!((thresholds[2] - 18.0).abs() < 0.01);
+    assert!((thresholds[3] - 54.0).abs() < 0.01);
+  }
+
+  #[test]
+  fn edge_room_ignores_edges_with_a_monitor_beyond() {
+    let left = Rect::from_xy(0, 0, 1000, 1000);
+    let right = Rect::from_xy(1000, 0, 1000, 1000);
+    let room =
+      edge_room(&Point { x: 900, y: 30 }, &left, &[left.clone(), right]);
+
+    assert_eq!(room, [30.0, 970.0, 900.0, f32::INFINITY]);
+  }
+}

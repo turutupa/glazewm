@@ -203,6 +203,18 @@ pub fn attach_dragged_window(
       tiling_direction,
       after,
     } => {
+      if let Some(Container::Workspace(workspace)) =
+        containers.get(anchor_id)
+      {
+        return attach_beside_workspace_children(
+          window,
+          workspace,
+          tiling_direction,
+          *after,
+          gaps_config,
+        );
+      }
+
       let anchor = containers
         .get(anchor_id)
         .and_then(|anchor| anchor.as_tiling_container().ok())
@@ -223,6 +235,42 @@ pub fn attach_dragged_window(
       )
     }
   }
+}
+
+/// Wraps all of a workspace's tiling children in a new split container
+/// with the workspace's direction, turns the workspace to the given
+/// direction, and inserts the window before or after the new split.
+///
+/// E.g. `H[a b]` with `Vertical` and `after = false` gives `V[x H[a b]]`.
+fn attach_beside_workspace_children(
+  window: &TilingWindow,
+  workspace: &Workspace,
+  tiling_direction: &TilingDirection,
+  after: bool,
+  gaps_config: &GapsConfig,
+) -> anyhow::Result<()> {
+  let children = workspace.tiling_children().collect::<Vec<_>>();
+
+  if children.is_empty() {
+    anyhow::bail!("Drop target workspace has no tiling children.");
+  }
+
+  let split_container =
+    SplitContainer::new(workspace.tiling_direction(), gaps_config.clone());
+
+  wrap_in_split_container(
+    &split_container,
+    &workspace.clone().into(),
+    &children,
+  )?;
+
+  workspace.set_tiling_direction(tiling_direction.clone());
+
+  attach_container(
+    &window.clone().into(),
+    &workspace.clone().into(),
+    Some(split_container.index() + usize::from(after)),
+  )
 }
 
 /// Gives focus back to the dragged window within its workspace after it
