@@ -1,11 +1,12 @@
 use anyhow::Context;
-use tracing::info;
+use tracing::{info, warn};
 use wm_common::{try_warn, WindowRuleEvent, WindowState, WmEvent};
 use wm_platform::{NativeWindow, RectDelta};
 
 use crate::{
   commands::{
     container::{attach_container, set_focused_descendant},
+    general::claim_pending_launch,
     scratchpad::{claim_launched_scratchpad, show_scratchpad},
     window::run_window_rules,
   },
@@ -87,6 +88,11 @@ pub fn manage_window(
 
     if is_scratchpad {
       show_scratchpad(window.id(), state, config)?;
+    } else if let Err(err) = claim_pending_launch(window, state, config) {
+      // Place the window if it was launched by `focus-or-launch`.
+      warn!(
+        "Failed to place window launched by `focus-or-launch`: {err:?}"
+      );
     }
   }
 

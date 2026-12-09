@@ -162,6 +162,12 @@ pub enum InvokeCommand {
   AdjustBorders(InvokeAdjustBordersCommand),
   Close,
   Focus(InvokeFocusCommand),
+  /// Focuses a window matching the given filter, or runs the launch
+  /// command if no such window exists.
+  ///
+  /// Invoking it while the matching window is already focused returns
+  /// focus to where it was before.
+  FocusOrLaunch(InvokeFocusOrLaunchCommand),
   Ignore,
   Move(InvokeMoveCommand),
   MoveWorkspace {
@@ -439,6 +445,104 @@ pub struct InvokeFocusCommand {
 
   #[clap(long)]
   pub recent_workspace: bool,
+}
+
+#[derive(Args, Clone, Debug, PartialEq, Serialize)]
+pub struct InvokeFocusOrLaunchCommand {
+  #[clap(flatten)]
+  pub filter: WindowFilter,
+
+  /// Workspace that the window is kept on. An existing window is moved
+  /// there, and a launched window is placed there.
+  #[clap(long)]
+  pub workspace: Option<String>,
+
+  /// Whether to hide the console window of the launch command.
+  #[clap(long, action)]
+  pub hide_window: bool,
+
+  /// Command to run when no matching window exists.
+  #[clap(required = true, trailing_var_arg = true)]
+  pub command: Vec<String>,
+}
+
+/// Filter that selects windows by process name, class and title.
+///
+/// All given fields must match.
+#[derive(Args, Clone, Debug, Default, PartialEq, Serialize)]
+#[group(required = true, multiple = true)]
+pub struct WindowFilter {
+  /// Process name, compared case-insensitively and without the `.exe`
+  /// extension (e.g. `spotify`).
+  #[clap(long)]
+  pub process: Option<String>,
+
+  /// Regex matched against the window class.
+  #[clap(long, value_parser = parse_regex)]
+  pub class: Option<String>,
+
+  /// Regex matched against the window title.
+  #[clap(long, value_parser = parse_regex)]
+  pub title: Option<String>,
+}
+
+impl WindowFilter {
+  /// Whether a window with the given properties matches the filter.
+  ///
+  /// # Platform-specific
+  ///
+  /// - **macOS**: Windows have no class, so pass `None` for `class`; a
+  ///   filter with a class never matches.
+  #[must_use]
+  pub fn is_match(
+    &self,
+    process: &str,
+    class: Option<&str>,
+    title: &str,
+  ) -> bool {
+    let is_process_match = self.process.as_ref().is_none_or(|expected| {
+      strip_exe(expected).eq_ignore_ascii_case(strip_exe(process))
+    });
+
+    let is_class_match = self.class.as_ref().is_none_or(|pattern| {
+      class.is_some_and(|class| is_regex_match(pattern, class))
+    });
+
+    let is_title_match = self
+      .title
+      .as_ref()
+      .is_none_or(|pattern| is_regex_match(pattern, title));
+
+    is_process_match && is_class_match && is_title_match
+  }
+}
+
+/// Removes a trailing `.exe` extension (any case) from a process name.
+fn strip_exe(process: &str) -> &str {
+  let len = process.len();
+
+  if len >= 4
+    && process.is_char_boundary(len - 4)
+    && process[len - 4..].eq_ignore_ascii_case(".exe")
+  {
+    &process[..len - 4]
+  } else {
+    process
+  }
+}
+
+/// Whether `value` matches the regex `pattern`.
+///
+/// Patterns are validated when parsed, so an invalid one never matches.
+fn is_regex_match(pattern: &str, value: &str) -> bool {
+  regex::Regex::new(pattern).is_ok_and(|re| re.is_match(value))
+}
+
+/// Validates a regex argument.
+fn parse_regex(value: &str) -> Result<String, String> {
+  regex::Regex::new(value)
+    .map(|_| value.to_string())
+    .map_err(|err| err.to_string())
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Serialize)]
@@ -763,5 +867,89 @@ mod tests {
       parse("toggle-sticky"),
       InvokeCommand::ToggleSticky
     ));
+  }
+}
+#[cfg(test)]
+mod focus_or_launch_tests {
+  use super::*;
+
+  /// Parses a command the same way as the user config does.
+  fn parse(command: &str) -> Result<InvokeCommand, clap::Error> {
+    InvokeCommand::try_parse_from(
+      iter::once("").chain(command.split_whitespace()),
+    )
+  }
+
+  #[test]
+  fn parses_focus_or_launch() {
+    let command = parse(
+      "focus-or-launch --process spotify --workspace p spotify --minimized",
+    )
+    .expect("Command should parse.");
+
+    assert_eq!(
+      command,
+      InvokeCommand::FocusOrLaunch(InvokeFocusOrLaunchCommand {
+        filter: WindowFilter {
+          process: Some("spotify".to_string()),
+          ..WindowFilter::default()
+        },
+        workspace: Some("p".to_string()),
+        hide_window: false,
+        command: vec!["spotify".to_string(), "--minimized".to_string()],
+      })
+    );
+  }
+
+  #[test]
+  fn focus_or_launch_requires_filter_and_command() {
+    assert!(parse("focus-or-launch spotify").is_err());
+    assert!(parse("focus-or-launch --process spotify").is_err());
+    assert!(parse("focus-or-launch --title ( spotify").is_err());
+  }
+
+  #[test]
+  fn filter_matches_process_without_case_or_extension() {
+    let filter = WindowFilter {
+      process: Some("Spotify.exe".to_string()),
+      ..WindowFilter::default()
+    };
+
+    assert!(filter.is_match("spotify", None, "Spotify Premium"));
+    assert!(filter.is_match("SPOTIFY.EXE", None, ""));
+    assert!(!filter.is_match("spotifyd", None, ""));
+  }
+
+  #[test]
+  fn filter_requires_every_field() {
+    let filter = WindowFilter {
+      process: Some("chrome".to_string()),
+      class: Some("^Chrome_WidgetWin_1$".to_string()),
+      title: Some("Gmail".to_string()),
+    };
+
+    assert!(filter.is_match(
+      "chrome",
+      Some("Chrome_WidgetWin_1"),
+      "Inbox - Gmail"
+    ));
+    assert!(!filter.is_match(
+      "chrome",
+      Some("Chrome_WidgetWin_1"),
+      "Docs"
+    ));
+    assert!(!filter.is_match("chrome", None, "Inbox - Gmail"));
+    assert!(!filter.is_match(
+      "msedge",
+      Some("Chrome_WidgetWin_1"),
+      "Gmail"
+    ));
+  }
+
+  #[test]
+  fn strip_exe_handles_short_and_multibyte_names() {
+    assert_eq!(strip_exe("a.EXE"), "a");
+    assert_eq!(strip_exe("exe"), "exe");
+    assert_eq!(strip_exe("ééé"), "ééé");
   }
 }

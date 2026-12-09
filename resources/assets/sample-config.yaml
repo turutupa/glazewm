@@ -463,6 +463,12 @@ keybindings:
   - commands: ['shell-exec cmd']
     bindings: ['alt+enter']
 
+  # Focus Spotify on workspace 9, or launch it if it isn't running. Press
+  # again to go back. Filters: `--process`, `--class` and `--title` (the
+  # last two are regexes).
+  # - commands: ['focus-or-launch --process spotify --workspace 9 spotify']
+  #   bindings: ['alt+shift+s']
+
   # Focus the next/previous active workspace defined in `workspaces` config.
   - commands: ['focus --next-active-workspace']
     bindings: ['alt+s']
