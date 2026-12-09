@@ -449,8 +449,8 @@ pub struct InvokeFocusOrLaunchCommand {
   #[clap(flatten)]
   pub filter: WindowFilter,
 
-  /// Workspace that the window is kept on. An existing window is moved
-  /// there, and a launched window is placed there.
+  /// Workspace that a launched window is placed on. An existing window
+  /// is focused wherever it is.
   #[clap(long)]
   pub workspace: Option<String>,
 

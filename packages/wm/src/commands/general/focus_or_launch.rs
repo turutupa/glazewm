@@ -40,8 +40,8 @@ pub struct PendingLaunch {
 /// Focuses the most recently focused window matching the filter, or runs
 /// the launch command if no window matches.
 ///
-/// If `workspace` is set, an existing window is moved to that workspace,
-/// and a launched window is placed there once it appears.
+/// An existing window is focused on whichever workspace it's on. If
+/// `workspace` is set, a launched window is placed there once it appears.
 pub fn focus_or_launch(
   args: &InvokeFocusOrLaunchCommand,
   state: &mut WmState,
@@ -58,8 +58,6 @@ pub fn focus_or_launch(
 
   if let Some(window) = existing_window {
     info!("Focusing existing window for `focus-or-launch`: {window}");
-    let window =
-      bring_to_workspace(window, args.workspace.as_ref(), state, config)?;
 
     let window = if window.state() == WindowState::Minimized {
       update_window_state(
