@@ -22,7 +22,8 @@ use crate::{
     },
     general::{
       cycle_focus, disable_binding_mode, enable_binding_mode,
-      platform_sync, reload_config, shell_exec, toggle_pause,
+      focus_or_launch, platform_sync, reload_config, shell_exec,
+      toggle_pause,
     },
     monitor::focus_monitor,
     window::{
@@ -329,6 +330,9 @@ impl WindowManager {
         }
 
         Ok(())
+      }
+      InvokeCommand::FocusOrLaunch(args) => {
+        focus_or_launch(args, state, config)
       }
       InvokeCommand::Ignore => {
         match subject_container.as_window_container() {

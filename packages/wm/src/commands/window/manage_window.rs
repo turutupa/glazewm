@@ -1,11 +1,12 @@
 use anyhow::Context;
-use tracing::info;
+use tracing::{info, warn};
 use wm_common::{try_warn, WindowRuleEvent, WindowState, WmEvent};
 use wm_platform::{NativeWindow, RectDelta};
 
 use crate::{
   commands::{
     container::{attach_container, set_focused_descendant},
+    general::claim_pending_launch,
     window::run_window_rules,
   },
   models::{
@@ -76,9 +77,16 @@ pub fn manage_window(
       if window.state() == WindowState::Tiling {
         window.parent().context("No parent.")?
       } else {
-        window.into()
+        window.clone().into()
       },
     );
+
+    // Place the window if it was launched by `focus-or-launch`.
+    if let Err(err) = claim_pending_launch(window, state, config) {
+      warn!(
+        "Failed to place window launched by `focus-or-launch`: {err:?}"
+      );
+    }
   }
 
   Ok(())

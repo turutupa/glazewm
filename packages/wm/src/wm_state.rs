@@ -14,7 +14,7 @@ use wm_platform::{NativeWindowWindowsExt, OpacityValue};
 use crate::{
   commands::{
     container::set_focused_descendant,
-    general::platform_sync,
+    general::{platform_sync, PendingLaunch},
     monitor::{add_monitor, move_bounded_workspaces_to_new_monitor},
     window::{manage_window, unmanage_window},
   },
@@ -41,6 +41,13 @@ pub struct WmState {
   /// Used for the `general.toggle_workspace_on_refocus` option on
   /// workspace focus.
   pub recent_workspace_name: Option<String>,
+
+  /// Container to return focus to when `focus-or-launch` is invoked
+  /// while its window is already focused.
+  pub focus_or_launch_return: Option<Uuid>,
+
+  /// Launches by `focus-or-launch` whose window hasn't appeared yet.
+  pub pending_launches: Vec<PendingLaunch>,
 
   /// The previously focused window that had focus effects applied.
   ///
@@ -89,6 +96,8 @@ impl WmState {
       pending_sync: PendingSync::default(),
       prev_effects_window: None,
       recent_workspace_name: None,
+      focus_or_launch_return: None,
+      pending_launches: Vec::new(),
       unmanaged_or_minimized_timestamp: None,
       binding_modes: Vec::new(),
       ignored_windows: Vec::new(),
