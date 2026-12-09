@@ -126,8 +126,12 @@ fn process_mouse_drag_event(
     .find(|window| window.native().id() == window_id)
     .map(|window| window.native().clone());
 
+  // A cancelled drag restores the window only with `drag_preview`
+  // enabled; otherwise it ends like any other drag, as it always has.
   match native_window {
-    Some(native_window) if is_cancelled => {
+    Some(native_window)
+      if is_cancelled && config.value.general.drag_preview =>
+    {
       wm.process_window_drag_cancelled(&native_window, config)
     }
     Some(native_window) => wm.process_event(

@@ -6,6 +6,7 @@ use crate::{
   commands::container::{
     move_container_within_tree, replace_container, resize_tiling_container,
   },
+  drag_preview::discard_drag_preview,
   models::{Container, InsertionTarget, WindowContainer},
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
   user_config::UserConfig,
@@ -28,6 +29,16 @@ pub fn update_window_state(
   }
 
   info!("Updating window state: {:?}.", target_state);
+
+  // A window leaving tiling mid-drag (e.g. toggled floating, minimized or
+  // made fullscreen) first goes back to its original position, so it
+  // remembers that as its tiling position and the others reflow from the
+  // layout they had before the drag. The drag goes on without preview.
+  if target_state != WindowState::Tiling
+    && state.drag_preview_window_id() == Some(window.id())
+  {
+    discard_drag_preview(state)?;
+  }
 
   match target_state {
     WindowState::Tiling => set_tiling(&window, state, config),

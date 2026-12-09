@@ -38,7 +38,7 @@ use crate::{
       update_workspace_config,
     },
   },
-  drag_preview::update_drag_preview,
+  drag_preview::tick_drag_preview,
   events::{
     handle_display_settings_changed, handle_mouse_move,
     handle_window_destroyed, handle_window_drag_cancelled,
@@ -184,19 +184,20 @@ impl WindowManager {
       return Ok(());
     }
 
-    let cursor = state.dispatcher.cursor_position()?;
-    update_drag_preview(
-      &cursor,
-      Instant::now(),
-      state,
-      &config.value.gaps,
-    )?;
+    // On error, the pending target is dropped (so the tick isn't
+    // rescheduled), but any change made before the error still syncs.
+    let cursor = state
+      .dispatcher
+      .cursor_position()
+      .map_err(anyhow::Error::from);
+    let result =
+      tick_drag_preview(cursor, Instant::now(), state, &config.value.gaps);
 
     if state.pending_sync.has_changes() {
       platform_sync(state, config)?;
     }
 
-    Ok(())
+    result
   }
 
   pub fn process_commands(

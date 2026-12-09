@@ -6,19 +6,26 @@
 //!  1. Targets are computed against frozen `DropLayout`s, so the preview
 //!     reflowing the live layout can't move the zones.
 //!  2. Hysteresis: a new target only becomes a candidate once the cursor
-//!     is clearly inside its zone (see `stable_drop_target_at`). Within
-//!     the margin of a boundary, nothing changes.
+//!     is clearly inside its zone (see `is_stable_at`). Within the margin
+//!     of a boundary, nothing changes.
 //!  3. Dwell: a candidate must stay the winner for `dwell` before it's
 //!     committed, so a fast flick across a zone never shows it.
+//!
+//! The dragged window's own original rect (`OriginZone`) is a zone of its
+//! own on top of the frozen layouts: while the cursor is inside it, the
+//! target is the origin, and leaving it needs the same margin as any
+//! other zone. The frozen layouts are taken without the dragged window,
+//! so without this zone its area would belong to its neighbours' zones
+//! and the layout would reshuffle as soon as the drag starts.
 //!
 //! The layout is only changed when the committed target changes.
 
 use std::time::{Duration, Instant};
 
-use wm_platform::Point;
+use wm_platform::{Point, Rect};
 
 use super::drop_target::{
-  drop_target_at, stable_drop_target_at, DropLayout, DropTarget,
+  drop_hit_at, drop_target_at, is_stable_at, DropLayout, DropTarget,
   Hysteresis,
 };
 
@@ -40,6 +47,16 @@ pub enum PreviewTarget {
   Drop(DropTarget),
 }
 
+/// The dragged window's original rect, frozen at drag start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OriginZone {
+  /// Rect of the window at its origin.
+  pub rect: Rect,
+
+  /// Scale factor of the monitor the rect is on.
+  pub scale_factor: f32,
+}
+
 /// A candidate target waiting for its dwell to pass.
 #[derive(Clone, Debug, PartialEq)]
 struct PendingTarget {
@@ -59,6 +76,10 @@ pub struct PreviewTracker {
   /// Candidate waiting for its dwell to pass.
   pending: Option<PendingTarget>,
 
+  /// The dragged window's original rect, if it's on screen. The cursor
+  /// being inside it maps to `PreviewTarget::Origin`.
+  origin_zone: Option<OriginZone>,
+
   /// Drop target equivalent to the original position, if it can be
   /// expressed as one. Hitting it maps to `PreviewTarget::Origin`.
   origin_equivalent: Option<DropTarget>,
@@ -74,6 +95,7 @@ impl PreviewTracker {
   /// Creates a tracker whose committed target is the original position.
   #[must_use]
   pub fn new(
+    origin_zone: Option<OriginZone>,
     origin_equivalent: Option<DropTarget>,
     dwell: Duration,
     hysteresis: Hysteresis,
@@ -81,6 +103,7 @@ impl PreviewTracker {
     Self {
       committed: PreviewTarget::Origin,
       pending: None,
+      origin_zone,
       origin_equivalent,
       dwell,
       hysteresis,
@@ -91,6 +114,74 @@ impl PreviewTracker {
   #[must_use]
   pub fn committed(&self) -> &PreviewTarget {
     &self.committed
+  }
+
+  /// Sets the committed target (the one actually shown) and forgets any
+  /// candidate. Used when a committed target couldn't be applied.
+  pub fn reset(&mut self, committed: PreviewTarget) {
+    self.committed = committed;
+    self.pending = None;
+  }
+
+  /// Forgets any candidate, so there is no deadline.
+  pub fn clear_pending(&mut self) {
+    self.pending = None;
+  }
+
+  /// Sets the origin zone (`None` while it isn't on screen, e.g. its
+  /// workspace is no longer displayed).
+  pub fn set_origin_zone(&mut self, origin_zone: Option<OriginZone>) {
+    self.origin_zone = origin_zone;
+  }
+
+  /// Gets the origin zone if it contains the point.
+  fn origin_zone_at(&self, point: &Point) -> Option<&OriginZone> {
+    self
+      .origin_zone
+      .as_ref()
+      .filter(|zone| zone.rect.contains_point(point))
+  }
+
+  /// Gets the target under a point, without hysteresis.
+  ///
+  /// Returns `None` if the point isn't on any monitor.
+  fn target_at(
+    &self,
+    layouts: &[DropLayout],
+    point: &Point,
+  ) -> Option<PreviewTarget> {
+    if self.origin_zone_at(point).is_some() {
+      return Some(PreviewTarget::Origin);
+    }
+
+    drop_target_at(layouts, point).map(|target| self.normalize(target))
+  }
+
+  /// Gets the target under a point, but only if the point is clearly
+  /// inside its zone (see `is_stable_at`).
+  ///
+  /// Returns `None` when the point is within the margin of a zone
+  /// boundary or off screen.
+  fn stable_target_at(
+    &self,
+    layouts: &[DropLayout],
+    point: &Point,
+  ) -> Option<PreviewTarget> {
+    let (target, margin) = if let Some(zone) = self.origin_zone_at(point) {
+      let margin = self
+        .hysteresis
+        .margin_for_rect(Some(&zone.rect), zone.scale_factor);
+      (PreviewTarget::Origin, margin)
+    } else {
+      let hit = drop_hit_at(layouts, point)?;
+      let margin = self.hysteresis.margin_for(&hit);
+      (self.normalize(hit.target), margin)
+    };
+
+    is_stable_at(point, margin, &target, |probe| {
+      self.target_at(layouts, probe)
+    })
+    .then_some(target)
   }
 
   /// Gets when the pending candidate's dwell passes, if there is one.
@@ -124,10 +215,7 @@ impl PreviewTracker {
     cursor: &Point,
     now: Instant,
   ) -> Option<PreviewTarget> {
-    let stable = stable_drop_target_at(layouts, cursor, &self.hysteresis)
-      .map(|target| self.normalize(target));
-
-    match stable {
+    match self.stable_target_at(layouts, cursor) {
       Some(candidate) if candidate == self.committed => {
         // Back in the committed zone: forget any candidate.
         self.pending = None;
@@ -152,8 +240,7 @@ impl PreviewTracker {
         // Near a boundary (or off screen). Keep the candidate only while
         // the cursor is still within its zone; a boundary band never
         // starts a candidate of its own.
-        let raw = drop_target_at(layouts, cursor)
-          .map(|target| self.normalize(target));
+        let raw = self.target_at(layouts, cursor);
 
         let is_in_pending_zone = self
           .pending
@@ -197,12 +284,10 @@ impl PreviewTracker {
     layouts: &[DropLayout],
     cursor: &Point,
   ) -> Option<PreviewTarget> {
-    drop_target_at(layouts, cursor)?;
+    self.target_at(layouts, cursor)?;
 
-    if let Some(stable) =
-      stable_drop_target_at(layouts, cursor, &self.hysteresis)
-    {
-      self.committed = self.normalize(stable);
+    if let Some(stable) = self.stable_target_at(layouts, cursor) {
+      self.committed = stable;
     }
 
     self.pending = None;
@@ -224,7 +309,105 @@ mod tests {
 
   /// Builds a tracker whose origin equals the given target.
   fn tracker(origin: Option<DropTarget>) -> PreviewTracker {
-    PreviewTracker::new(origin, DEFAULT_DWELL, Hysteresis::DEFAULT)
+    PreviewTracker::new(None, origin, DEFAULT_DWELL, Hysteresis::DEFAULT)
+  }
+
+  /// Builds a tracker for a window that was the middle third of
+  /// `H[1 x 2]`: the frozen layout is `two_windows`, and the origin zone
+  /// covers the middle third.
+  fn middle_third_tracker() -> PreviewTracker {
+    PreviewTracker::new(
+      Some(OriginZone {
+        rect: Rect::from_xy(333, 0, 334, 1000),
+        scale_factor: 1.0,
+      }),
+      Some(insert(100, 1)),
+      DEFAULT_DWELL,
+      Hysteresis::DEFAULT,
+    )
+  }
+
+  #[test]
+  fn cursor_inside_origin_zone_never_reflows() {
+    // Without the origin zone, the top of the middle third is the top
+    // quadrant of window 1 or 2 (a split).
+    let layouts = [two_windows()];
+    let t0 = Instant::now();
+    let mut tracker = middle_third_tracker();
+
+    for y in [15, 300, 500, 985] {
+      let samples = (333..=667)
+        .step_by(5)
+        .flat_map(|x| [(x, y, 0), (x, y, 100), (x, y, 200)])
+        .collect::<Vec<_>>();
+
+      for (x, y, ms) in samples {
+        let change = tracker.update(
+          &layouts,
+          &p(x, y),
+          t0 + Duration::from_millis(ms),
+        );
+        assert_eq!(change, None, "reflowed at ({x}, {y})");
+      }
+
+      assert_eq!(
+        tracker.settle(&layouts, &p(500, y)),
+        Some(PreviewTarget::Origin)
+      );
+    }
+  }
+
+  #[test]
+  fn leaving_origin_zone_needs_margin_and_return_restores() {
+    let layouts = [two_windows()];
+    let t0 = Instant::now();
+    let mut tracker = middle_third_tracker();
+
+    // Just outside the zone's left edge, in window 1's top (split) zone
+    // but within the margin: no change.
+    assert_eq!(
+      feed(&mut tracker, &layouts, t0, [(320, 60, 0), (320, 60, 200)]),
+      NO_CHANGES
+    );
+
+    // Clearly in window 1's left zone, then back into the zone.
+    let changes = feed(
+      &mut tracker,
+      &layouts,
+      t0,
+      [
+        (100, 500, 300),
+        (100, 500, 400),
+        (500, 15, 500),
+        (500, 15, 600),
+      ],
+    );
+
+    assert_eq!(
+      changes,
+      vec![PreviewTarget::Drop(insert(100, 0)), PreviewTarget::Origin]
+    );
+  }
+
+  #[test]
+  fn origin_zone_off_screen_is_ignored() {
+    // E.g. the origin workspace is no longer displayed.
+    let layouts = [two_windows()];
+    let t0 = Instant::now();
+    let mut tracker = middle_third_tracker();
+    tracker.set_origin_zone(None);
+
+    let changes =
+      feed(&mut tracker, &layouts, t0, [(400, 60, 0), (400, 60, 100)]);
+
+    assert_eq!(
+      changes,
+      vec![PreviewTarget::Drop(split(
+        1,
+        TilingDirection::Vertical,
+        false
+      ))]
+    );
   }
 
   /// No committed changes.

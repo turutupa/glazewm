@@ -12,25 +12,21 @@ use std::collections::HashMap;
 
 use anyhow::Context;
 use uuid::Uuid;
-use wm_common::{GapsConfig, TilingDirection, WmEvent};
-use wm_platform::Point;
+use wm_common::{GapsConfig, TilingDirection, VecDequeExt};
 
 use super::drop_target::{
-  drop_hit_in_layout, drop_target_at, DropLayout, DropNode, DropNodeKind,
-  DropPlacement, DropTarget,
+  DropLayout, DropNode, DropNodeKind, DropPlacement, DropTarget,
 };
 use crate::{
   commands::container::{
     attach_container, detach_container, flatten_child_split_containers,
-    flatten_split_container, set_focused_descendant,
-    wrap_in_split_container,
+    flatten_split_container, wrap_in_split_container,
   },
   models::{Container, Monitor, SplitContainer, TilingWindow, Workspace},
   traits::{
     CommonGetters, PositionGetters, TilingDirectionGetters,
     TilingSizeGetters,
   },
-  user_config::UserConfig,
   wm_state::WmState,
 };
 
@@ -229,85 +225,27 @@ pub fn attach_dragged_window(
   }
 }
 
-/// Gives focus back to the dragged window after it was re-attached, if
-/// it had focus before (attaching appends it last in focus order).
-pub fn refocus_dragged_window(window: &TilingWindow, had_focus: bool) {
-  if had_focus {
-    set_focused_descendant(&window.clone().into(), None);
-  }
-}
-
-/// Drops a dragged tiling window at the cursor, without a live preview.
+/// Gives focus back to the dragged window within its workspace after it
+/// was re-attached (attaching appends it last in focus order).
 ///
-/// Uses the same drop target computation as the preview: the window is
-/// taken out, the other windows' layout is snapshotted, and the window
-/// is inserted at the target under the cursor. If the cursor isn't on
-/// any monitor, the target is computed in the window's own workspace.
-///
-/// On failure, the window is put back at the end of its workspace so it
-/// is never left detached.
-pub fn drop_dragged_window(
-  window: &TilingWindow,
-  cursor: &Point,
-  state: &mut WmState,
-  config: &UserConfig,
-) -> anyhow::Result<()> {
-  let workspace =
-    window.workspace().context("Window has no workspace.")?;
-  let had_focus = state
-    .focused_container()
-    .is_some_and(|focused| focused.id() == window.id());
+/// Only the focus order inside the workspace changes: the focused
+/// monitor and the displayed workspaces are left alone while the drag
+/// is in progress, so a workspace switch or focus change made mid-drag
+/// is never undone.
+pub fn refocus_in_workspace(window: &TilingWindow) {
+  let mut target: Container = window.clone().into();
 
-  detach_dragged_window(window)?;
+  while let Some(parent) = target.parent() {
+    parent
+      .borrow_child_focus_order_mut()
+      .shift_to_index(0, target.id());
 
-  let result = (|| {
-    let layouts = displayed_layouts(state)?;
+    if parent.is_workspace() {
+      break;
+    }
 
-    let target = match drop_target_at(&layouts, cursor) {
-      Some(target) => target,
-      None => layouts
-        .iter()
-        .find(|layout| layout.workspace.id == workspace.id())
-        .map(|layout| drop_hit_in_layout(layout, cursor).target)
-        .context("No drop target for the window.")?,
-    };
-
-    attach_dragged_window(
-      window,
-      &target,
-      &containers_by_id(state),
-      &config.value.gaps,
-    )
-  })();
-
-  if window.is_detached() {
-    attach_container(
-      &window.clone().into(),
-      &workspace.clone().into(),
-      None,
-    )?;
+    target = parent;
   }
-
-  refocus_dragged_window(window, had_focus);
-
-  if had_focus {
-    state.emit_event(WmEvent::FocusedContainerMoved {
-      focused_container: window.to_dto()?,
-    });
-  }
-
-  let target_workspace = window.workspace();
-  state
-    .pending_sync
-    .queue_containers_to_redraw(workspace.tiling_children());
-
-  if let Some(target_workspace) = target_workspace {
-    state
-      .pending_sync
-      .queue_containers_to_redraw(target_workspace.tiling_children());
-  }
-
-  result
 }
 
 #[cfg(test)]

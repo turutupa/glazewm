@@ -291,7 +291,8 @@ pub fn drop_target_at(
   drop_hit_at(layouts, point).map(|hit| hit.target)
 }
 
-/// Hysteresis margin settings for `stable_drop_target_at`.
+/// Hysteresis margin settings for stable target checks (see
+/// `is_stable_at`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hysteresis {
   /// Margin as a fraction of the anchor container's smaller side.
@@ -306,36 +307,67 @@ pub struct Hysteresis {
   /// quadrant triangle of a square container, whose inscribed circle has
   /// a radius of `(sqrt(2) - 1) / 2 ≈ 0.207` of its side.
   pub max_margin_fraction: f32,
+
+  /// Absolute floor of the margin in pixels at 96 DPI, applied after the
+  /// `max_margin_fraction` cap, so jitter can't flip the zones of small
+  /// containers.
+  pub floor_margin_px: f32,
+
+  /// Upper bound of `floor_margin_px` as a fraction of the anchor
+  /// container's smaller side. Below `0.207`, so the zones of very small
+  /// containers keep a reachable core.
+  pub floor_max_fraction: f32,
 }
 
 impl Hysteresis {
   /// Default hysteresis: 10% of the anchor's smaller side (i.e. 20% of
   /// the depth of a quadrant zone), at least 24 px at 96 DPI, at most
-  /// 15% of the smaller side.
+  /// 15% of the smaller side, but never below 12 px (or 18% of the
+  /// smaller side for containers under ~67 px).
   ///
   /// The fraction mirrors the `swapThreshold`-style dead zones of
   /// `SortableJS`, and the 24 px floor is larger than hand jitter and
   /// Chromium's tab drag thresholds (15 px vertical detach magnetism), so
-  /// a resting hand can't cross a boundary by accident.
+  /// a resting hand can't cross a boundary by accident. Flipping between
+  /// two zones takes a movement of twice the margin, so the 12 px floor
+  /// still needs a 24 px swing.
   pub const DEFAULT: Hysteresis = Hysteresis {
     margin_fraction: 0.1,
     min_margin_px: 24.0,
     max_margin_fraction: 0.15,
+    floor_margin_px: 12.0,
+    floor_max_fraction: 0.18,
   };
 
   /// Gets the margin in pixels for a hit.
   #[must_use]
   pub fn margin_for(&self, hit: &DropHit) -> f32 {
-    let min_margin = self.min_margin_px * hit.scale_factor.max(0.0);
+    self.margin_for_rect(hit.anchor_rect.as_ref(), hit.scale_factor)
+  }
 
-    match &hit.anchor_rect {
+  /// Gets the margin in pixels for a zone relative to the given rect
+  /// (`None` for a zone without one, e.g. an empty workspace).
+  #[must_use]
+  pub fn margin_for_rect(
+    &self,
+    rect: Option<&Rect>,
+    scale_factor: f32,
+  ) -> f32 {
+    let scale_factor = scale_factor.max(0.0);
+    let min_margin = self.min_margin_px * scale_factor;
+
+    match rect {
       Some(rect) => {
         #[allow(clippy::cast_precision_loss)]
         let side = rect.width().min(rect.height()).max(0) as f32;
 
+        let floor = (self.floor_margin_px * scale_factor)
+          .min(side * self.floor_max_fraction);
+
         (side * self.margin_fraction)
           .max(min_margin)
           .min(side * self.max_margin_fraction)
+          .max(floor)
       }
       None => min_margin,
     }
@@ -366,44 +398,51 @@ const PROBE_DIRECTIONS: [(f32, f32); 8] = [
   ),
 ];
 
-/// Computes the drop target under a point, but only if the point is
-/// clearly inside the target's zone: every probe point at the hysteresis
-/// margin around it must hit the same target (including the same
-/// monitor).
+/// Gets whether a point is clearly inside the zone of `target`: every
+/// probe point at `margin` around it must hit the same target according
+/// to `target_at` (including the same monitor).
 ///
-/// Probes that fall off every monitor are ignored: there is no competing
-/// zone there, so zones along the outer screen edges stay reachable
-/// right up to the edge. Probes that land on another monitor do count,
-/// so crossing between monitors has hysteresis too.
-///
-/// Returns `None` when the point is within the margin of a zone boundary
-/// or off screen.
-#[must_use]
-pub fn stable_drop_target_at(
-  layouts: &[DropLayout],
+/// Probes for which `target_at` returns `None` (off every monitor) are
+/// ignored: there is no competing zone there, so zones along the outer
+/// screen edges stay reachable right up to the edge. Probes that land on
+/// another monitor do count, so crossing between monitors has hysteresis
+/// too.
+pub fn is_stable_at<T: PartialEq>(
   point: &Point,
-  hysteresis: &Hysteresis,
-) -> Option<DropTarget> {
-  let hit = drop_hit_at(layouts, point)?;
-  let margin = hysteresis.margin_for(&hit);
-
-  let is_stable = PROBE_DIRECTIONS.iter().all(|(unit_x, unit_y)| {
+  margin: f32,
+  target: &T,
+  target_at: impl Fn(&Point) -> Option<T>,
+) -> bool {
+  PROBE_DIRECTIONS.iter().all(|(unit_x, unit_y)| {
     #[allow(clippy::cast_possible_truncation)]
     let probe = Point {
       x: point.x + (unit_x * margin).round() as i32,
       y: point.y + (unit_y * margin).round() as i32,
     };
 
-    drop_target_at(layouts, &probe)
-      .is_none_or(|probe_target| probe_target == hit.target)
-  });
-
-  is_stable.then_some(hit.target)
+    target_at(&probe).is_none_or(|probe_target| probe_target == *target)
+  })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
   use super::*;
+
+  /// Computes the drop target under a point, but only if the point is
+  /// clearly inside the target's zone (see `is_stable_at`).
+  pub fn stable_drop_target_at(
+    layouts: &[DropLayout],
+    point: &Point,
+    hysteresis: &Hysteresis,
+  ) -> Option<DropTarget> {
+    let hit = drop_hit_at(layouts, point)?;
+    let margin = hysteresis.margin_for(&hit);
+
+    is_stable_at(point, margin, &hit.target, |probe| {
+      drop_target_at(layouts, probe)
+    })
+    .then_some(hit.target)
+  }
 
   /// Builds a window node.
   pub fn window(id: u128, rect: Rect) -> DropNode {
@@ -679,27 +718,31 @@ pub(crate) mod tests {
     assert!((hysteresis.margin_for(&hit(300, 1.0)) - 30.0).abs() < 0.01);
     assert!((hysteresis.margin_for(&hit(200, 1.0)) - 24.0).abs() < 0.01);
     assert!((hysteresis.margin_for(&hit(400, 2.0)) - 48.0).abs() < 0.01);
-    // Capped at 15% of a tiny container, so its zones stay reachable.
+    // Capped at 15% of a small container, so its zones stay reachable.
     assert!((hysteresis.margin_for(&hit(100, 1.0)) - 15.0).abs() < 0.01);
+    // Never below 12 px (scaled), unless that would make the zones of a
+    // tiny container unreachable (then 18% of its side).
+    assert!((hysteresis.margin_for(&hit(70, 1.0)) - 12.0).abs() < 0.01);
+    assert!((hysteresis.margin_for(&hit(60, 1.0)) - 10.8).abs() < 0.01);
+    assert!((hysteresis.margin_for(&hit(100, 2.0)) - 18.0).abs() < 0.01);
   }
 
-  #[test]
-  fn every_zone_of_a_small_window_is_reachable() {
-    // A 100x100 window: the cap keeps the margin below the radius of the
-    // quadrant triangles' inscribed circle.
+  /// Gets the distinct stable targets over every point of a square
+  /// window of the given side.
+  fn stable_targets_of_square(side: i32) -> Vec<DropTarget> {
     let layout = layout(container(
       100,
       DropNodeKind::Workspace,
       TilingDirection::Horizontal,
-      Rect::from_xy(0, 0, 100, 100),
-      vec![window(1, Rect::from_xy(0, 0, 100, 100))],
+      Rect::from_xy(0, 0, side, side),
+      vec![window(1, Rect::from_xy(0, 0, side, side))],
     ));
     let layouts = [layout];
     let hysteresis = Hysteresis::DEFAULT;
 
     let mut found = vec![];
-    for x in 0..=100 {
-      for y in 0..=100 {
+    for x in 0..=side {
+      for y in 0..=side {
         if let Some(target) =
           stable_drop_target_at(&layouts, &Point { x, y }, &hysteresis)
         {
@@ -710,6 +753,48 @@ pub(crate) mod tests {
       }
     }
 
-    assert_eq!(found.len(), 4);
+    found
+  }
+
+  #[test]
+  fn every_zone_of_a_small_window_is_reachable() {
+    // The caps keep the margin below the radius of the quadrant
+    // triangles' inscribed circle.
+    assert_eq!(stable_targets_of_square(100).len(), 4);
+    assert_eq!(stable_targets_of_square(60).len(), 4);
+  }
+
+  #[test]
+  fn small_window_zones_resist_jitter() {
+    // Two 70 px windows: jitter of ±8 px around the diagonal between
+    // window 1's left and top zones never reaches a stable point on both
+    // sides (a 12 px margin needs a swing of over 24 px).
+    let layouts = [layout(container(
+      100,
+      DropNodeKind::Workspace,
+      TilingDirection::Horizontal,
+      Rect::from_xy(0, 0, 140, 70),
+      vec![
+        window(1, Rect::from_xy(0, 0, 70, 70)),
+        window(2, Rect::from_xy(70, 0, 70, 70)),
+      ],
+    ))];
+    let hysteresis = Hysteresis::DEFAULT;
+
+    let stable = [-8, 8]
+      .into_iter()
+      .filter_map(|offset| {
+        stable_drop_target_at(
+          &layouts,
+          &Point {
+            x: 20 + offset,
+            y: 20 - offset,
+          },
+          &hysteresis,
+        )
+      })
+      .collect::<Vec<_>>();
+
+    assert!(stable.len() <= 1, "both sides stable: {stable:?}");
   }
 }
