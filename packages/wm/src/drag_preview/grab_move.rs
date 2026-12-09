@@ -306,8 +306,24 @@ pub fn classify(
     GrabDirection::vertical(dy)
   };
 
-  (radius > RETURN_RATIO * thresholds[direction.index()])
-    .then_some(direction)
+  // Staying in the previous direction only needs the return band, but a
+  // new direction needs its full threshold, so that turning after a move
+  // isn't an easier way to trigger a direction than moving straight.
+  let threshold = if direction == previous {
+    RETURN_RATIO * thresholds[direction.index()]
+  } else {
+    thresholds[direction.index()]
+  };
+
+  if radius >= threshold {
+    Some(direction)
+  } else if direction == previous {
+    None
+  } else {
+    // Not far enough for the new direction yet: keep the previous one
+    // while still outside its return band.
+    Some(previous)
+  }
 }
 
 /// Gets the displacement of a point from the grab point.
@@ -365,6 +381,33 @@ mod tests {
     assert_eq!(classify((0.0, -20.0), up, &T), up);
     // Below 0.6 of the threshold: back to the origin.
     assert_eq!(classify((0.0, -17.0), up, &T), None);
+  }
+
+  #[test]
+  fn turning_needs_the_full_threshold_of_the_new_direction() {
+    let left = Some(GrabDirection::Left);
+
+    // Past left's return band and the axis switch angle, but short of
+    // up's own threshold (radius 29 < 30): stays left.
+    assert_eq!(classify((-15.0, -25.0), left, &T), left);
+    // Up past its own threshold: switches.
+    assert_eq!(
+      classify((-15.0, -31.0), left, &T),
+      Some(GrabDirection::Up)
+    );
+
+    // With a larger up threshold, the same turn keeps left until up's
+    // full threshold is reached.
+    let thresholds = {
+      let mut thresholds = T;
+      thresholds[GrabDirection::Up.index()] = 60.0;
+      thresholds
+    };
+    assert_eq!(classify((-25.0, -37.0), left, &thresholds), left);
+    assert_eq!(
+      classify((-25.0, -61.0), left, &thresholds),
+      Some(GrabDirection::Up)
+    );
   }
 
   #[test]
