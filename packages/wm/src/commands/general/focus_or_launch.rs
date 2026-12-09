@@ -2,7 +2,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use tracing::info;
-use uuid::Uuid;
 use wm_common::{InvokeFocusOrLaunchCommand, WindowFilter, WindowState};
 
 use super::shell_exec;
@@ -41,10 +40,8 @@ pub struct PendingLaunch {
 /// Focuses the most recently focused window matching the filter, or runs
 /// the launch command if no window matches.
 ///
-/// - If a matching window is already focused, focus returns to the
-///   container that was focused before the previous invocation.
-/// - If `workspace` is set, an existing window is moved to that workspace,
-///   and a launched window is placed there once it appears.
+/// If `workspace` is set, an existing window is moved to that workspace,
+/// and a launched window is placed there once it appears.
 pub fn focus_or_launch(
   args: &InvokeFocusOrLaunchCommand,
   state: &mut WmState,
@@ -52,14 +49,6 @@ pub fn focus_or_launch(
 ) -> anyhow::Result<()> {
   let focused_container =
     state.focused_container().context("No focused container.")?;
-
-  if let Ok(focused_window) = focused_container.as_window_container() {
-    if is_match(&args.filter, &focused_window) {
-      return focus_return_target(&focused_window, state, config);
-    }
-  }
-
-  let return_target = focused_container.id();
 
   let existing_window = state
     .root_container
@@ -83,9 +72,7 @@ pub fn focus_or_launch(
       window
     };
 
-    focus_container(&window.into(), state, config)?;
-    state.focus_or_launch_return = Some(return_target);
-    return Ok(());
+    return focus_container(&window.into(), state, config);
   }
 
   let now = Instant::now();
@@ -123,7 +110,6 @@ pub fn focus_or_launch(
     workspace: args.workspace.clone(),
     expires_at: now + LAUNCH_TIMEOUT,
   });
-  state.focus_or_launch_return = Some(return_target);
 
   Ok(())
 }
@@ -186,31 +172,6 @@ fn bring_to_workspace(
   }
 
   Ok(window)
-}
-
-/// Returns focus to the container that was focused before the last
-/// `focus-or-launch` jump.
-///
-/// Falls back to the most recently focused workspace if that container
-/// no longer exists.
-fn focus_return_target(
-  current_window: &WindowContainer,
-  state: &mut WmState,
-  config: &UserConfig,
-) -> anyhow::Result<()> {
-  let return_target = state
-    .focus_or_launch_return
-    .take()
-    .and_then(|id: Uuid| state.container_by_id(id))
-    .filter(|container| container.id() != current_window.id());
-
-  match return_target {
-    Some(container) => focus_container(&container, state, config),
-    None if state.recent_workspace_name.is_some() => {
-      focus_workspace(WorkspaceTarget::Recent, state, config)
-    }
-    None => Ok(()),
-  }
 }
 
 /// Focuses a window or workspace, displaying its workspace first if it's
