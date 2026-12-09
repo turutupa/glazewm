@@ -1,0 +1,715 @@
+//! Pure drop target computation for a dragged tiling window.
+//!
+//! The geometry is a frozen `DropLayout` per displayed workspace, taken
+//! without the dragged window (i.e. the layout of the *other* windows).
+//! Computing targets against this snapshot instead of the live layout
+//! means that reflowing the live layout for a preview can never change
+//! which zone the cursor is in, which is the classic cause of drag
+//! flicker (see dnd-kit issue #1128: collision checks against the
+//! reflowed layout make the target oscillate).
+//!
+//! Both the live preview and the final drop use `drop_target_at`, so they
+//! always agree.
+
+use uuid::Uuid;
+use wm_common::TilingDirection;
+use wm_platform::{Point, Rect};
+
+/// Kind of a node in a `DropLayout`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropNodeKind {
+  /// The workspace (root of the layout).
+  Workspace,
+
+  /// A split container.
+  Split,
+
+  /// A tiling window.
+  Window,
+}
+
+/// A tiling container in a frozen `DropLayout`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropNode {
+  /// ID of the container in the WM tree.
+  pub id: Uuid,
+
+  /// Kind of the container.
+  pub kind: DropNodeKind,
+
+  /// Rect of the container in the frozen layout.
+  pub rect: Rect,
+
+  /// Tiling direction of a workspace or split container. Unused for
+  /// windows.
+  pub tiling_direction: TilingDirection,
+
+  /// Tiling size of the container (`1.0` for the workspace).
+  pub tiling_size: f32,
+
+  /// Tiling children, in tree order.
+  pub children: Vec<DropNode>,
+}
+
+impl DropNode {
+  /// Gets whether the node is a workspace or split container.
+  fn is_direction_container(&self) -> bool {
+    matches!(self.kind, DropNodeKind::Workspace | DropNodeKind::Split)
+  }
+
+  /// Visits this node and all of its descendants, depth-first.
+  pub fn visit(&self, visitor: &mut impl FnMut(&DropNode)) {
+    visitor(self);
+
+    for child in &self.children {
+      child.visit(visitor);
+    }
+  }
+}
+
+/// Frozen layout of one displayed workspace, without the dragged window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropLayout {
+  /// Bounds of the workspace's monitor. Used to pick the layout under
+  /// the cursor, the same way `WmState::monitor_at_point` does.
+  pub monitor_rect: Rect,
+
+  /// Scale factor of the monitor (`1.0` at 96 DPI).
+  pub scale_factor: f32,
+
+  /// The workspace node.
+  pub workspace: DropNode,
+}
+
+/// Where the dragged window is inserted, relative to a `DropLayout`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DropPlacement {
+  /// Insert into the given workspace or split container before its
+  /// tiling child at `index` (or after the last one if `index` equals
+  /// the number of tiling children).
+  ///
+  /// Inserting "after child N" and "before child N + 1" is the same
+  /// placement, so neighbouring halves of two windows map to one target
+  /// and can't flicker between each other.
+  Insert {
+    /// ID of the workspace or split container.
+    parent_id: Uuid,
+
+    /// Index amongst the parent's tiling children in the layout.
+    index: usize,
+  },
+
+  /// Wrap the given window in a new split container with the given
+  /// direction, and insert the dragged window before or after it.
+  Split {
+    /// ID of the window to wrap.
+    anchor_id: Uuid,
+
+    /// Tiling direction of the new split container.
+    tiling_direction: TilingDirection,
+
+    /// Whether the dragged window goes after the anchor window.
+    after: bool,
+  },
+}
+
+/// A drop target: a placement within a workspace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropTarget {
+  /// ID of the workspace the placement is in.
+  pub workspace_id: Uuid,
+
+  /// Placement within the workspace.
+  pub placement: DropPlacement,
+}
+
+/// Result of a drop target hit test.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropHit {
+  /// The drop target under the point.
+  pub target: DropTarget,
+
+  /// Rect of the container the placement is relative to (`None` for an
+  /// empty workspace). Its size sets the hysteresis margin.
+  pub anchor_rect: Option<Rect>,
+
+  /// Scale factor of the monitor that was hit.
+  pub scale_factor: f32,
+}
+
+/// Side of a container that a point is closest to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropPosition {
+  Top,
+  Bottom,
+  Left,
+  Right,
+}
+
+/// Gets the drop position for a point relative to a rect.
+///
+/// This divides the rect into an "X", creating four triangular
+/// quadrants, to determine which side the point is closest to.
+fn drop_position(point: &Point, rect: &Rect) -> DropPosition {
+  let center = rect.center_point();
+  let delta_x = point.x - center.x;
+  let delta_y = point.y - center.y;
+
+  if delta_x.abs() > delta_y.abs() {
+    if delta_x > 0 {
+      DropPosition::Right
+    } else {
+      DropPosition::Left
+    }
+  } else if delta_y > 0 {
+    DropPosition::Bottom
+  } else {
+    DropPosition::Top
+  }
+}
+
+/// Gets the deepest workspace or split container whose rect contains the
+/// point, defaulting to the workspace.
+fn deepest_parent_at<'a>(
+  workspace: &'a DropNode,
+  point: &Point,
+) -> &'a DropNode {
+  let mut current = workspace;
+
+  while let Some(child) = current.children.iter().find(|child| {
+    child.is_direction_container() && child.rect.contains_point(point)
+  }) {
+    current = child;
+  }
+
+  current
+}
+
+/// Computes the drop target within a single layout.
+///
+/// Same rules as the original drop logic:
+///  1. The parent is the deepest container under the point.
+///  2. An empty parent gets the window as its only child.
+///  3. Otherwise, the nearest child is found (ties go to the later child),
+///     and the point's quadrant on it decides the side.
+///  4. A quadrant perpendicular to the parent's direction on a window
+///     splits that window; any other quadrant inserts beside the child.
+#[must_use]
+pub fn drop_hit_in_layout(layout: &DropLayout, point: &Point) -> DropHit {
+  let workspace_id = layout.workspace.id;
+  let parent = deepest_parent_at(&layout.workspace, point);
+
+  let nearest = parent.children.iter().enumerate().reduce(
+    |(acc_index, acc), (index, child)| {
+      let is_acc_nearer = acc.rect.distance_to_point(point)
+        < child.rect.distance_to_point(point);
+
+      if is_acc_nearer {
+        (acc_index, acc)
+      } else {
+        (index, child)
+      }
+    },
+  );
+
+  let Some((nearest_index, nearest)) = nearest else {
+    return DropHit {
+      target: DropTarget {
+        workspace_id,
+        placement: DropPlacement::Insert {
+          parent_id: parent.id,
+          index: 0,
+        },
+      },
+      anchor_rect: None,
+      scale_factor: layout.scale_factor,
+    };
+  };
+
+  let position = drop_position(point, &nearest.rect);
+  let is_after =
+    matches!(position, DropPosition::Bottom | DropPosition::Right);
+
+  let is_perpendicular = match parent.tiling_direction {
+    TilingDirection::Horizontal => {
+      matches!(position, DropPosition::Top | DropPosition::Bottom)
+    }
+    TilingDirection::Vertical => {
+      matches!(position, DropPosition::Left | DropPosition::Right)
+    }
+  };
+
+  let placement =
+    if nearest.kind == DropNodeKind::Window && is_perpendicular {
+      DropPlacement::Split {
+        anchor_id: nearest.id,
+        tiling_direction: parent.tiling_direction.inverse(),
+        after: is_after,
+      }
+    } else {
+      DropPlacement::Insert {
+        parent_id: parent.id,
+        index: nearest_index + usize::from(is_after),
+      }
+    };
+
+  DropHit {
+    target: DropTarget {
+      workspace_id,
+      placement,
+    },
+    anchor_rect: Some(nearest.rect.clone()),
+    scale_factor: layout.scale_factor,
+  }
+}
+
+/// Computes the drop target under a point across all layouts.
+///
+/// Returns `None` if the point isn't on any layout's monitor (e.g. off
+/// screen), in which case there's no valid drop target. Monitors are
+/// tested in order and the first match wins, like
+/// `WmState::monitor_at_point`.
+#[must_use]
+pub fn drop_hit_at(
+  layouts: &[DropLayout],
+  point: &Point,
+) -> Option<DropHit> {
+  layouts
+    .iter()
+    .find(|layout| layout.monitor_rect.contains_point(point))
+    .map(|layout| drop_hit_in_layout(layout, point))
+}
+
+/// Computes the drop target under a point across all layouts.
+///
+/// See `drop_hit_at`.
+#[must_use]
+pub fn drop_target_at(
+  layouts: &[DropLayout],
+  point: &Point,
+) -> Option<DropTarget> {
+  drop_hit_at(layouts, point).map(|hit| hit.target)
+}
+
+/// Hysteresis margin settings for `stable_drop_target_at`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hysteresis {
+  /// Margin as a fraction of the anchor container's smaller side.
+  pub margin_fraction: f32,
+
+  /// Minimum margin in pixels at 96 DPI (scaled by the monitor's scale
+  /// factor).
+  pub min_margin_px: f32,
+
+  /// Upper bound of the margin as a fraction of the anchor container's
+  /// smaller side. Keeps every zone reachable: the smallest zone is a
+  /// quadrant triangle of a square container, whose inscribed circle has
+  /// a radius of `(sqrt(2) - 1) / 2 ≈ 0.207` of its side.
+  pub max_margin_fraction: f32,
+}
+
+impl Hysteresis {
+  /// Default hysteresis: 10% of the anchor's smaller side (i.e. 20% of
+  /// the depth of a quadrant zone), at least 24 px at 96 DPI, at most
+  /// 15% of the smaller side.
+  ///
+  /// The fraction mirrors the `swapThreshold`-style dead zones of
+  /// `SortableJS`, and the 24 px floor is larger than hand jitter and
+  /// Chromium's tab drag thresholds (15 px vertical detach magnetism), so
+  /// a resting hand can't cross a boundary by accident.
+  pub const DEFAULT: Hysteresis = Hysteresis {
+    margin_fraction: 0.1,
+    min_margin_px: 24.0,
+    max_margin_fraction: 0.15,
+  };
+
+  /// Gets the margin in pixels for a hit.
+  #[must_use]
+  pub fn margin_for(&self, hit: &DropHit) -> f32 {
+    let min_margin = self.min_margin_px * hit.scale_factor.max(0.0);
+
+    match &hit.anchor_rect {
+      Some(rect) => {
+        #[allow(clippy::cast_precision_loss)]
+        let side = rect.width().min(rect.height()).max(0) as f32;
+
+        (side * self.margin_fraction)
+          .max(min_margin)
+          .min(side * self.max_margin_fraction)
+      }
+      None => min_margin,
+    }
+  }
+}
+
+/// Unit offsets of the probe points around the cursor (8 directions).
+const PROBE_DIRECTIONS: [(f32, f32); 8] = [
+  (1.0, 0.0),
+  (-1.0, 0.0),
+  (0.0, 1.0),
+  (0.0, -1.0),
+  (
+    std::f32::consts::FRAC_1_SQRT_2,
+    std::f32::consts::FRAC_1_SQRT_2,
+  ),
+  (
+    std::f32::consts::FRAC_1_SQRT_2,
+    -std::f32::consts::FRAC_1_SQRT_2,
+  ),
+  (
+    -std::f32::consts::FRAC_1_SQRT_2,
+    std::f32::consts::FRAC_1_SQRT_2,
+  ),
+  (
+    -std::f32::consts::FRAC_1_SQRT_2,
+    -std::f32::consts::FRAC_1_SQRT_2,
+  ),
+];
+
+/// Computes the drop target under a point, but only if the point is
+/// clearly inside the target's zone: every probe point at the hysteresis
+/// margin around it must hit the same target (including the same
+/// monitor).
+///
+/// Probes that fall off every monitor are ignored: there is no competing
+/// zone there, so zones along the outer screen edges stay reachable
+/// right up to the edge. Probes that land on another monitor do count,
+/// so crossing between monitors has hysteresis too.
+///
+/// Returns `None` when the point is within the margin of a zone boundary
+/// or off screen.
+#[must_use]
+pub fn stable_drop_target_at(
+  layouts: &[DropLayout],
+  point: &Point,
+  hysteresis: &Hysteresis,
+) -> Option<DropTarget> {
+  let hit = drop_hit_at(layouts, point)?;
+  let margin = hysteresis.margin_for(&hit);
+
+  let is_stable = PROBE_DIRECTIONS.iter().all(|(unit_x, unit_y)| {
+    #[allow(clippy::cast_possible_truncation)]
+    let probe = Point {
+      x: point.x + (unit_x * margin).round() as i32,
+      y: point.y + (unit_y * margin).round() as i32,
+    };
+
+    drop_target_at(layouts, &probe)
+      .is_none_or(|probe_target| probe_target == hit.target)
+  });
+
+  is_stable.then_some(hit.target)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+  use super::*;
+
+  /// Builds a window node.
+  pub fn window(id: u128, rect: Rect) -> DropNode {
+    DropNode {
+      id: Uuid::from_u128(id),
+      kind: DropNodeKind::Window,
+      rect,
+      tiling_direction: TilingDirection::Horizontal,
+      tiling_size: 0.0,
+      children: vec![],
+    }
+  }
+
+  /// Builds a split or workspace node.
+  pub fn container(
+    id: u128,
+    kind: DropNodeKind,
+    direction: TilingDirection,
+    rect: Rect,
+    children: Vec<DropNode>,
+  ) -> DropNode {
+    DropNode {
+      id: Uuid::from_u128(id),
+      kind,
+      rect,
+      tiling_direction: direction,
+      tiling_size: 1.0,
+      children,
+    }
+  }
+
+  /// Builds a layout on a 1000x1000 monitor at the origin.
+  pub fn layout(workspace: DropNode) -> DropLayout {
+    DropLayout {
+      monitor_rect: Rect::from_xy(0, 0, 1000, 1000),
+      scale_factor: 1.0,
+      workspace,
+    }
+  }
+
+  /// Horizontal workspace (ID 100) with two windows (IDs 1, 2), each
+  /// 500x1000.
+  pub fn two_windows() -> DropLayout {
+    layout(container(
+      100,
+      DropNodeKind::Workspace,
+      TilingDirection::Horizontal,
+      Rect::from_xy(0, 0, 1000, 1000),
+      vec![
+        window(1, Rect::from_xy(0, 0, 500, 1000)),
+        window(2, Rect::from_xy(500, 0, 500, 1000)),
+      ],
+    ))
+  }
+
+  /// Horizontal workspace (ID 100) with three windows (IDs 1-3).
+  fn three_windows() -> DropLayout {
+    layout(container(
+      100,
+      DropNodeKind::Workspace,
+      TilingDirection::Horizontal,
+      Rect::from_xy(0, 0, 900, 1000),
+      vec![
+        window(1, Rect::from_xy(0, 0, 300, 1000)),
+        window(2, Rect::from_xy(300, 0, 300, 1000)),
+        window(3, Rect::from_xy(600, 0, 300, 1000)),
+      ],
+    ))
+  }
+
+  /// Horizontal workspace (ID 100): window 1 on the left, and a vertical
+  /// split (ID 200) with windows 2 (top) and 3 (bottom) on the right.
+  pub fn nested() -> DropLayout {
+    layout(container(
+      100,
+      DropNodeKind::Workspace,
+      TilingDirection::Horizontal,
+      Rect::from_xy(0, 0, 1000, 1000),
+      vec![
+        window(1, Rect::from_xy(0, 0, 500, 1000)),
+        container(
+          200,
+          DropNodeKind::Split,
+          TilingDirection::Vertical,
+          Rect::from_xy(500, 0, 500, 1000),
+          vec![
+            window(2, Rect::from_xy(500, 0, 500, 500)),
+            window(3, Rect::from_xy(500, 500, 500, 500)),
+          ],
+        ),
+      ],
+    ))
+  }
+
+  /// Shorthand for an `Insert` target in workspace 100.
+  pub fn insert(parent: u128, index: usize) -> DropTarget {
+    DropTarget {
+      workspace_id: Uuid::from_u128(100),
+      placement: DropPlacement::Insert {
+        parent_id: Uuid::from_u128(parent),
+        index,
+      },
+    }
+  }
+
+  /// Shorthand for a `Split` target in workspace 100.
+  pub fn split(
+    anchor: u128,
+    tiling_direction: TilingDirection,
+    after: bool,
+  ) -> DropTarget {
+    DropTarget {
+      workspace_id: Uuid::from_u128(100),
+      placement: DropPlacement::Split {
+        anchor_id: Uuid::from_u128(anchor),
+        tiling_direction,
+        after,
+      },
+    }
+  }
+
+  /// Hit-tests a point in a single layout.
+  fn target(layout: &DropLayout, x: i32, y: i32) -> Option<DropTarget> {
+    drop_target_at(std::slice::from_ref(layout), &Point { x, y })
+  }
+
+  #[test]
+  fn two_windows_targets() {
+    let layout = two_windows();
+
+    // Left quadrant of window 1: before it.
+    assert_eq!(target(&layout, 50, 500), Some(insert(100, 0)));
+    // Right quadrant of 1 and left quadrant of 2 are the same slot.
+    assert_eq!(target(&layout, 450, 500), Some(insert(100, 1)));
+    assert_eq!(target(&layout, 550, 500), Some(insert(100, 1)));
+    // Right quadrant of window 2: after it.
+    assert_eq!(target(&layout, 950, 500), Some(insert(100, 2)));
+    // Top/bottom quadrants split the window vertically.
+    assert_eq!(
+      target(&layout, 250, 50),
+      Some(split(1, TilingDirection::Vertical, false))
+    );
+    assert_eq!(
+      target(&layout, 750, 950),
+      Some(split(2, TilingDirection::Vertical, true))
+    );
+  }
+
+  #[test]
+  fn three_windows_targets() {
+    let layout = three_windows();
+
+    assert_eq!(target(&layout, 20, 500), Some(insert(100, 0)));
+    assert_eq!(target(&layout, 280, 500), Some(insert(100, 1)));
+    assert_eq!(target(&layout, 320, 500), Some(insert(100, 1)));
+    assert_eq!(target(&layout, 580, 500), Some(insert(100, 2)));
+    assert_eq!(target(&layout, 620, 500), Some(insert(100, 2)));
+    assert_eq!(target(&layout, 880, 500), Some(insert(100, 3)));
+    assert_eq!(
+      target(&layout, 450, 100),
+      Some(split(2, TilingDirection::Vertical, false))
+    );
+  }
+
+  #[test]
+  fn nested_split_targets() {
+    let layout = nested();
+
+    // Inside the vertical split: top/bottom insert, left/right split.
+    assert_eq!(target(&layout, 750, 20), Some(insert(200, 0)));
+    assert_eq!(target(&layout, 750, 480), Some(insert(200, 1)));
+    assert_eq!(target(&layout, 750, 520), Some(insert(200, 1)));
+    assert_eq!(target(&layout, 750, 980), Some(insert(200, 2)));
+    assert_eq!(
+      target(&layout, 980, 250),
+      Some(split(2, TilingDirection::Horizontal, true))
+    );
+    assert_eq!(
+      target(&layout, 520, 750),
+      Some(split(3, TilingDirection::Horizontal, false))
+    );
+    // Left window, right quadrant: between window 1 and the split.
+    assert_eq!(target(&layout, 480, 500), Some(insert(100, 1)));
+  }
+
+  #[test]
+  fn empty_workspace_inserts_at_start() {
+    let layout = layout(container(
+      100,
+      DropNodeKind::Workspace,
+      TilingDirection::Horizontal,
+      Rect::from_xy(0, 0, 1000, 1000),
+      vec![],
+    ));
+
+    assert_eq!(target(&layout, 500, 500), Some(insert(100, 0)));
+    assert_eq!(
+      stable_drop_target_at(
+        &[layout],
+        &Point { x: 500, y: 500 },
+        &Hysteresis::DEFAULT
+      ),
+      Some(insert(100, 0))
+    );
+  }
+
+  #[test]
+  fn off_screen_has_no_target() {
+    assert_eq!(target(&two_windows(), 1500, 500), None);
+  }
+
+  #[test]
+  fn picks_layout_by_monitor() {
+    let mut right = two_windows();
+    right.monitor_rect = Rect::from_xy(1000, 0, 1000, 1000);
+    right.workspace.id = Uuid::from_u128(101);
+
+    let layouts = [two_windows(), right];
+    let hit = drop_target_at(&layouts, &Point { x: 1500, y: 500 });
+
+    assert_eq!(
+      hit.map(|target| target.workspace_id),
+      Some(Uuid::from_u128(101))
+    );
+  }
+
+  #[test]
+  fn stable_target_requires_margin() {
+    let layouts = [two_windows()];
+    let hysteresis = Hysteresis::DEFAULT;
+
+    // Margin for a 500x1000 window: max(50, 24) capped at 75 → 50 px.
+    // On the diagonal between window 1's left and top quadrants: not
+    // stable.
+    assert_eq!(
+      stable_drop_target_at(
+        &layouts,
+        &Point { x: 50, y: 300 },
+        &hysteresis
+      ),
+      None
+    );
+    // Well inside the left quadrant: stable.
+    assert_eq!(
+      stable_drop_target_at(
+        &layouts,
+        &Point { x: 60, y: 500 },
+        &hysteresis
+      ),
+      Some(insert(100, 0))
+    );
+    // Across the window boundary, both sides are the same slot: stable.
+    assert_eq!(
+      stable_drop_target_at(
+        &layouts,
+        &Point { x: 500, y: 500 },
+        &hysteresis
+      ),
+      Some(insert(100, 1))
+    );
+  }
+
+  #[test]
+  fn margin_is_dpi_scaled_and_capped() {
+    let hysteresis = Hysteresis::DEFAULT;
+    let hit = |side: i32, scale_factor: f32| DropHit {
+      target: insert(100, 0),
+      anchor_rect: Some(Rect::from_xy(0, 0, side, side)),
+      scale_factor,
+    };
+
+    // Floor of 24 px at 96 DPI, 48 px at 200%.
+    assert!((hysteresis.margin_for(&hit(300, 1.0)) - 30.0).abs() < 0.01);
+    assert!((hysteresis.margin_for(&hit(200, 1.0)) - 24.0).abs() < 0.01);
+    assert!((hysteresis.margin_for(&hit(400, 2.0)) - 48.0).abs() < 0.01);
+    // Capped at 15% of a tiny container, so its zones stay reachable.
+    assert!((hysteresis.margin_for(&hit(100, 1.0)) - 15.0).abs() < 0.01);
+  }
+
+  #[test]
+  fn every_zone_of_a_small_window_is_reachable() {
+    // A 100x100 window: the cap keeps the margin below the radius of the
+    // quadrant triangles' inscribed circle.
+    let layout = layout(container(
+      100,
+      DropNodeKind::Workspace,
+      TilingDirection::Horizontal,
+      Rect::from_xy(0, 0, 100, 100),
+      vec![window(1, Rect::from_xy(0, 0, 100, 100))],
+    ));
+    let layouts = [layout];
+    let hysteresis = Hysteresis::DEFAULT;
+
+    let mut found = vec![];
+    for x in 0..=100 {
+      for y in 0..=100 {
+        if let Some(target) =
+          stable_drop_target_at(&layouts, &Point { x, y }, &hysteresis)
+        {
+          if !found.contains(&target) {
+            found.push(target);
+          }
+        }
+      }
+    }
+
+    assert_eq!(found.len(), 4);
+  }
+}

@@ -268,6 +268,7 @@ impl Default for GapsConfig {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all(serialize = "camelCase"))]
+#[allow(clippy::struct_excessive_bools)]
 pub struct GeneralConfig {
   /// Config for automatically moving the cursor.
   pub cursor_jump: CursorJumpConfig,
@@ -275,6 +276,13 @@ pub struct GeneralConfig {
   /// Config for moving windows by holding a modifier key and dragging
   /// with the mouse from anywhere on the window.
   pub grab_and_move: GrabAndMoveConfig,
+
+  /// Whether the other tiling windows make room live while a tiling
+  /// window is dragged, showing where it would land if dropped.
+  ///
+  /// Off by default: it changes every tiling window drag (including
+  /// native title-bar drags), so it's opt-in until proven in daily use.
+  pub drag_preview: bool,
 
   /// Whether to automatically focus windows underneath the cursor.
   pub focus_follows_cursor: bool,
@@ -306,6 +314,7 @@ impl Default for GeneralConfig {
     GeneralConfig {
       cursor_jump: CursorJumpConfig::default(),
       grab_and_move: GrabAndMoveConfig::default(),
+      drag_preview: false,
       focus_follows_cursor: false,
       toggle_workspace_on_refocus: true,
       startup_commands: vec![],
@@ -998,6 +1007,12 @@ mod tests {
   }
 
   #[test]
+  fn drag_preview_defaults_to_off_and_parses() {
+    assert!(!parse_general("focus_follows_cursor: false").drag_preview);
+    assert!(parse_general("drag_preview: true").drag_preview);
+  }
+
+  #[test]
   fn grab_and_move_defaults_when_omitted() {
     let general = parse_general("focus_follows_cursor: false");
     let grab_and_move = general.grab_and_move;
@@ -1077,6 +1092,7 @@ mod tests {
     assert!(!grab_and_move.enabled);
     assert_eq!(grab_and_move.modifier, GrabAndMoveModifier::Alt);
     assert!(grab_and_move.resize);
+    assert!(!config.general.drag_preview);
   }
 }
 

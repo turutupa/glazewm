@@ -360,6 +360,16 @@ impl DragSession {
     MoverCommand::End {
       generation: self.generation,
       window_id: self.start.window_id,
+      is_cancelled: false,
+    }
+  }
+
+  /// Builds the command that ends this session as cancelled.
+  fn cancel_command(&self) -> MoverCommand {
+    MoverCommand::End {
+      generation: self.generation,
+      window_id: self.start.window_id,
+      is_cancelled: true,
     }
   }
 
@@ -410,6 +420,9 @@ pub(crate) enum MoverCommand {
   End {
     generation: u64,
     window_id: WindowId,
+
+    /// Whether the drag was cancelled (Esc).
+    is_cancelled: bool,
   },
 }
 
@@ -707,7 +720,7 @@ impl SessionTracker {
           output.push(
             session.apply_command(session.start.initial_rect.clone()),
           );
-          output.push(session.end_command());
+          output.push(session.cancel_command());
         }
 
         // The press was swallowed and is not replayed, so its release
@@ -930,6 +943,16 @@ mod tests {
     MoverCommand::End {
       generation,
       window_id: WindowId(42),
+      is_cancelled: false,
+    }
+  }
+
+  /// Cancelled `End` command of session `generation` on window 42.
+  fn cancel_cmd(generation: u64) -> MoverCommand {
+    MoverCommand::End {
+      generation,
+      window_id: WindowId(42),
+      is_cancelled: true,
     }
   }
 
@@ -1484,7 +1507,7 @@ mod tests {
           rect: window_rect(),
           kind: DragKind::Move,
         },
-        end_cmd(1)
+        cancel_cmd(1)
       ]
     );
     assert!(!tracker.is_active());

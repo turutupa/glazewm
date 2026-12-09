@@ -633,9 +633,16 @@ impl MouseDragHook {
             }
           }
         }
-        MoverCommand::End { window_id, .. } => {
+        MoverCommand::End {
+          window_id,
+          is_cancelled,
+          ..
+        } => {
           in_flight = None;
-          shared.send_event(MouseDragEvent::Ended { window_id });
+          shared.send_event(MouseDragEvent::Ended {
+            window_id,
+            is_cancelled,
+          });
         }
       }
     }

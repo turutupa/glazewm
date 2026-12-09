@@ -1,10 +1,20 @@
 use wm_common::WmEvent;
 
-use crate::wm_state::WmState;
+use crate::{drag_preview::cancel_drag_preview, wm_state::WmState};
 
 /// Pauses or unpauses the WM.
+///
+/// Pausing mid-drag cancels any drag preview, since drag events are
+/// ignored while paused.
 pub fn toggle_pause(state: &mut WmState) {
   let is_paused = !state.is_paused;
+
+  if is_paused {
+    if let Err(err) = cancel_drag_preview(state) {
+      tracing::warn!("Failed to cancel drag preview: {err}");
+    }
+  }
+
   state.is_paused = is_paused;
 
   // Redraw full container tree on unpause.

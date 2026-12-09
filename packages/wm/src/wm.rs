@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use anyhow::{bail, Context};
 use tokio::sync::mpsc::{self};
 use tracing::warn;
@@ -11,7 +13,8 @@ use wm_common::{
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 use wm_platform::{
-  Dispatcher, LengthValue, PlatformEvent, RectDelta, WindowEvent,
+  Dispatcher, LengthValue, NativeWindow, PlatformEvent, RectDelta,
+  WindowEvent,
 };
 
 use crate::{
@@ -43,9 +46,11 @@ use crate::{
       update_workspace_config,
     },
   },
+  drag_preview::update_drag_preview,
   events::{
     handle_display_settings_changed, handle_mouse_move,
-    handle_window_destroyed, handle_window_focused, handle_window_hidden,
+    handle_window_destroyed, handle_window_drag_cancelled,
+    handle_window_focused, handle_window_hidden,
     handle_window_minimize_ended, handle_window_minimized,
     handle_window_moved_or_resized, handle_window_shown,
     handle_window_title_changed,
@@ -180,6 +185,50 @@ impl WindowManager {
     state
       .container_by_id(id)
       .and_then(|container| container.as_window_container().ok())
+  }
+
+  /// Handles a drag that was cancelled (e.g. Esc during a grab-and-move
+  /// drag), putting the window back where it was.
+  pub fn process_window_drag_cancelled(
+    &mut self,
+    native_window: &NativeWindow,
+    config: &UserConfig,
+  ) -> anyhow::Result<()> {
+    let state = &mut self.state;
+    handle_window_drag_cancelled(native_window, state, config)?;
+
+    if !state.is_paused && state.pending_sync.has_changes() {
+      platform_sync(state, config)?;
+    }
+
+    Ok(())
+  }
+
+  /// Re-evaluates the drag preview without cursor movement, so a pending
+  /// target commits once its dwell passes while the cursor rests.
+  pub fn process_drag_preview_tick(
+    &mut self,
+    config: &UserConfig,
+  ) -> anyhow::Result<()> {
+    let state = &mut self.state;
+
+    if state.is_paused || state.drag_preview.is_none() {
+      return Ok(());
+    }
+
+    let cursor = state.dispatcher.cursor_position()?;
+    update_drag_preview(
+      &cursor,
+      Instant::now(),
+      state,
+      &config.value.gaps,
+    )?;
+
+    if state.pending_sync.has_changes() {
+      platform_sync(state, config)?;
+    }
+
+    Ok(())
   }
 
   pub fn process_commands(
