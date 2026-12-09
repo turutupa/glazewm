@@ -17,7 +17,9 @@ use crate::{
     container::{flatten_split_container, move_container_within_tree},
     window::update_window_state,
   },
-  drag_preview::{start_drag_preview, update_drag_preview},
+  drag_preview::{
+    clear_invalid_drag_preview, start_drag_preview, update_drag_preview,
+  },
   events::handle_window_moved_or_resized_end,
   models::{Monitor, NonTilingWindow, WindowContainer},
   traits::{CommonGetters, WindowGetters},
@@ -38,6 +40,10 @@ pub fn handle_window_moved_or_resized(
   config: &UserConfig,
 ) -> anyhow::Result<()> {
   let found_window = state.window_from_native(native_window);
+
+  // A preview that outlived its drag is never reused (e.g. by a new drag
+  // starting on the same window).
+  clear_invalid_drag_preview(state);
 
   if let Some(window) = found_window {
     let old_frame_position = window.native_properties().frame;

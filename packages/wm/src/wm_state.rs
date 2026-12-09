@@ -576,8 +576,7 @@ impl WmState {
   /// A tiling window with an active drag preview is never redrawn, since
   /// it follows the cursor until it's dropped.
   pub fn windows_to_redraw(&self) -> Vec<WindowContainer> {
-    let preview_window_id =
-      self.drag_preview.as_ref().map(DragPreview::window_id);
+    let preview_window_id = self.drag_preview_window_id();
 
     self
       .pending_sync
@@ -593,16 +592,25 @@ impl WmState {
       .collect()
   }
 
-  /// Gets when the drag preview should be re-evaluated even if the cursor
-  /// doesn't move (a pending target's dwell passing), if a preview is
-  /// active.
-  pub fn drag_preview_deadline(&self) -> Option<Instant> {
-    self.drag_preview.as_ref().and_then(DragPreview::deadline)
+  /// Gets the drag preview if it's still valid (see
+  /// `DragPreview::is_valid`).
+  fn valid_drag_preview(&self) -> Option<&DragPreview> {
+    self
+      .drag_preview
+      .as_ref()
+      .filter(|preview| preview.is_valid(self))
   }
 
-  /// Gets the ID of the window with an active drag preview, if any.
+  /// Gets when the drag preview should be re-evaluated even if the cursor
+  /// doesn't move (a pending target's dwell passing), if a valid preview
+  /// is active.
+  pub fn drag_preview_deadline(&self) -> Option<Instant> {
+    self.valid_drag_preview().and_then(DragPreview::deadline)
+  }
+
+  /// Gets the ID of the window with a valid drag preview, if any.
   pub fn drag_preview_window_id(&self) -> Option<Uuid> {
-    self.drag_preview.as_ref().map(DragPreview::window_id)
+    self.valid_drag_preview().map(DragPreview::window_id)
   }
 
   /// Gets the currently focused container. This can either be a window or
@@ -686,6 +694,23 @@ impl WmState {
     non_minimized_focus_target
       .or(descendant_focus_order.first().cloned())
       .or(Some(workspace.into()))
+  }
+
+  /// Returns all containers that contain the given point.
+  #[allow(clippy::unused_self)]
+  pub fn containers_at_point(
+    &self,
+    origin_container: &Container,
+    point: &Point,
+  ) -> Vec<Container> {
+    origin_container
+      .descendants()
+      .filter(|descendant| {
+        descendant
+          .to_rect()
+          .is_ok_and(|rect| rect.contains_point(point))
+      })
+      .collect()
   }
 
   /// Returns the monitor that contains the given point.

@@ -8,17 +8,23 @@
 //!
 //! Snapshots: the frozen layouts are taken once, at drag start, for
 //! every displayed workspace (with the dragged window taken out). They
-//! are only re-taken if the tree changed under the drag (e.g. another
-//! window opened or closed), in which case the current position becomes
-//! the new origin.
+//! are re-taken, without moving the window, when the displayed
+//! workspaces change or when windows open or close in a workspace the
+//! next target involves. The exact checkpoint of the origin is kept as
+//! long as it can still be restored; otherwise the current position
+//! becomes the new origin.
+//!
+//! The preview only changes workspace subtrees: the focused monitor and
+//! the displayed workspaces are never touched until the drop, so a
+//! workspace switch or focus change made mid-drag is never undone.
 
-use std::{collections::HashSet, time::Instant};
+use std::time::Instant;
 
 use anyhow::Context;
 use tracing::{info, warn};
 use uuid::Uuid;
 use wm_common::{GapsConfig, TilingDirection, WmEvent};
-use wm_platform::Point;
+use wm_platform::{Point, Rect};
 
 use super::{
   checkpoint::TreeCheckpoint,
@@ -29,14 +35,16 @@ use super::{
   placement::{
     apply_layout_sizes, attach_dragged_window, containers_by_id,
     detach_dragged_window, displayed_layouts, layout_matches_tree,
-    refocus_dragged_window,
+    refocus_in_workspace,
   },
-  tracker::{PreviewTarget, PreviewTracker, DEFAULT_DWELL},
+  tracker::{OriginZone, PreviewTarget, PreviewTracker, DEFAULT_DWELL},
 };
 use crate::{
-  commands::container::attach_container,
+  commands::container::{attach_container, set_focused_descendant},
   models::{Container, TilingWindow, Workspace},
-  traits::{CommonGetters, TilingDirectionGetters, WindowGetters},
+  traits::{
+    CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
+  },
   wm_state::WmState,
 };
 
@@ -46,8 +54,15 @@ pub struct DragPreview {
   /// ID of the dragged window.
   window_id: Uuid,
 
-  /// Exact snapshot of the tree with the window at its origin.
+  /// Exact snapshot of the touched workspaces with the window at its
+  /// origin.
   checkpoint: TreeCheckpoint,
+
+  /// Workspace the window started in.
+  origin_workspace: Workspace,
+
+  /// The window's rect at its origin.
+  origin_zone: OriginZone,
 
   /// Frozen layouts of the displayed workspaces without the window.
   layouts: Vec<DropLayout>,
@@ -60,6 +75,10 @@ pub struct DragPreview {
 
   /// ID of the monitor the window started on.
   origin_monitor_id: Uuid,
+
+  /// Focused monitor and displayed workspaces at drag start (see
+  /// `focus_context`).
+  focus_context: Vec<Uuid>,
 }
 
 impl DragPreview {
@@ -76,10 +95,78 @@ impl DragPreview {
     self.tracker.deadline()
   }
 
+  /// Gets whether the preview still belongs to an ongoing drag: its
+  /// window exists, is still a tiling window and is still being dragged.
+  ///
+  /// A preview that isn't valid is never used (see
+  /// `clear_invalid_drag_preview`). A new drag can only start once the
+  /// previous one ended (its drag state was cleared), so a preview can't
+  /// carry over from one drag to the next.
+  #[must_use]
+  pub fn is_valid(&self, state: &WmState) -> bool {
+    state
+      .container_by_id(self.window_id)
+      .and_then(|container| container.as_tiling_window().cloned())
+      .is_some_and(|window| window.active_drag().is_some())
+  }
+
   /// Gets the workspaces touched by the preview.
   fn workspaces(&self) -> &[Workspace] {
     self.checkpoint.workspaces()
   }
+
+  /// Gets whether the frozen layouts are of the currently displayed
+  /// workspaces, on monitors with the same rects.
+  fn layouts_are_current(&self, state: &WmState) -> bool {
+    let frozen = self
+      .layouts
+      .iter()
+      .map(|layout| (layout.workspace.id, layout.monitor_rect.clone()))
+      .collect::<Vec<_>>();
+
+    displayed_workspaces(state) == frozen
+  }
+
+  /// Enables the origin zone only while the origin workspace is
+  /// displayed: once it's hidden, other windows are shown there.
+  fn sync_origin_zone(&mut self) {
+    let origin_zone = self
+      .origin_workspace
+      .is_displayed()
+      .then(|| self.origin_zone.clone());
+
+    self.tracker.set_origin_zone(origin_zone);
+  }
+}
+
+/// Gets the displayed workspace IDs with their monitor's rect, in
+/// monitor order (the same order as `displayed_layouts`).
+fn displayed_workspaces(state: &WmState) -> Vec<(Uuid, Rect)> {
+  state
+    .monitors()
+    .iter()
+    .filter_map(|monitor| {
+      let workspace = monitor.displayed_workspace()?;
+      Some((workspace.id(), monitor.to_rect().ok()?))
+    })
+    .collect()
+}
+
+/// Gets the focused monitor order and the displayed workspaces. If it's
+/// unchanged at drop, nothing changed focus or switched workspaces
+/// mid-drag.
+fn focus_context(state: &WmState) -> Vec<Uuid> {
+  let root: Container = state.root_container.clone().into();
+  let monitor_order = root.borrow_child_focus_order().clone();
+
+  monitor_order
+    .into_iter()
+    .chain(
+      displayed_workspaces(state)
+        .into_iter()
+        .map(|(workspace_id, _)| workspace_id),
+    )
+    .collect()
 }
 
 /// Finds a node and its parent in a layout.
@@ -228,28 +315,46 @@ fn restore_origin(
   checkpoint.restore()
 }
 
+/// Snapshot of the tree around the dragged window at its current
+/// position.
+struct Snapshot {
+  /// Exact checkpoint of the window's workspace.
+  checkpoint: TreeCheckpoint,
+
+  /// The window's workspace.
+  workspace: Workspace,
+
+  /// The window's rect.
+  origin_zone: OriginZone,
+
+  /// Drop target equivalent to the window's position, if any.
+  origin_equivalent: Option<DropTarget>,
+
+  /// Frozen layouts of every displayed workspace without the window.
+  layouts: Vec<DropLayout>,
+}
+
 /// Snapshots the tree around the dragged window at its current
-/// position: an exact checkpoint, and the frozen layouts of every
-/// displayed workspace without the window. The tree is left unchanged.
-fn capture(
+/// position. The tree is left unchanged.
+fn snapshot(
   window: &TilingWindow,
   state: &WmState,
-) -> anyhow::Result<DragPreview> {
+) -> anyhow::Result<Snapshot> {
   let workspace =
     window.workspace().context("Window has no workspace.")?;
   let monitor =
     workspace.monitor().context("Workspace has no monitor.")?;
-  let checkpoint =
-    TreeCheckpoint::capture(&state.root_container, &workspace);
+  let checkpoint = TreeCheckpoint::capture(&workspace);
   let origin_slot = OriginSlot::of(window)?;
 
-  let had_focus = state
-    .focused_container()
-    .is_some_and(|focused| focused.id() == window.id());
+  let origin_zone = OriginZone {
+    rect: window.to_rect()?,
+    scale_factor: monitor.native_properties().scale_factor,
+  };
 
   // Take the window out to see the other windows' layout, then put
   // everything back exactly.
-  let snapshot = detach_dragged_window(window).and_then(|()| {
+  let frozen = detach_dragged_window(window).and_then(|()| {
     let layouts = displayed_layouts(state)?;
     let origin_equivalent =
       origin_slot.drop_target(workspace.id(), &layouts);
@@ -257,31 +362,62 @@ fn capture(
   });
 
   restore_origin(window, &checkpoint, state)?;
-  let (layouts, origin_equivalent) = snapshot?;
+  let (layouts, origin_equivalent) = frozen?;
 
-  Ok(DragPreview {
-    window_id: window.id(),
+  Ok(Snapshot {
     checkpoint,
+    workspace,
+    origin_zone,
+    origin_equivalent,
     layouts,
-    tracker: PreviewTracker::new(
-      origin_equivalent,
-      DEFAULT_DWELL,
-      Hysteresis::DEFAULT,
-    ),
-    had_focus,
-    origin_monitor_id: monitor.id(),
   })
 }
 
-/// Gets the dragged window of the preview, if it's still a dragged tiling
-/// window.
+/// Creates a tracker for a snapshot, committed to its origin.
+fn tracker_for(snapshot: &Snapshot) -> PreviewTracker {
+  PreviewTracker::new(
+    None,
+    snapshot.origin_equivalent.clone(),
+    DEFAULT_DWELL,
+    Hysteresis::DEFAULT,
+  )
+}
+
+/// Re-takes the frozen layouts without moving the window.
+///
+/// The original checkpoint (and the origin zone) are kept if it can
+/// still be restored. Otherwise, the current position becomes the new
+/// origin, and is what the window is shown at.
+fn refresh(
+  preview: &mut DragPreview,
+  window: &TilingWindow,
+  state: &WmState,
+) -> anyhow::Result<()> {
+  let snapshot = snapshot(window, state)?;
+
+  if preview.checkpoint.can_restore() {
+    preview.tracker.clear_pending();
+  } else {
+    info!("Drag preview origin changed; using the current position.");
+    preview.tracker = tracker_for(&snapshot);
+    preview.checkpoint = snapshot.checkpoint;
+    preview.origin_workspace = snapshot.workspace;
+    preview.origin_zone = snapshot.origin_zone;
+  }
+
+  preview.layouts = snapshot.layouts;
+  preview.sync_origin_zone();
+
+  Ok(())
+}
+
+/// Gets the dragged window of the preview, if the preview is valid.
 fn preview_window(state: &WmState) -> Option<TilingWindow> {
-  let window_id = state.drag_preview.as_ref()?.window_id();
+  let window_id = state.drag_preview_window_id()?;
 
   state
     .container_by_id(window_id)
     .and_then(|container| container.as_tiling_window().cloned())
-    .filter(|window| window.active_drag().is_some())
 }
 
 /// Moves the window to a preview target.
@@ -306,17 +442,6 @@ fn apply_target(
     .and_then(|container| container.as_workspace().cloned())
     .context("Drop target workspace no longer exists.")?;
 
-  // Cheap check before touching the tree: windows opened or closed
-  // since the snapshot make the frozen layouts stale.
-  let is_any_stale = preview
-    .layouts
-    .iter()
-    .any(|layout| !has_same_windows(layout, window.id(), state));
-
-  if is_any_stale {
-    anyhow::bail!("Windows changed since the drag started.");
-  }
-
   // Capture a workspace before the preview first changes it, so it can
   // be restored on cancel.
   preview.checkpoint.add_workspace(&target_workspace);
@@ -327,12 +452,15 @@ fn apply_target(
   let result = (|| {
     // With the window out, the tree is in its "others only" shape
     // again. Reset the other windows' sizes to the snapshot, so repeated
-    // previews don't accumulate rounding drift.
+    // previews don't accumulate rounding drift. Only workspaces the
+    // preview touched are reset; the others may have been resized since.
     let containers = containers_by_id(state);
     let mut is_target_intact = false;
 
     for layout in &preview.layouts {
-      if layout_matches_tree(&layout.workspace, &containers) {
+      if preview.checkpoint.has_workspace(&layout.workspace.id)
+        && layout_matches_tree(&layout.workspace, &containers)
+      {
         apply_layout_sizes(&layout.workspace, &containers);
         is_target_intact |=
           layout.workspace.id == drop_target.workspace_id;
@@ -340,7 +468,7 @@ fn apply_target(
     }
 
     if !is_target_intact {
-      anyhow::bail!("Workspace layout changed since the drag started.");
+      anyhow::bail!("Workspace layout changed since the snapshot.");
     }
 
     attach_dragged_window(window, drop_target, &containers, gaps_config)
@@ -357,7 +485,10 @@ fn apply_target(
   }
 
   result?;
-  refocus_dragged_window(window, preview.had_focus);
+
+  if preview.had_focus {
+    refocus_in_workspace(window);
+  }
 
   Ok(())
 }
@@ -369,7 +500,7 @@ fn has_same_windows(
   window_id: Uuid,
   state: &WmState,
 ) -> bool {
-  let mut layout_ids = HashSet::new();
+  let mut layout_ids = std::collections::HashSet::new();
   layout.workspace.visit(&mut |node| {
     if node.kind == DropNodeKind::Window {
       layout_ids.insert(node.id);
@@ -386,9 +517,38 @@ fn has_same_windows(
       container.is_tiling_window() && container.id() != window_id
     })
     .map(|container| container.id())
-    .collect::<HashSet<_>>();
+    .collect::<std::collections::HashSet<_>>();
 
   live_ids == layout_ids
+}
+
+/// Gets whether the frozen layouts are still valid for moving the window
+/// to a target: the target's workspace and the window's current
+/// workspace (if displayed) still hold the same tiling windows.
+///
+/// Windows opening or closing in any other workspace don't matter.
+fn are_target_windows_unchanged(
+  preview: &DragPreview,
+  target: &DropTarget,
+  window: &TilingWindow,
+  state: &WmState,
+) -> bool {
+  let layout_of = |workspace_id: Uuid| {
+    preview
+      .layouts
+      .iter()
+      .find(|layout| layout.workspace.id == workspace_id)
+  };
+
+  let is_target_unchanged = layout_of(target.workspace_id)
+    .is_some_and(|layout| has_same_windows(layout, window.id(), state));
+
+  let is_current_unchanged = window
+    .workspace()
+    .and_then(|workspace| layout_of(workspace.id()))
+    .is_none_or(|layout| has_same_windows(layout, window.id(), state));
+
+  is_target_unchanged && is_current_unchanged
 }
 
 /// Queues the workspaces touched by the preview for redraw. The dragged
@@ -407,15 +567,116 @@ fn queue_redraw(preview: &DragPreview, state: &mut WmState) {
 /// Starts a drag preview for a tiling window that started being moved.
 ///
 /// The committed target starts at the window's origin, so nothing moves
-/// until the cursor clearly enters another zone.
+/// until the cursor clearly leaves the window's own rect for another
+/// zone. Any leftover preview is ended first and never reused.
 pub fn start_drag_preview(
   window: &TilingWindow,
   state: &mut WmState,
 ) -> anyhow::Result<()> {
   info!("Starting drag preview: {}", window.as_window_container()?);
 
-  let preview = capture(window, state)?;
+  match state.drag_preview.as_ref().map(DragPreview::window_id) {
+    Some(window_id) if window_id == window.id() => {
+      discard_drag_preview(state)?;
+    }
+    Some(_) => cancel_drag_preview(state)?,
+    None => {}
+  }
+
+  let had_focus = state
+    .focused_container()
+    .is_some_and(|focused| focused.id() == window.id());
+  let origin_monitor =
+    window.monitor().context("Window has no monitor.")?;
+
+  let snapshot = snapshot(window, state)?;
+
+  let mut preview = DragPreview {
+    window_id: window.id(),
+    tracker: tracker_for(&snapshot),
+    checkpoint: snapshot.checkpoint,
+    origin_workspace: snapshot.workspace,
+    origin_zone: snapshot.origin_zone,
+    layouts: snapshot.layouts,
+    had_focus,
+    origin_monitor_id: origin_monitor.id(),
+    focus_context: focus_context(state),
+  };
+
+  preview.sync_origin_zone();
   state.drag_preview = Some(preview);
+
+  Ok(())
+}
+
+/// Feeds the cursor position to the drag preview: re-snapshots if
+/// needed, then moves the window in the tree if the committed target
+/// changes.
+///
+/// `may_refresh` limits re-snapshotting to once per cursor position.
+fn update_preview(
+  preview: &mut DragPreview,
+  window: &TilingWindow,
+  cursor: &Point,
+  now: Instant,
+  state: &mut WmState,
+  gaps_config: &GapsConfig,
+  may_refresh: bool,
+) -> anyhow::Result<()> {
+  if may_refresh && !preview.layouts_are_current(state) {
+    info!("Displayed workspaces changed; re-snapshotting drag preview.");
+    refresh(preview, window, state)?;
+  }
+
+  let shown = preview.tracker.committed().clone();
+
+  let Some(target) = preview.tracker.update(&preview.layouts, cursor, now)
+  else {
+    return Ok(());
+  };
+
+  if let PreviewTarget::Drop(drop_target) = &target {
+    if !are_target_windows_unchanged(preview, drop_target, window, state) {
+      // The target was computed against a stale layout: re-snapshot
+      // without moving the window, then re-evaluate from there.
+      preview.tracker.reset(shown);
+
+      if !may_refresh {
+        return Ok(());
+      }
+
+      info!("Windows changed under the drag; re-snapshotting.");
+      refresh(preview, window, state)?;
+
+      return update_preview(
+        preview,
+        window,
+        cursor,
+        now,
+        state,
+        gaps_config,
+        false,
+      );
+    }
+  }
+
+  info!("Drag preview target: {target:?}");
+
+  let result = apply_target(preview, &target, window, state, gaps_config);
+  queue_redraw(preview, state);
+
+  if let Err(err) = result {
+    warn!("Drag preview target failed, re-snapshotting: {err}");
+
+    if restore_origin(window, &preview.checkpoint, state).is_ok() {
+      preview.tracker.reset(PreviewTarget::Origin);
+    } else {
+      ensure_attached(window, &preview.checkpoint, state)?;
+    }
+
+    refresh(preview, window, state)?;
+    queue_redraw(preview, state);
+  }
 
   Ok(())
 }
@@ -423,20 +684,19 @@ pub fn start_drag_preview(
 /// Feeds the cursor position to the drag preview, moving the window in
 /// the tree if the committed target changes.
 ///
-/// If the tree changed under the drag so the target can't be applied,
-/// the window goes back to its origin (when possible) and the preview is
-/// re-snapshotted from there. Returns an error (with the preview ended
-/// and the window still in the tree) only if that fails too; the caller
-/// should then fall back to a drag without preview.
+/// If the tree changed under the drag, the preview re-snapshots without
+/// moving the window. Returns an error (with the preview ended and the
+/// window still in the tree) only if that fails; the caller should then
+/// fall back to a drag without preview.
 pub fn update_drag_preview(
   cursor: &Point,
   now: Instant,
   state: &mut WmState,
   gaps_config: &GapsConfig,
 ) -> anyhow::Result<()> {
+  clear_invalid_drag_preview(state);
+
   let Some(window) = preview_window(state) else {
-    // The window was unmanaged, minimized or made non-tiling.
-    state.drag_preview = None;
     return Ok(());
   };
 
@@ -444,33 +704,51 @@ pub fn update_drag_preview(
     return Ok(());
   };
 
-  let Some(target) = preview.tracker.update(&preview.layouts, cursor, now)
-  else {
-    state.drag_preview = Some(preview);
-    return Ok(());
-  };
-
-  info!("Drag preview target: {target:?}");
-
-  let result =
-    apply_target(&mut preview, &target, &window, state, gaps_config);
-  queue_redraw(&preview, state);
+  let result = update_preview(
+    &mut preview,
+    &window,
+    cursor,
+    now,
+    state,
+    gaps_config,
+    true,
+  );
 
   if let Err(err) = result {
-    warn!("Drag preview failed, re-snapshotting: {err}");
-
     if restore_origin(&window, &preview.checkpoint, state).is_err() {
       ensure_attached(&window, &preview.checkpoint, state)?;
     }
 
-    let recaptured = capture(&window, state)?;
-    queue_redraw(&recaptured, state);
-    state.drag_preview = Some(recaptured);
-    return Ok(());
+    queue_redraw(&preview, state);
+    return Err(err);
   }
 
   state.drag_preview = Some(preview);
   Ok(())
+}
+
+/// Re-evaluates the drag preview when a pending target's dwell passes,
+/// with the cursor position read at that time.
+///
+/// If the cursor position can't be read, the pending target is dropped
+/// (so there is no deadline left to wake up for) and the error is
+/// returned; the next cursor movement re-evaluates as usual.
+pub fn tick_drag_preview(
+  cursor: anyhow::Result<Point>,
+  now: Instant,
+  state: &mut WmState,
+  gaps_config: &GapsConfig,
+) -> anyhow::Result<()> {
+  match cursor {
+    Ok(cursor) => update_drag_preview(&cursor, now, state, gaps_config),
+    Err(err) => {
+      if let Some(preview) = state.drag_preview.as_mut() {
+        preview.tracker.clear_pending();
+      }
+
+      Err(err.context("No cursor position for the drag preview."))
+    }
+  }
 }
 
 /// Ends the drag preview with a drop at the cursor: the window stays at
@@ -484,17 +762,25 @@ pub fn finish_drag_preview(
   state: &mut WmState,
   gaps_config: &GapsConfig,
 ) -> anyhow::Result<()> {
-  let window = preview_window(state);
+  clear_invalid_drag_preview(state);
+
+  let Some(window) = preview_window(state) else {
+    return Ok(());
+  };
 
   let Some(mut preview) = state.drag_preview.take() else {
     return Ok(());
   };
 
-  let Some(window) = window else {
-    return Ok(());
-  };
-
   window.set_active_drag(None);
+
+  // Workspaces switched since the last update: resolve the drop against
+  // what's on screen now.
+  if !preview.layouts_are_current(state) {
+    if let Err(err) = refresh(&mut preview, &window, state) {
+      warn!("Failed to re-snapshot drag preview for the drop: {err}");
+    }
+  }
 
   let shown = preview.tracker.committed().clone();
   let target = match cursor {
@@ -507,17 +793,19 @@ pub fn finish_drag_preview(
 
   info!("Drag preview dropped at: {target:?}");
 
-  if target != shown {
-    if let Err(err) =
-      apply_target(&mut preview, &target, &window, state, gaps_config)
+  let dropped_at = if target == shown {
+    target
+  } else if let PreviewTarget::Drop(drop_target) = &target {
+    if are_target_windows_unchanged(&preview, drop_target, &window, state)
     {
-      warn!("Failed to drop at the previewed target: {err}");
-
-      if restore_origin(&window, &preview.checkpoint, state).is_err() {
-        ensure_attached(&window, &preview.checkpoint, state)?;
-      }
+      drop_at(&mut preview, target.clone(), &window, state, gaps_config)?
+    } else {
+      warn!("Windows changed under the drag; keeping the shown target.");
+      shown
     }
-  }
+  } else {
+    drop_at(&mut preview, target.clone(), &window, state, gaps_config)?
+  };
 
   queue_redraw(&preview, state);
   state.pending_sync.queue_container_to_redraw(window.clone());
@@ -536,7 +824,13 @@ pub fn finish_drag_preview(
     }
   }
 
-  if target != PreviewTarget::Origin && window.has_focus(None) {
+  // The window keeps focus, including on another monitor, unless focus
+  // or the displayed workspaces were changed mid-drag.
+  if preview.had_focus && focus_context(state) == preview.focus_context {
+    set_focused_descendant(&window.clone().into(), None);
+  }
+
+  if dropped_at != PreviewTarget::Origin && window.has_focus(None) {
     state.emit_event(WmEvent::FocusedContainerMoved {
       focused_container: window.to_dto()?,
     });
@@ -545,12 +839,40 @@ pub fn finish_drag_preview(
   Ok(())
 }
 
+/// Moves the window to the drop target. If that fails, the window goes
+/// back to its origin (or, if that fails too, stays in the tree).
+///
+/// Returns the target the window ended up at.
+fn drop_at(
+  preview: &mut DragPreview,
+  target: PreviewTarget,
+  window: &TilingWindow,
+  state: &WmState,
+  gaps_config: &GapsConfig,
+) -> anyhow::Result<PreviewTarget> {
+  let Err(err) =
+    apply_target(preview, &target, window, state, gaps_config)
+  else {
+    return Ok(target);
+  };
+
+  warn!("Failed to drop at the target: {err}");
+
+  if restore_origin(window, &preview.checkpoint, state).is_err() {
+    ensure_attached(window, &preview.checkpoint, state)?;
+  }
+
+  Ok(PreviewTarget::Origin)
+}
+
 /// Ends the drag preview by restoring the window's original position in
-/// the tree, including sizes.
+/// the tree, including sizes, but leaves the window's drag state alone
+/// (the drag goes on without preview, e.g. after the window was made
+/// non-tiling or the preview was turned off mid-drag).
 ///
 /// If the tree changed under the drag so it can't be restored exactly,
 /// the window is left where it is.
-pub fn cancel_drag_preview(state: &mut WmState) -> anyhow::Result<()> {
+pub fn discard_drag_preview(state: &mut WmState) -> anyhow::Result<()> {
   let Some(preview) = state.drag_preview.take() else {
     return Ok(());
   };
@@ -559,22 +881,62 @@ pub fn cancel_drag_preview(state: &mut WmState) -> anyhow::Result<()> {
     .container_by_id(preview.window_id)
     .and_then(|container| container.as_tiling_window().cloned());
 
-  let Some(window) = window else {
-    return Ok(());
-  };
+  if let Some(window) = &window {
+    info!("Ending drag preview: {}", window.as_window_container()?);
 
-  info!("Cancelling drag preview: {}", window.as_window_container()?);
-  window.set_active_drag(None);
-
-  if let Err(err) = restore_origin(&window, &preview.checkpoint, state) {
-    warn!("Can't restore the dragged window's original position: {err}");
-    ensure_attached(&window, &preview.checkpoint, state)?;
+    if let Err(err) = restore_origin(window, &preview.checkpoint, state) {
+      warn!("Can't restore the dragged window's original position: {err}");
+      ensure_attached(window, &preview.checkpoint, state)?;
+    }
   }
 
   queue_redraw(&preview, state);
-  state.pending_sync.queue_container_to_redraw(window);
 
   Ok(())
+}
+
+/// Ends the drag preview and the drag, restoring the window's original
+/// position in the tree, including sizes.
+///
+/// If the tree changed under the drag so it can't be restored exactly,
+/// the window is left where it is.
+pub fn cancel_drag_preview(state: &mut WmState) -> anyhow::Result<()> {
+  let Some(window_id) =
+    state.drag_preview.as_ref().map(DragPreview::window_id)
+  else {
+    return Ok(());
+  };
+
+  discard_drag_preview(state)?;
+
+  let window = state
+    .container_by_id(window_id)
+    .and_then(|container| container.as_window_container().ok());
+
+  if let Some(window) = window {
+    window.set_active_drag(None);
+    state.pending_sync.queue_container_to_redraw(window);
+  }
+
+  Ok(())
+}
+
+/// Ends a drag preview that is no longer valid (see
+/// `DragPreview::is_valid`), restoring the window's original position if
+/// it's still a tiling window.
+pub fn clear_invalid_drag_preview(state: &mut WmState) {
+  let is_invalid = state
+    .drag_preview
+    .as_ref()
+    .is_some_and(|preview| !preview.is_valid(state));
+
+  if is_invalid {
+    info!("Clearing stale drag preview.");
+
+    if let Err(err) = discard_drag_preview(state) {
+      warn!("Failed to clear stale drag preview: {err}");
+    }
+  }
 }
 
 #[cfg(test)]
@@ -583,24 +945,40 @@ mod tests {
 
   use tokio::sync::mpsc;
   use wm_common::ActiveDrag;
-  use wm_platform::{Dispatcher, Rect};
+  use wm_platform::Dispatcher;
 
   use super::*;
   use crate::{
-    commands::container::attach_container,
-    models::{Monitor, SplitContainer},
-    traits::{PositionGetters, TilingSizeGetters},
+    models::{Monitor, NonTilingWindow, SplitContainer, TilingContainer},
+    traits::TilingSizeGetters,
   };
+
+  /// Builds an empty WM state.
+  fn empty_state() -> WmState {
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+    WmState::new(Dispatcher::mock(), event_tx, exit_tx)
+  }
+
+  /// Attaches monitors to the state's root.
+  fn attach_monitors(state: &WmState, monitors: Vec<Monitor>) {
+    for monitor in monitors {
+      attach_container(
+        &monitor.into(),
+        &state.root_container.clone().into(),
+        None,
+      )
+      .expect("Monitor should attach.");
+    }
+  }
 
   /// Builds a WM state with one monitor whose displayed workspace has
   /// the given tiling children.
   fn state_with(
     direction: TilingDirection,
-    children: Vec<crate::models::TilingContainer>,
+    children: Vec<TilingContainer>,
   ) -> (WmState, Workspace) {
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
-    let state = WmState::new(Dispatcher::mock(), event_tx, exit_tx);
+    let state = empty_state();
 
     let workspace = Workspace::mock()
       .tiling_direction(direction)
@@ -608,14 +986,36 @@ mod tests {
       .call();
     let monitor =
       Monitor::mock().workspaces(vec![workspace.clone()]).call();
-    attach_container(
-      &monitor.into(),
-      &state.root_container.clone().into(),
-      None,
-    )
-    .expect("Monitor should attach.");
+    attach_monitors(&state, vec![monitor]);
 
     (state, workspace)
+  }
+
+  /// Builds a WM state with two side-by-side monitors, each displaying a
+  /// horizontal workspace with the given tiling children.
+  fn two_monitor_state(
+    left: Vec<TilingContainer>,
+    right: Vec<TilingContainer>,
+  ) -> (WmState, Workspace, Workspace) {
+    let state = empty_state();
+
+    let left_workspace = Workspace::mock().tiling_containers(left).call();
+    let right_workspace = Workspace::mock()
+      .name("2".to_string())
+      .tiling_containers(right)
+      .call();
+
+    let left_monitor = Monitor::mock()
+      .workspaces(vec![left_workspace.clone()])
+      .call();
+    let right_monitor = Monitor::mock()
+      .bounds(Rect::from_xy(1680, 0, 1680, 1050))
+      .working_area(Rect::from_xy(1680, 0, 1680, 1000))
+      .workspaces(vec![right_workspace.clone()])
+      .call();
+    attach_monitors(&state, vec![left_monitor, right_monitor]);
+
+    (state, left_workspace, right_workspace)
   }
 
   /// Marks a window as being dragged.
@@ -627,8 +1027,7 @@ mod tests {
     }));
   }
 
-  /// Describes the tree under a container, e.g. `H[a V[b c]]`, with
-  /// tiling sizes rounded to 2 decimals for windows.
+  /// Describes the tree under a container, e.g. `H[a V[b c]]`.
   fn describe(container: &Container, names: &[(Uuid, &str)]) -> String {
     match container.as_direction_container() {
       Ok(direction) => {
@@ -687,6 +1086,25 @@ mod tests {
     (state, workspace, [a, x, b])
   }
 
+  /// `H[x V[a b]]` with `x` (dragged) as the left column.
+  fn two_columns() -> (WmState, Workspace, [TilingWindow; 3]) {
+    let x = TilingWindow::mock().tiling_size(0.5).call();
+    let a = TilingWindow::mock().tiling_size(0.5).call();
+    let b = TilingWindow::mock().tiling_size(0.5).call();
+    let split = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![a.clone().into(), b.clone().into()])
+      .call();
+    let (state, workspace) = state_with(
+      TilingDirection::Horizontal,
+      vec![x.clone().into(), split.clone().into()],
+    );
+    split.set_tiling_size(0.5);
+
+    drag(&x);
+    (state, workspace, [a, x, b])
+  }
+
   /// Feeds a resting cursor long enough for any target to commit.
   fn rest_at(
     cursor: &Point,
@@ -702,6 +1120,26 @@ mod tests {
         config,
       )
       .expect("Update should work.");
+    }
+  }
+
+  /// A point at the given offset from a workspace's left edge, at its
+  /// vertical center.
+  fn from_left(workspace: &Workspace, offset: i32) -> Point {
+    let rect = workspace.to_rect().expect("Workspace has a rect.");
+    Point {
+      x: rect.left + offset,
+      y: rect.center_point().y,
+    }
+  }
+
+  /// A point at the given offset from a workspace's right edge, at its
+  /// vertical center.
+  fn from_right(workspace: &Workspace, offset: i32) -> Point {
+    let rect = workspace.to_rect().expect("Workspace has a rect.");
+    Point {
+      x: rect.right - offset,
+      y: rect.center_point().y,
     }
   }
 
@@ -732,11 +1170,7 @@ mod tests {
     start_drag_preview(&x, &mut state).expect("Start should work.");
 
     // Far left edge of the screen: insert before `a`.
-    let rect = workspace.to_rect().expect("Workspace has a rect.");
-    let left = Point {
-      x: rect.left + 60,
-      y: rect.center_point().y,
-    };
+    let left = from_left(&workspace, 60);
     rest_at(&left, Instant::now(), &mut state, &config);
     assert_eq!(describe(&workspace.clone().into(), &names), "H[x a b]");
 
@@ -760,6 +1194,7 @@ mod tests {
     let (mut state, workspace, [a, x, b]) = three_windows();
     let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
     let before = sizes(&[&a, &x, &b]);
+    let x_center = x.to_rect().expect("Window has a rect.").center_point();
     let t0 = Instant::now();
 
     start_drag_preview(&x, &mut state).expect("Start should work.");
@@ -773,17 +1208,8 @@ mod tests {
     rest_at(&top_of_a, t0, &mut state, &config);
     assert_eq!(describe(&workspace.clone().into(), &names), "H[V[x a] b]");
 
-    // Back between `a` and `b` (the origin slot): exact restore.
-    let origin_point = Point {
-      x: a_rect.right,
-      y: a_rect.center_point().y,
-    };
-    rest_at(
-      &origin_point,
-      t0 + Duration::from_secs(1),
-      &mut state,
-      &config,
-    );
+    // Back on the window's own original rect: exact restore.
+    rest_at(&x_center, t0 + Duration::from_secs(1), &mut state, &config);
     assert_eq!(describe(&workspace.clone().into(), &names), "H[a x b]");
     assert_eq!(sizes(&[&a, &x, &b]), before);
   }
@@ -796,11 +1222,7 @@ mod tests {
 
     start_drag_preview(&x, &mut state).expect("Start should work.");
 
-    let rect = workspace.to_rect().expect("Workspace has a rect.");
-    let right = Point {
-      x: rect.right - 60,
-      y: rect.center_point().y,
-    };
+    let right = from_right(&workspace, 60);
     rest_at(&right, Instant::now(), &mut state, &config);
     assert_eq!(describe(&workspace.clone().into(), &names), "H[a b x]");
 
@@ -811,10 +1233,7 @@ mod tests {
     assert!(state.drag_preview.is_none());
     assert!(x.active_drag().is_none());
     // The dropped window is laid out normally.
-    assert!(state
-      .windows_to_redraw()
-      .iter()
-      .any(|window| window.id() == x.id()));
+    assert!(redraw_ids(&state).contains(&x.id()));
     let total: f32 = workspace
       .tiling_children()
       .map(|child| crate::traits::TilingSizeGetters::tiling_size(&child))
@@ -830,12 +1249,12 @@ mod tests {
 
     start_drag_preview(&x, &mut state).expect("Start should work.");
 
-    let rect = workspace.to_rect().expect("Workspace has a rect.");
-    let left = Point {
-      x: rect.left + 60,
-      y: rect.center_point().y,
-    };
-    rest_at(&left, Instant::now(), &mut state, &config);
+    rest_at(
+      &from_left(&workspace, 60),
+      Instant::now(),
+      &mut state,
+      &config,
+    );
     assert_eq!(describe(&workspace.clone().into(), &names), "H[x a b]");
 
     // Released off screen: no valid target.
@@ -873,12 +1292,12 @@ mod tests {
 
     start_drag_preview(&x, &mut state).expect("Start should work.");
 
-    let rect = workspace.to_rect().expect("Workspace has a rect.");
-    let left = Point {
-      x: rect.left + 60,
-      y: rect.center_point().y,
-    };
-    rest_at(&left, Instant::now(), &mut state, &config);
+    rest_at(
+      &from_left(&workspace, 60),
+      Instant::now(),
+      &mut state,
+      &config,
+    );
     assert_eq!(describe(&workspace.clone().into(), &names), "H[x a b]");
 
     cancel_drag_preview(&mut state).expect("Cancel should work.");
@@ -967,7 +1386,7 @@ mod tests {
   }
 
   #[test]
-  fn changed_tree_recaptures_at_origin() {
+  fn window_opened_in_dragged_workspace_resnapshots_in_place() {
     let config = GapsConfig::default();
     let (mut state, workspace, [a, x, b]) = three_windows();
 
@@ -980,24 +1399,387 @@ mod tests {
     let names =
       [(a.id(), "a"), (x.id(), "x"), (b.id(), "b"), (c.id(), "c")];
 
-    let rect = workspace.to_rect().expect("Workspace has a rect.");
-    let left = Point {
-      x: rect.left + 60,
-      y: rect.center_point().y,
-    };
+    // The stale target is refused, the preview re-snapshots with the
+    // window where it is, and the target then commits from the fresh
+    // snapshot.
+    let left = from_left(&workspace, 60);
     rest_at(&left, Instant::now(), &mut state, &config);
 
-    // The stale target was refused; the window stays at its origin and
-    // the preview continues from a fresh snapshot.
-    assert_eq!(describe(&workspace.clone().into(), &names), "H[a x b c]");
+    assert_eq!(describe(&workspace.clone().into(), &names), "H[x a b c]");
     assert!(state.drag_preview.is_some());
+  }
 
+  /// Finding: the layout reflowed right after drag start while the
+  /// cursor was still on the window's own title bar.
+  #[test]
+  fn title_bar_drag_inside_own_slot_never_reflows() {
+    let config = GapsConfig::default();
+    let a = TilingWindow::mock().tiling_size(1.0 / 3.0).call();
+    let x = TilingWindow::mock().tiling_size(1.0 / 3.0).call();
+    let b = TilingWindow::mock().tiling_size(1.0 / 3.0).call();
+    let (mut state, workspace) = state_with(
+      TilingDirection::Horizontal,
+      vec![a.clone().into(), x.clone().into(), b.clone().into()],
+    );
+    let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
+    let x_rect = x.to_rect().expect("Window has a rect.");
+
+    let mut changed = vec![];
+    for cursor_x in (x_rect.left..x_rect.right).step_by(20) {
+      cancel_drag_preview(&mut state).expect("Cancel should work.");
+      drag(&x);
+      start_drag_preview(&x, &mut state).expect("Start should work.");
+
+      let cursor = Point {
+        x: cursor_x,
+        y: x_rect.top + 15,
+      };
+      rest_at(&cursor, Instant::now(), &mut state, &config);
+
+      let shape = describe(&workspace.clone().into(), &names);
+      if shape != "H[a x b]" {
+        changed.push((cursor_x, shape));
+      }
+    }
+
+    assert_eq!(changed, Vec::<(i32, String)>::new());
+  }
+
+  /// Finding: in `H[x V[a b]]`, taking `x` out flattens and flips the
+  /// workspace, so its slot had no equivalent drop target.
+  #[test]
+  fn two_column_origin_is_recognised() {
+    let config = GapsConfig::default();
+    let (mut state, workspace, [a, x, b]) = two_columns();
+    let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
+    let x_rect = x.to_rect().expect("Window has a rect.");
+
+    start_drag_preview(&x, &mut state).expect("Start should work.");
+
+    let cursor = Point {
+      x: x_rect.center_point().x,
+      y: x_rect.top + 15,
+    };
+    rest_at(&cursor, Instant::now(), &mut state, &config);
+
+    assert_eq!(describe(&workspace.clone().into(), &names), "H[x V[a b]]");
+  }
+
+  /// Finding: in `H[x V[a b]]`, returning to the start never restored
+  /// the origin.
+  #[test]
+  fn two_column_return_to_start_restores() {
+    let config = GapsConfig::default();
+    let (mut state, workspace, [a, x, b]) = two_columns();
+    let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
+    let before = sizes(&[&a, &x, &b]);
+    let x_center = x.to_rect().expect("Window has a rect.").center_point();
+    let a_rect = a.to_rect().expect("Window has a rect.");
+    let t0 = Instant::now();
+
+    start_drag_preview(&x, &mut state).expect("Start should work.");
+
+    // Right edge of `a`: split it, `x` after it.
+    let right_of_a = Point {
+      x: a_rect.right - 40,
+      y: a_rect.center_point().y,
+    };
+    rest_at(&right_of_a, t0, &mut state, &config);
+    assert_ne!(describe(&workspace.clone().into(), &names), "H[x V[a b]]");
+
+    rest_at(&x_center, t0 + Duration::from_secs(1), &mut state, &config);
+    assert_eq!(describe(&workspace.clone().into(), &names), "H[x V[a b]]");
+    assert_eq!(sizes(&[&a, &x, &b]), before);
+  }
+
+  /// Builds one monitor with workspace 1 `[a x]` (displayed, `x`
+  /// focused) and workspace 2 `[c]`.
+  fn two_workspaces(
+  ) -> (WmState, Monitor, Workspace, Workspace, [TilingWindow; 3]) {
+    let state = empty_state();
+    let a = TilingWindow::mock().call();
+    let x = TilingWindow::mock().call();
+    let c = TilingWindow::mock().call();
+
+    let first = Workspace::mock()
+      .tiling_containers(vec![a.clone().into(), x.clone().into()])
+      .call();
+    let second = Workspace::mock()
+      .name("2".to_string())
+      .tiling_containers(vec![c.clone().into()])
+      .call();
+    let monitor = Monitor::mock()
+      .workspaces(vec![first.clone(), second.clone()])
+      .call();
+    attach_monitors(&state, vec![monitor.clone()]);
+    set_focused_descendant(&x.clone().into(), None);
+
+    drag(&x);
+    (state, monitor, first, second, [a, x, c])
+  }
+
+  /// Finding: cancel restored the monitor's focus order, undoing a
+  /// workspace switch made mid-drag.
+  #[test]
+  fn cancel_after_workspace_switch_keeps_displayed_workspace() {
+    let (mut state, monitor, first, second, [a, x, c]) = two_workspaces();
+    let names = [(a.id(), "a"), (x.id(), "x"), (c.id(), "c")];
+
+    start_drag_preview(&x, &mut state).expect("Start should work.");
+
+    // Workspace switch mid-drag.
+    set_focused_descendant(&c.clone().into(), None);
+    cancel_drag_preview(&mut state).expect("Cancel should work.");
+
+    assert_eq!(
+      monitor
+        .displayed_workspace()
+        .map(|workspace| workspace.id()),
+      Some(second.id())
+    );
+    assert_eq!(describe(&first.clone().into(), &names), "H[a x]");
+    // The window is laid out (i.e. hidden with its workspace).
+    assert!(redraw_ids(&state).contains(&x.id()));
+  }
+
+  /// Finding: after a workspace switch mid-drag, targets were still
+  /// computed against the hidden workspace, so the window could be
+  /// dropped into it and disappear.
+  #[test]
+  fn workspace_switch_mid_drag_targets_displayed_workspace() {
+    let config = GapsConfig::default();
+    let (mut state, monitor, first, second, [a, x, c]) = two_workspaces();
+    let names = [(a.id(), "a"), (x.id(), "x"), (c.id(), "c")];
+
+    start_drag_preview(&x, &mut state).expect("Start should work.");
+    set_focused_descendant(&c.clone().into(), None);
+
+    let left = from_left(&second, 60);
+    rest_at(&left, Instant::now(), &mut state, &config);
+    assert_eq!(describe(&second.clone().into(), &names), "H[x c]");
+    assert_eq!(describe(&first.clone().into(), &names), "H[a]");
+
+    finish_drag_preview(Some(&left), &mut state, &config)
+      .expect("Finish should work.");
+
+    assert_eq!(
+      x.workspace().map(|workspace| workspace.id()),
+      Some(second.id())
+    );
+    assert_eq!(
+      monitor
+        .displayed_workspace()
+        .map(|workspace| workspace.id()),
+      Some(second.id())
+    );
+  }
+
+  /// Finding: a tiling window opening on another monitor mid-drag made
+  /// the dragged window snap back to its origin and forward again.
+  #[test]
+  fn window_opened_on_other_monitor_doesnt_snap_back() {
+    let config = GapsConfig::default();
+    let a = TilingWindow::mock().tiling_size(0.5).call();
+    let x = TilingWindow::mock().tiling_size(0.3).call();
+    let b = TilingWindow::mock().tiling_size(0.2).call();
+    let other = TilingWindow::mock().call();
+    let (mut state, left_workspace, right_workspace) = two_monitor_state(
+      vec![a.clone().into(), x.clone().into(), b.clone().into()],
+      vec![other.into()],
+    );
+    drag(&x);
+    let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
+
+    start_drag_preview(&x, &mut state).expect("Start should work.");
     rest_at(
-      &left,
-      Instant::now() + Duration::from_secs(1),
+      &from_left(&left_workspace, 60),
+      Instant::now(),
       &mut state,
       &config,
     );
-    assert_eq!(describe(&workspace.clone().into(), &names), "H[x a b c]");
+    assert_eq!(
+      describe(&left_workspace.clone().into(), &names),
+      "H[x a b]"
+    );
+
+    let opened = TilingWindow::mock().call();
+    attach_container(
+      &opened.into(),
+      &right_workspace.clone().into(),
+      None,
+    )
+    .expect("Attach should work.");
+
+    // Clear of the hysteresis margin of the edge shared with the other
+    // monitor.
+    let right = from_right(&left_workspace, 200);
+    let t0 = Instant::now() + Duration::from_secs(1);
+    let shapes = (0..=300u64)
+      .step_by(10)
+      .map(|ms| {
+        update_drag_preview(
+          &right,
+          t0 + Duration::from_millis(ms),
+          &mut state,
+          &config,
+        )
+        .expect("Update should work.");
+
+        describe(&left_workspace.clone().into(), &names)
+      })
+      .collect::<Vec<_>>();
+
+    assert!(
+      shapes.iter().all(|shape| shape != "H[a x b]"),
+      "snapped back to the origin: {shapes:?}"
+    );
+    assert_eq!(shapes.last().map(String::as_str), Some("H[a b x]"));
+  }
+
+  /// Finding: the preview reset the sizes of every displayed workspace
+  /// to its snapshot, including ones it never touched.
+  #[test]
+  fn untouched_workspace_sizes_are_kept() {
+    let config = GapsConfig::default();
+    let a = TilingWindow::mock().tiling_size(0.5).call();
+    let x = TilingWindow::mock().tiling_size(0.3).call();
+    let b = TilingWindow::mock().tiling_size(0.2).call();
+    let first = TilingWindow::mock().tiling_size(0.5).call();
+    let second = TilingWindow::mock().tiling_size(0.5).call();
+    let (mut state, left_workspace, _) = two_monitor_state(
+      vec![a.into(), x.clone().into(), b.into()],
+      vec![first.clone().into(), second.clone().into()],
+    );
+    drag(&x);
+
+    start_drag_preview(&x, &mut state).expect("Start should work.");
+
+    // The other monitor's windows are resized mid-drag.
+    first.set_tiling_size(0.7);
+    second.set_tiling_size(0.3);
+
+    rest_at(
+      &from_left(&left_workspace, 60),
+      Instant::now(),
+      &mut state,
+      &config,
+    );
+
+    assert_eq!(sizes(&[&first, &second]), vec![0.7, 0.3]);
+  }
+
+  /// Finding: a floating window opened in the origin workspace mid-drag
+  /// made the origin impossible to restore.
+  #[test]
+  fn cancel_restores_after_floating_window_opened() {
+    let config = GapsConfig::default();
+    let (mut state, workspace, [a, x, b]) = three_windows();
+    let floating = NonTilingWindow::mock().call();
+    let names = [
+      (a.id(), "a"),
+      (x.id(), "x"),
+      (b.id(), "b"),
+      (floating.id(), "f"),
+    ];
+
+    start_drag_preview(&x, &mut state).expect("Start should work.");
+    rest_at(
+      &from_left(&workspace, 60),
+      Instant::now(),
+      &mut state,
+      &config,
+    );
+
+    attach_container(
+      &floating.clone().into(),
+      &workspace.clone().into(),
+      None,
+    )
+    .expect("Attach should work.");
+    assert_eq!(describe(&workspace.clone().into(), &names), "H[x a b f]");
+
+    cancel_drag_preview(&mut state).expect("Cancel should work.");
+
+    assert_eq!(describe(&workspace.clone().into(), &names), "H[a x b f]");
+  }
+
+  /// Finding: a preview outlived its drag and could be reused (and kept
+  /// the window out of redraws).
+  #[test]
+  fn stale_preview_is_never_used() {
+    let config = GapsConfig::default();
+    let (mut state, workspace, [a, x, b]) = three_windows();
+    let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
+
+    start_drag_preview(&x, &mut state).expect("Start should work.");
+    rest_at(
+      &from_left(&workspace, 60),
+      Instant::now(),
+      &mut state,
+      &config,
+    );
+
+    // The drag ends without the preview being finished.
+    x.set_active_drag(None);
+
+    assert_eq!(state.drag_preview_window_id(), None);
+    assert_eq!(state.drag_preview_deadline(), None);
+    assert!(redraw_ids(&state).contains(&x.id()));
+
+    clear_invalid_drag_preview(&mut state);
+
+    assert!(state.drag_preview.is_none());
+    assert_eq!(describe(&workspace.clone().into(), &names), "H[a x b]");
+  }
+
+  #[test]
+  fn discard_restores_origin_and_keeps_drag() {
+    let config = GapsConfig::default();
+    let (mut state, workspace, [a, x, b]) = three_windows();
+    let names = [(a.id(), "a"), (x.id(), "x"), (b.id(), "b")];
+
+    start_drag_preview(&x, &mut state).expect("Start should work.");
+    rest_at(
+      &from_left(&workspace, 60),
+      Instant::now(),
+      &mut state,
+      &config,
+    );
+
+    discard_drag_preview(&mut state).expect("Discard should work.");
+
+    assert!(state.drag_preview.is_none());
+    assert_eq!(describe(&workspace.clone().into(), &names), "H[a x b]");
+    assert!(x.active_drag().is_some());
+  }
+
+  /// Finding: a cursor error on the dwell tick left the deadline in the
+  /// past, so the main loop spun.
+  #[test]
+  fn cursor_error_on_tick_clears_deadline() {
+    let config = GapsConfig::default();
+    let (mut state, workspace, [_a, x, _b]) = three_windows();
+    let t0 = Instant::now();
+
+    start_drag_preview(&x, &mut state).expect("Start should work.");
+    update_drag_preview(
+      &from_left(&workspace, 60),
+      t0,
+      &mut state,
+      &config,
+    )
+    .expect("Update should work.");
+    assert!(state.drag_preview_deadline().is_some());
+
+    let result = tick_drag_preview(
+      Err(anyhow::anyhow!("No cursor.")),
+      t0 + Duration::from_millis(100),
+      &mut state,
+      &config,
+    );
+
+    assert!(result.is_err());
+    assert_eq!(state.drag_preview_deadline(), None);
+    assert!(state.drag_preview.is_some());
   }
 }

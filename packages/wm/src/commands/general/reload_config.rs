@@ -12,6 +12,7 @@ use crate::{
     scratchpad::update_scratchpads_on_reload, window::run_window_rules,
     workspace::sort_workspaces,
   },
+  drag_preview::discard_drag_preview,
   traits::{CommonGetters, TilingSizeGetters, WindowGetters},
   user_config::UserConfig,
   wm::WindowManager,
@@ -32,6 +33,11 @@ pub fn reload_config(
   config.reload()?;
 
   update_scratchpads_on_reload(state, config);
+
+  // A drag in progress continues without preview once it's turned off.
+  if !config.value.general.drag_preview {
+    discard_drag_preview(state)?;
+  }
 
   // Re-run window rules on all active windows.
   for window in state.windows() {
