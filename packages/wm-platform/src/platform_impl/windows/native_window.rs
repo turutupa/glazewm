@@ -15,8 +15,8 @@ use windows::{
         DWMWCP_ROUNDSMALL,
       },
       Gdi::{
-        RedrawWindow, HRGN, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
-        RDW_INVALIDATE,
+        ClientToScreen, RedrawWindow, HRGN, RDW_ALLCHILDREN, RDW_ERASE,
+        RDW_FRAME, RDW_INVALIDATE,
       },
     },
     System::Threading::{
@@ -28,21 +28,22 @@ use windows::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
       },
       WindowsAndMessaging::{
-        EnumWindows, GetAncestor, GetClassNameW, GetDesktopWindow,
-        GetForegroundWindow, GetLayeredWindowAttributes, GetShellWindow,
-        GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        IsZoomed, SendNotifyMessageW, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPlacement,
-        SetWindowPos, ShowWindowAsync, WindowFromPoint, GA_ROOT,
-        GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOP,
-        HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-        LWA_COLORKEY, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-        SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOWNA, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
+        EnumWindows, GetAncestor, GetClassNameW, GetClientRect,
+        GetDesktopWindow, GetForegroundWindow, GetLayeredWindowAttributes,
+        GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, IsZoomed, SendNotifyMessageW,
+        SetForegroundWindow, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+        ShowWindowAsync, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
+        GW_OWNER, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
+        SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA,
+        WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+        WPF_ASYNCWINDOWPLACEMENT, WS_DLGFRAME, WS_EX_LAYERED,
         WS_THICKFRAME,
       },
     },
@@ -366,6 +367,33 @@ impl NativeWindow {
       LengthValue::from_px(frame_pos.top - border_pos.top),
       LengthValue::from_px(border_pos.right - frame_pos.right),
       LengthValue::from_px(border_pos.bottom - frame_pos.bottom),
+    ))
+  }
+
+  /// Implements [`NativeWindowWindowsExt::frame_borders`].
+  pub(crate) fn frame_borders(&self) -> crate::Result<RectDelta> {
+    let frame_pos = self.frame()?;
+
+    let mut client_rect = RECT::default();
+    // SAFETY: `client_rect` is a valid, writable `RECT` for the call.
+    unsafe { GetClientRect(self.hwnd(), &raw mut client_rect) }?;
+
+    // The client rect is relative to the window's client area, so its
+    // top-left corner is converted to screen coordinates.
+    let mut client_origin = POINT { x: 0, y: 0 };
+    // SAFETY: `client_origin` is a valid, writable `POINT` for the call.
+    unsafe { ClientToScreen(self.hwnd(), &raw mut client_origin) }.ok()?;
+
+    let client_left = client_origin.x;
+    let client_top = client_origin.y;
+    let client_right = client_left + client_rect.right;
+    let client_bottom = client_top + client_rect.bottom;
+
+    Ok(RectDelta::new(
+      LengthValue::from_px((client_left - frame_pos.left).max(0)),
+      LengthValue::from_px((client_top - frame_pos.top).max(0)),
+      LengthValue::from_px((frame_pos.right - client_right).max(0)),
+      LengthValue::from_px((frame_pos.bottom - client_bottom).max(0)),
     ))
   }
 

@@ -178,6 +178,15 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn shadow_borders(&self) -> crate::Result<RectDelta>;
 
+  /// Gets the delta between the window's frame and its client area. This
+  /// is the visible part of the window's non-client area (e.g. its title
+  /// bar and resize borders).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn frame_borders(&self) -> crate::Result<RectDelta>;
+
   /// Whether the window has an owner window.
   ///
   /// # Platform-specific
@@ -373,6 +382,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn shadow_borders(&self) -> crate::Result<RectDelta> {
     self.inner.shadow_borders()
+  }
+
+  fn frame_borders(&self) -> crate::Result<RectDelta> {
+    self.inner.frame_borders()
   }
 
   fn has_owner_window(&self) -> bool {
