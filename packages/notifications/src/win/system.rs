@@ -16,6 +16,10 @@ use windows::{
   Win32::{
     Foundation::{CloseHandle, HWND},
     System::{
+      Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        COINIT_DISABLE_OLE1DDE,
+      },
       Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
         PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -93,6 +97,32 @@ fn is_dark(color: Color) -> bool {
 /// Formats a colour as `#rrggbb`.
 fn hex(color: Color) -> String {
   format!("#{:02x}{:02x}{:02x}", color.R, color.G, color.B)
+}
+
+/// Runs `task` on a new thread with COM initialized for the shell (as
+/// `ShellExecuteW` requires).
+pub fn run_off_ui_thread(task: impl FnOnce() + Send + 'static) {
+  let spawned = thread::Builder::new()
+    .name("shell-open".to_string())
+    .spawn(move || {
+      // SAFETY: Initializes COM on this new thread and uninitializes it
+      // before the thread ends.
+      let init = unsafe {
+        CoInitializeEx(
+          None,
+          COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+      };
+      task();
+      if init.is_ok() {
+        // SAFETY: Balances the successful `CoInitializeEx` above.
+        unsafe { CoUninitialize() };
+      }
+    });
+
+  if let Err(err) = spawned {
+    tracing::warn!("Cannot start thread: {err}");
+  }
 }
 
 /// Opens a URI through protocol activation.

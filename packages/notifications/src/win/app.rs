@@ -78,8 +78,19 @@ enum Feed {
   Demo,
 }
 
+/// Opens (truncating) the log file, next to the `WebView2` profile.
+pub fn open_log_file() -> anyhow::Result<std::fs::File> {
+  let dir = webview_data_dir()?
+    .parent()
+    .context("No log folder.")?
+    .to_path_buf();
+  std::fs::create_dir_all(&dir)?;
+  Ok(std::fs::File::create(dir.join("notifications.log"))?)
+}
+
 /// Runs the viewer until its window is closed.
 pub fn run(args: &Args) -> anyhow::Result<()> {
+  tracing::info!("Starting (demo: {}).", args.demo);
   let dir = app_dir()?;
   let settings_path = dir.join("settings.toml");
   let user_themes = load_user_themes(&dir.join("themes"));
@@ -102,10 +113,14 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
     .build(&event_loop)
     .context("Cannot create window.")?;
 
+  tracing::info!("Window created.");
+
   let mut web_context = WebContext::new(Some(webview_data_dir()?));
   let webview = build_webview(&window, &mut web_context, proxy.clone())?;
+  tracing::info!("WebView created.");
 
   let colors = color_watcher(&proxy);
+  tracing::info!("Colour watcher started.");
   if let Some(watcher) = &colors {
     match watcher.current() {
       Ok(current) => panel.set_system_colors(current),
@@ -125,12 +140,30 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
   };
 
   let mut focused = false;
+  tracing::info!("Event loop starting.");
 
   event_loop.run(move |event, _, control_flow| {
     *control_flow = ControlFlow::Wait;
 
     // Keep these alive for the life of the loop.
     let _ = (&web_context, &colors);
+
+    match &event {
+      Event::UserEvent(UserEvent::Listener(ListenerEvent::Snapshot(
+        list,
+      ))) => {
+        tracing::info!("Event: snapshot of {} notifications.", list.len());
+      }
+      Event::UserEvent(UserEvent::Page(message)) => {
+        tracing::info!("Event: page {message:?}.");
+      }
+      Event::UserEvent(other) => tracing::info!("Event: {other:?}."),
+      Event::WindowEvent {
+        event: WindowEvent::Focused(now),
+        ..
+      } => tracing::info!("Event: focused {now}."),
+      _ => {}
+    }
 
     match event {
       Event::WindowEvent { event, .. } => match event {
@@ -179,18 +212,24 @@ fn perform(
   feed: &Feed,
   proxy: &EventLoopProxy<UserEvent>,
 ) {
+  tracing::info!("Action: {action:?}.");
   match action {
     Action::Render => render(webview, panel),
-    Action::Open { uri, aumid } => {
+    // `ShellExecuteW` can block (it may wait on the target app), so it
+    // runs off the UI thread.
+    Action::Open { uri, aumid } => system::run_off_ui_thread(move || {
       let result = match &uri {
         Some(uri) => system::open_uri(uri),
         None => system::activate_app(&aumid),
       };
 
-      if let Err(err) = result {
-        tracing::warn!("Cannot open notification's app: {err:#}");
+      match result {
+        Ok(()) => tracing::info!("Opened app."),
+        Err(err) => {
+          tracing::warn!("Cannot open notification's app: {err:#}")
+        }
       }
-    }
+    }),
     Action::Dismiss(ids) => match feed {
       Feed::Live(sender) => {
         let _ = sender.send(Command::Dismiss(ids));

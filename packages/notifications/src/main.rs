@@ -35,14 +35,25 @@ pub struct Args {
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-  tracing_subscriber::fmt()
-    .with_env_filter(
-      tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-    )
-    .init();
+  let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-  win::app::run(&Args::parse())
+  // The exe has no console, so log to a file. Only the app's own steps
+  // are logged, never notification text.
+  match win::app::open_log_file() {
+    Ok(file) => tracing_subscriber::fmt()
+      .with_env_filter(filter)
+      .with_ansi(false)
+      .with_writer(std::sync::Mutex::new(file))
+      .init(),
+    Err(_) => tracing_subscriber::fmt().with_env_filter(filter).init(),
+  }
+
+  let result = win::app::run(&Args::parse());
+  if let Err(err) = &result {
+    tracing::error!("Exiting: {err:#}");
+  }
+  result
 }
 
 #[cfg(not(windows))]
