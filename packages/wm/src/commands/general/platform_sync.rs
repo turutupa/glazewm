@@ -956,8 +956,11 @@ fn reposition_window(
 /// that the visible part of its non-client area is moved off the monitor,
 /// like it is for a maximized window.
 ///
-/// The sides and bottom are moved off entirely. The top is moved off only
-/// up to the width of the side borders, so that a title bar stays visible.
+/// The sides and bottom are moved off entirely. At the top, a border as
+/// wide as the side borders is moved off, so that a title bar stays
+/// visible. This also covers apps that draw their own frame (e.g.
+/// Chromium-based apps), whose top border is part of their client area
+/// while not maximized.
 #[cfg(target_os = "windows")]
 fn zoom_frame_delta(window: &WindowContainer) -> RectDelta {
   let frame_borders = window.native_properties().frame_borders;
@@ -967,7 +970,7 @@ fn zoom_frame_delta(window: &WindowContainer) -> RectDelta {
 
   RectDelta::new(
     frame_borders.left.clone(),
-    LengthValue::from_px(px(&frame_borders.top).min(side_border)),
+    LengthValue::from_px(side_border),
     frame_borders.right.clone(),
     frame_borders.bottom.clone(),
   )
@@ -1849,8 +1852,8 @@ mod tests {
   };
 
   /// A zoomed window's side and bottom frame borders go off the monitor,
-  /// while only a resize border's worth of its top does, so that a title
-  /// bar stays visible.
+  /// while at the top only a side border's worth does, so that a title bar
+  /// stays visible.
   #[test]
   fn zoom_frame_delta_hides_frame_edges_but_keeps_title_bar() {
     use wm_platform::{LengthValue, RectDelta};
@@ -1879,11 +1882,12 @@ mod tests {
       });
     };
 
-    // Custom title bar inside the client area: thin edges only.
+    // Custom title bar inside the client area, whose top border the app
+    // draws itself: the top goes off as much as the sides.
     set_frame_borders(2, 0, 2, 2);
     assert_eq!(
       px(&zoom_frame_delta(&window.clone().into())),
-      (2, 0, 2, 2)
+      (2, 2, 2, 2)
     );
 
     // Standard title bar: only the top resize border goes off.
