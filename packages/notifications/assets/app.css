@@ -2,7 +2,7 @@
    defaults (Windows dark); a theme overrides them. */
 :root,[data-theme="win-dark"]{--win:#1f1f23;--side:#1b1b1f;--surf:#26262b;--surf2:#2d2d33;--tx:#e8e6e3;--mu:#a19e99;--ac:var(--sys-ac,#8fb3d9);--acbg:color-mix(in srgb,var(--ac) 16%,transparent);--tiletx:#26262b;--sb:#3a3a41;--sbh:#4a4a52;--p1:#c9d7e8;--p2:#e4cfd8;--p3:#d3e2cf;--p4:#eadcc4;--p5:#d8d0ea}
 [data-theme="win-light"]{--win:#faf9f7;--side:#f2f0ec;--surf:#ecebe7;--surf2:#e3e1dc;--tx:#2b2a28;--mu:#77736d;--ac:var(--sys-ac,#2f6fb8);--acbg:color-mix(in srgb,var(--ac) 12%,transparent);--tiletx:#2b2a28;--sb:#d3d0ca;--sbh:#bdb9b2}
-[data-theme="gruvbox"]{--win:#282828;--side:#252525;--surf:#32302f;--surf2:#3c3836;--tx:#ebdbb2;--mu:#a89984;--ac:#d8a657;--acbg:rgba(216,166,87,.16);--tiletx:#282828;--sb:#504945;--sbh:#665c54}
+[data-theme="gruvbox"]{--win:#282828;--side:#252525;--surf:#32302f;--surf2:#3c3836;--tx:#ebdbb2;--mu:#a89984;--ac:#d8a657;--acbg:rgba(216,166,87,.16);--tiletx:#282828;--sb:#504945;--sbh:#665c54;--card:#3c3836}
 [data-theme="mocha"]{--win:#1e1e2e;--side:#181825;--surf:#313244;--surf2:#45475a;--tx:#cdd6f4;--mu:#a6adc8;--ac:#cba6f7;--acbg:rgba(203,166,247,.16);--tiletx:#1e1e2e;--sb:#45475a;--sbh:#585b70}
 [data-theme="nord"]{--win:#2e3440;--side:#2b303b;--surf:#3b4252;--surf2:#434c5e;--tx:#eceff4;--mu:#a3abba;--ac:#88c0d0;--acbg:rgba(136,192,208,.16);--tiletx:#2e3440;--sb:#4c566a;--sbh:#5d6880}
 [data-theme="tokyo"]{--win:#1a1b26;--side:#16161e;--surf:#24283b;--surf2:#2f3549;--tx:#c0caf5;--mu:#9aa5ce;--ac:#7aa2f7;--acbg:rgba(122,162,247,.16);--tiletx:#1a1b26;--sb:#2f3549;--sbh:#414868}
@@ -64,16 +64,23 @@ main{flex:1;min-height:0;display:flex}
 .sub{font-size:12px;color:var(--mu);margin:6px 10px 2px;opacity:.8;text-transform:uppercase;letter-spacing:.04em}
 
 /* One card per app section, a step lighter than the list behind it.
-   `--card` can be set by a theme; by default it sits between `--side`
-   and `--surf`. */
-.appcard{background:var(--card,color-mix(in srgb,var(--surf) 55%,var(--side)));border-radius:14px;padding:4px 4px 6px;margin:0 0 10px}
+   `--card` can be set by a theme; by default it is `--surf`, with a
+   faint border so it stands out on any background. */
+.appcard{background:var(--card,var(--surf));border:1px solid color-mix(in srgb,var(--tx) 7%,transparent);box-shadow:0 1px 3px rgba(0,0,0,.18);border-radius:14px;padding:4px 4px 6px;margin:0 0 12px}
 .appcard .sec{margin:6px 8px 4px}
 .appcard .sec.app{color:var(--tx);font-size:14px;font-weight:600}
-.appcard .row:hover{background:var(--surf2)}
+.appcard .row:hover,.appcard .acc .ah:hover{background:color-mix(in srgb,var(--tx) 7%,transparent)}
 .appcard .row{min-height:52px}
 .appcard .acc{background:transparent;margin-bottom:2px}
-.low-card{background:transparent}
+.low-card{background:transparent;border-color:transparent;box-shadow:none}
 .low-card .sec{color:var(--mu)}
+.clr{background:transparent;border:0;color:var(--mu);cursor:pointer;font-size:12px;padding:0 6px;border-radius:6px;opacity:0}
+.sec.app:hover .clr{opacity:.8}
+.clr:hover{color:var(--tx)}
+.acc .it.pv2{color:var(--mu);font-size:13px;padding-top:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:normal}
+.col .more{font-size:12px;color:var(--mu);padding:0 4px}
+#expand{display:none}
+body[data-layout="accordion"] #expand,body[data-layout="columns"] #expand{display:inline-block}
 .row{display:flex;align-items:center;gap:12px;min-height:58px;padding:0 10px;border-radius:12px;cursor:pointer}
 .row:hover{background:var(--surf)}
 .row.sel{background:var(--acbg)}

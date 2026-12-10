@@ -14,6 +14,15 @@ pub enum PageMessage {
   Open {
     /// Notification ID.
     id: u32,
+    /// Notifications dealt with by opening it (its conversation), to
+    /// dismiss when "clear on open" is on.
+    #[serde(default)]
+    clear: Vec<u32>,
+  },
+  /// Expand every conversation, or show previews.
+  SetExpand {
+    /// Whether to expand all.
+    expand: bool,
   },
   /// Dismiss notifications.
   Dismiss {
@@ -77,6 +86,8 @@ pub struct PageState<'a> {
   pub groups: &'a [GroupView],
   /// Current view.
   pub view: ViewMode,
+  /// Whether every conversation is shown expanded.
+  pub expand_all: bool,
   /// Current theme ID.
   pub theme: &'a str,
   /// Themes for the picker.
@@ -128,6 +139,7 @@ mod tests {
     let state = PageState {
       groups: &[],
       view: ViewMode::Grouped,
+      expand_all: false,
       theme: "nord",
       themes: &[],
       user_css: None,

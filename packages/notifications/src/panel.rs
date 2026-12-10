@@ -119,26 +119,33 @@ impl Panel {
   pub fn handle(&mut self, message: PageMessage) -> Vec<Action> {
     match message {
       PageMessage::Ready => vec![Action::Render],
-      PageMessage::Open { id } => {
+      PageMessage::Open { id, clear } => {
         let Some(notification) =
           self.notifications.iter().find(|n| n.id == id)
         else {
           return Vec::new();
         };
 
-        vec![
-          Action::Open {
-            uri: notification.launch.as_deref().and_then(launch_uri),
-            aumid: notification.aumid.clone(),
-          },
-          Action::Hide,
-        ]
+        let mut actions = vec![Action::Open {
+          uri: notification.launch.as_deref().and_then(launch_uri),
+          aumid: notification.aumid.clone(),
+        }];
+
+        if self.settings.clear_on_open {
+          let known = self.known_ids(clear.into_iter().chain([id]));
+          actions.push(Action::Dismiss(known));
+        }
+
+        actions.push(Action::Hide);
+        actions
+      }
+      PageMessage::SetExpand { expand } => {
+        self.settings.expand_all = expand;
+        self.save();
+        vec![Action::Render]
       }
       PageMessage::Dismiss { ids } => {
-        let known: Vec<u32> = ids
-          .into_iter()
-          .filter(|id| self.notifications.iter().any(|n| n.id == *id))
-          .collect();
+        let known = self.known_ids(ids);
 
         if known.is_empty() {
           return Vec::new();
@@ -187,6 +194,7 @@ impl Panel {
     PageState {
       groups: &self.groups,
       view: self.settings.view,
+      expand_all: self.settings.expand_all,
       theme: &self.settings.theme,
       themes: &self.themes,
       user_css,
@@ -194,6 +202,19 @@ impl Panel {
       status: &self.status,
     }
     .to_script()
+  }
+
+  /// Keeps the IDs of current notifications, without duplicates.
+  fn known_ids(&self, ids: impl IntoIterator<Item = u32>) -> Vec<u32> {
+    let mut known: Vec<u32> = Vec::new();
+    for id in ids {
+      if !known.contains(&id)
+        && self.notifications.iter().any(|n| n.id == id)
+      {
+        known.push(id);
+      }
+    }
+    known
   }
 
   /// Rebuilds the groups after notifications or badges change.
@@ -233,21 +254,60 @@ mod tests {
   #[test]
   fn open_uses_launch_uri_then_hides() {
     let mut panel = panel();
-    let actions = panel.handle(PageMessage::Open { id: 1 });
+    let actions = panel.handle(PageMessage::Open {
+      id: 1,
+      clear: vec![2, 999],
+    });
     match &actions[..] {
-      [Action::Open { uri: Some(uri), .. }, Action::Hide] => {
+      [Action::Open { uri: Some(uri), .. }, Action::Dismiss(ids), Action::Hide] =>
+      {
+        assert_eq!(ids, &[2, 1]);
         assert_eq!(uri.scheme(), "slack");
       }
       other => panic!("unexpected {other:?}"),
     }
 
-    let actions = panel.handle(PageMessage::Open { id: 7 });
+    let actions = panel.handle(PageMessage::Open {
+      id: 7,
+      clear: Vec::new(),
+    });
     assert!(matches!(
       &actions[..],
-      [Action::Open { uri: None, aumid }, Action::Hide] if aumid.contains("OUTLOOK")
+      [Action::Open { uri: None, aumid }, Action::Dismiss(_), Action::Hide] if aumid.contains("OUTLOOK")
     ));
 
-    assert_eq!(panel.handle(PageMessage::Open { id: 999 }), []);
+    assert_eq!(
+      panel.handle(PageMessage::Open {
+        id: 999,
+        clear: Vec::new()
+      }),
+      []
+    );
+  }
+
+  #[test]
+  fn open_keeps_notifications_when_clear_on_open_is_off() {
+    let settings = Settings {
+      clear_on_open: false,
+      ..Settings::default()
+    };
+    let mut panel = Panel::new(settings, None, Vec::new(), None);
+    panel.set_notifications(crate::demo::notifications(100_000_000));
+
+    let actions = panel.handle(PageMessage::Open {
+      id: 1,
+      clear: vec![2],
+    });
+    assert!(!actions.iter().any(|a| matches!(a, Action::Dismiss(_))));
+  }
+
+  #[test]
+  fn expand_all_is_saved_and_rendered() {
+    let mut panel = panel();
+    panel.handle(PageMessage::SetExpand { expand: true });
+    assert!(panel.settings().expand_all);
+    let script = panel.render_script().expect("script");
+    assert!(script.contains("\"expandAll\":true"));
   }
 
   #[test]

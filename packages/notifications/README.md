@@ -13,6 +13,11 @@ app:
 - **Low priority** (Defender, Dell updates, `Windows.SystemToast.*`): one
   collapsed section at the bottom.
 
+Opening a notification in its app (Enter) dismisses that conversation's
+notifications (`clear_on_open = false` in `settings.toml` turns this off);
+"Clear all" on an app's header dismisses all of its notifications.
+Slack `:shortcode:` emoji are shown as emoji.
+
 Sections are sorted newest first. Pin one to the top (`p`, or the pin on
 its header) or drag headers to reorder; the order is saved.
 
@@ -28,6 +33,7 @@ narrow, columns when wide and short.
 | `/` | Search |
 | `t` | Grouped / timeline |
 | `p` | Pin / unpin the selected app's section |
+| `e` | Expand all conversations / back to previews (narrow and short layouts; remembered) |
 | `Esc` | Hide (runs `toggle-scratchpad --name notifications` with the running GlazeWM's own CLI; minimizes itself if that fails or takes over 3 s) |
 
 Badges count notifications that arrived since the panel was last shown
@@ -81,7 +87,7 @@ Every colour, scrollbars included, comes from CSS custom properties:
 | `--win` | Window background |
 | `--side` | Sidebar, accordion and column background |
 | `--surf`, `--surf2` | Cards, inputs, hover |
-| `--card` | App section cards (default: between `--side` and `--surf`) |
+| `--card` | App section cards (default: `--surf`) |
 | `--tx`, `--mu` | Text, muted text |
 | `--ac`, `--acbg` | Accent, selection background |
 | `--tiletx` | Text on app tiles and avatars |

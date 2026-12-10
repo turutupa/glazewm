@@ -33,6 +33,11 @@ pub struct Settings {
   /// App sections in the order the user dragged them into, top first.
   /// Sections not listed follow, newest first.
   pub order: Vec<String>,
+  /// Whether every conversation is shown expanded instead of as a
+  /// one-line preview (narrow and short layouts).
+  pub expand_all: bool,
+  /// Whether opening notifications in their app dismisses them.
+  pub clear_on_open: bool,
 }
 
 impl Default for Settings {
@@ -42,6 +47,8 @@ impl Default for Settings {
       view: ViewMode::Grouped,
       pinned: Vec::new(),
       order: Vec::new(),
+      expand_all: false,
+      clear_on_open: true,
     }
   }
 }
@@ -133,6 +140,8 @@ mod tests {
       view: ViewMode::Timeline,
       pinned: vec!["outlook".to_string()],
       order: vec!["slack".to_string()],
+      expand_all: true,
+      clear_on_open: false,
     };
     let text = toml::to_string(&settings).expect("encode");
     assert_eq!(Settings::from_toml(&text).expect("decode"), settings);

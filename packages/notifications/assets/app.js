@@ -27,6 +27,31 @@
     });
   }
 
+  // Common Slack-style `:shortcode:` emoji. Unknown codes stay as text.
+  var EMOJI = {
+    "+1": "👍", "thumbsup": "👍", "-1": "👎", "thumbsdown": "👎", "smile": "😄", "smiley": "😃",
+    "grinning": "😀", "laughing": "😆", "joy": "😂", "rolling_on_the_floor_laughing": "🤣", "rofl": "🤣",
+    "slightly_smiling_face": "🙂", "upside_down_face": "🙃", "wink": "😉", "blush": "😊", "heart_eyes": "😍",
+    "thinking_face": "🤔", "thinking": "🤔", "neutral_face": "😐", "expressionless": "😑", "sweat_smile": "😅",
+    "sob": "😭", "cry": "😢", "scream": "😱", "sunglasses": "😎", "nerd_face": "🤓", "face_palm": "🤦",
+    "facepalm": "🤦", "shrug": "🤷", "pray": "🙏", "clap": "👏", "raised_hands": "🙌", "wave": "👋",
+    "ok_hand": "👌", "muscle": "💪", "eyes": "👀", "point_up": "☝️", "point_right": "👉", "heart": "❤️",
+    "fire": "🔥", "tada": "🎉", "rocket": "🚀", "star": "⭐", "sparkles": "✨", "100": "💯", "boom": "💥",
+    "white_check_mark": "✅", "heavy_check_mark": "✔️", "x": "❌", "warning": "⚠️", "bell": "🔔",
+    "question": "❓", "exclamation": "❗", "bulb": "💡", "memo": "📝", "calendar": "📅", "coffee": "☕",
+    "beers": "🍻", "pizza": "🍕", "party_popper": "🎉", "partying_face": "🥳", "skull": "💀", "see_no_evil": "🙈",
+    "hugging_face": "🤗", "melting_face": "🫠", "saluting_face": "🫡", "handshake": "🤝", "zap": "⚡",
+    "bug": "🐛", "hourglass": "⌛", "lock": "🔒", "link": "🔗", "pushpin": "📌", "speech_balloon": "💬"
+  };
+
+  /** Escapes message text and turns known `:shortcode:` emoji into
+   *  emoji. */
+  function rich(s) {
+    return esc(s).replace(/:([a-z0-9_+-]{1,40}):/g, function (m, code) {
+      return Object.prototype.hasOwnProperty.call(EMOJI, code) ? EMOJI[code] : m;
+    });
+  }
+
   /** Stable small hash for picking a colour. */
   function hash(s) {
     var h = 0;
@@ -131,6 +156,22 @@
     return out;
   }
 
+  /** Expands every conversation, or goes back to previews (saved). */
+  function setExpand(expand) {
+    state.expandAll = expand;
+    draw();
+    post({ type: "setExpand", expand: expand });
+  }
+
+  /** Dismisses every notification of an app section. */
+  function clearSection(section) {
+    var ids = [];
+    state.groups.forEach(function (g) {
+      if (g.section === section) { g.items.forEach(function (it) { ids.push(it.id); }); }
+    });
+    if (ids.length) { post({ type: "dismiss", ids: ids }); }
+  }
+
   /** Pins or unpins the selected entry's app section. */
   function pinCurrent() {
     var e = current();
@@ -152,7 +193,7 @@
         } else {
           h += '<section class="appcard"><div class="sec app" draggable="true" data-section="' + esc(g.section) + '">' + tile(g.section_name) +
             '<span class="sn">' + esc(g.section_name) + "</span>" +
-            '<button class="pin' + (g.pinned ? " on" : "") + '" data-pin="' + esc(g.section) + '" title="' + (g.pinned ? "Unpin" : "Pin to top") + ' (p)">&#128204;</button></div>';
+            '<button class="pin' + (g.pinned ? " on" : "") + '" data-pin="' + esc(g.section) + '" title="' + (g.pinned ? "Unpin" : "Pin to top") + ' (p)">&#128204;</button><button class="clr" data-clear="' + esc(g.section) + '" title="Dismiss all from this app">Clear all</button></div>';
         }
         open = true;
         lastSec = sec;
@@ -180,7 +221,7 @@
   function sidebarRow(g, isSel) {
     var last = newestItem(g), title = rowTitle(g);
     return '<div class="row' + (isSel ? " sel" : "") + (g.low ? " low" : "") + '" data-key="g' + esc(g.key) + '">' +
-      groupIcon(g) + '<div class="tx2"><span class="nm">' + esc(title) + '</span><div class="pv">' + esc(last.title === title ? last.body : last.title) + "</div></div>" +
+      groupIcon(g) + '<div class="tx2"><span class="nm">' + esc(title) + '</span><div class="pv">' + rich(last.title === title ? last.body : last.title) + "</div></div>" +
       '<div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>";
   }
 
@@ -188,7 +229,7 @@
     var title = e.g.source === "slack" && e.g.kind !== "dm" ? e.g.title : (e.g.source === "app" ? e.g.app : e.g.title);
     var pv = e.it.title === title ? e.it.body : e.it.title;
     return '<div class="row' + (isSel ? " sel" : "") + (e.g.low ? " low" : "") + '" data-key="i' + e.it.id + '">' +
-      tile(e.g.app, true) + '<div class="tx2"><span class="nm">' + esc(title) + '</span><div class="pv">' + esc(pv) + "</div></div>" +
+      tile(e.g.app, true) + '<div class="tx2"><span class="nm">' + esc(title) + '</span><div class="pv">' + rich(pv) + "</div></div>" +
       '<div class="tm">' + esc(when(e.it.time_ms)) + "</div>" + (e.it.new ? '<div class="dot"></div>' : "") + "</div>";
   }
 
@@ -202,13 +243,13 @@
         // the conversation (the sender, for DMs).
         var who = g.title;
         h += '<div class="msg' + hl + '" data-item="' + it.id + '">' + (g.kind === "channel" ? '<div class="av ch">#</div>' : avatar(who)) +
-          '<div class="tx2"><div class="who">' + esc(who) + "<span>" + esc(when(it.time_ms)) + '</span><button class="x" data-dismiss="' + it.id + '" title="Dismiss">&times;</button></div><p>' + esc(it.body) + "</p></div></div>";
+          '<div class="tx2"><div class="who">' + esc(who) + "<span>" + esc(when(it.time_ms)) + '</span><button class="x" data-dismiss="' + it.id + '" title="Dismiss">&times;</button></div><p>' + rich(it.body) + "</p></div></div>";
       });
     } else {
       g.items.slice().reverse().forEach(function (it) {
         var hl = it.id === hlId ? " hl" : "";
         h += '<div class="card' + hl + '" data-item="' + it.id + '"><div class="s"><span class="t">' + esc(it.title || g.app) + '</span><span class="tm">' + esc(when(it.time_ms)) +
-          '</span><button class="x" data-dismiss="' + it.id + '" title="Dismiss">&times;</button></div>' + (it.body ? "<p>" + esc(it.body) + "</p>" : "") + "</div>";
+          '</span><button class="x" data-dismiss="' + it.id + '" title="Dismiss">&times;</button></div>' + (it.body ? "<p>" + rich(it.body) + "</p>" : "") + "</div>";
       });
     }
     return h;
@@ -238,23 +279,44 @@
     else if (body && g && g.source === "slack") { body.scrollTop = body.scrollHeight; }
   }
 
+  /** Text of an item as shown in lists: for Slack the message, else
+   *  its title and body (minus what the row already shows). */
+  function itemText(g, it, shownTitle) {
+    if (g.source === "slack") { return it.body || it.title; }
+    return [it.title === shownTitle ? "" : it.title, it.body].filter(Boolean).join("\n");
+  }
+
+  /** Items of a group, newest first. The time is left out for a single
+   *  item, since the row already shows it. */
+  function itemList(g, shownTitle) {
+    var items = g.items.slice().reverse();
+    return items.map(function (it) {
+      return '<div class="it">' + (items.length > 1 ? '<span class="tm">' + esc(when(it.time_ms)) + "</span>" : "") +
+        rich(itemText(g, it, shownTitle)) + "</div>";
+    }).join("");
+  }
+
   function renderAccordion(entries, idx) {
     var h;
     if (state.view === "timeline") {
       h = entries.map(function (e, i) {
         var open = i === idx;
+        var body = '<div class="' + (open || state.expandAll ? "it" : "it pv2") + '">' + rich(itemText(e.g, e.it, "")) + "</div>";
         return '<div class="acc' + (open ? " sel" : "") + '">' + timelineRow(e, false).replace('class="row', 'class="ah') +
-          (open ? '<div class="it">' + esc(e.it.body || e.it.title) + "</div>" + actions() : "") + "</div>";
+          body + (open ? actions() : "") + "</div>";
       }).join("");
     } else {
       var cur = entries[idx];
       h = withSections(visibleGroups(), function (g) {
-        var open = cur && cur.g.key === g.key;
-        var its = open ? g.items.slice().reverse().map(function (it) {
-          return '<div class="it"><span class="tm">' + esc(when(it.time_ms)) + "</span>" + esc(g.source === "app" || g.source === "outlook" ? [it.title, it.body].filter(Boolean).join("\n") : it.body) + "</div>";
-        }).join("") + actions() : "";
+        var open = cur && cur.g.key === g.key, title = rowTitle(g);
+        // Collapsed: a preview of the newest message; open or "expand
+        // all": every item.
+        var content = open || state.expandAll
+          ? itemList(g, title)
+          : '<div class="it pv2">' + rich(itemText(g, newestItem(g), title)) + "</div>";
         return '<div class="acc' + (open ? " sel" : "") + (g.low ? " low" : "") + '"><div class="ah" data-key="g' + esc(g.key) + '">' + groupIcon(g) +
-          '<div class="nm">' + esc(rowTitle(g)) + '</div><div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>" + its + "</div>";
+          '<div class="nm">' + esc(title) + '</div><div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>" +
+          content + (open ? actions() : "") + "</div>";
       });
     }
     main.innerHTML = '<div class="acc-list" id="list">' + (h || '<div class="empty">No notifications</div>') + "</div>";
@@ -267,12 +329,16 @@
   function renderColumns(entries, idx) {
     var h = entries.map(function (e, i) {
       var g = e.g;
-      var its = e.it ? [e.it] : g.items.slice().reverse();
+      var newest = g.items.slice().reverse();
+      // Collapsed columns show the newest item; selected or "expand
+      // all" shows them all.
+      var its = e.it ? [e.it] : (i === idx || state.expandAll ? newest : newest.slice(0, 1));
+      var more = e.it ? 0 : newest.length - its.length;
       return '<div class="col' + (i === idx ? " sel" : "") + (g.low ? " low" : "") + '" data-key="' + esc(e.key) + '"><div class="ch">' + tile(g.app) +
         '<span class="nm">' + esc(e.it ? g.title : g.section_name + " · " + rowTitle(g)) + "</span>" + (e.it ? "" : badge(g.badge)) + '</div><div class="cis">' +
         its.map(function (it) {
-          return '<div class="ci"><span class="tm">' + esc(when(it.time_ms)) + "</span>" + esc([it.title === g.title ? "" : it.title, it.body].filter(Boolean).join("\n")) + "</div>";
-        }).join("") + "</div></div>";
+          return '<div class="ci"><span class="tm">' + esc(when(it.time_ms)) + "</span>" + rich(itemText(g, it, g.title)) + "</div>";
+        }).join("") + (more ? '<div class="more">+' + more + " more</div>" : "") + "</div></div>";
     }).join("");
     main.innerHTML = '<div class="cols" id="list">' + (h || '<div class="empty">No notifications</div>') + "</div>";
   }
@@ -289,6 +355,7 @@
   function renderBar() {
     $("view-grouped").className = state.view === "grouped" ? "on" : "";
     $("view-timeline").className = state.view === "timeline" ? "on" : "";
+    $("expand").textContent = state.expandAll ? "Collapse" : "Expand all";
     var sel = $("theme");
     sel.innerHTML = state.themes.map(function (t) {
       return '<option value="' + esc(t.id) + '"' + (t.id === state.theme ? " selected" : "") + ">" + esc(t.name) + "</option>";
@@ -328,7 +395,15 @@
 
   function openCurrent() {
     var e = current();
-    if (e) { post({ type: "open", id: (e.it || newestItem(e.g)).id }); }
+    // Opening deals with the whole conversation in grouped view, or the
+    // one item in timeline view (cleared if "clear on open" is on).
+    if (e) {
+      post({
+        type: "open",
+        id: (e.it || newestItem(e.g)).id,
+        clear: e.it ? [e.it.id] : e.g.items.map(function (it) { return it.id; })
+      });
+    }
   }
 
   function dismissCurrent() {
@@ -372,6 +447,7 @@
       case "/": search.focus(); search.select(); break;
       case "t": setView(state.view === "grouped" ? "timeline" : "grouped"); break;
       case "p": pinCurrent(); break;
+      case "e": setExpand(!state.expandAll); break;
       case "Escape": post({ type: "hide" }); break;
       default: return;
     }
@@ -381,6 +457,7 @@
   search.addEventListener("input", function () { query = search.value.trim().toLowerCase(); draw(); });
   $("view-grouped").addEventListener("click", function () { setView("grouped"); });
   $("view-timeline").addEventListener("click", function () { setView("timeline"); });
+  $("expand").addEventListener("click", function () { setExpand(!state.expandAll); });
   $("theme").addEventListener("change", function () {
     state.theme = this.value;
     post({ type: "setTheme", theme: this.value });
@@ -390,6 +467,8 @@
     var t = ev.target;
     var dismiss = t.closest("[data-dismiss]");
     if (dismiss) { post({ type: "dismiss", ids: [Number(dismiss.getAttribute("data-dismiss"))] }); return; }
+    var clr = t.closest("[data-clear]");
+    if (clr) { clearSection(clr.getAttribute("data-clear")); return; }
     var pin = t.closest("[data-pin]");
     if (pin) { post({ type: "togglePin", section: pin.getAttribute("data-pin") }); return; }
     var act = t.closest("[data-act]");
