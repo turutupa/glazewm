@@ -355,12 +355,18 @@
   function renderBar() {
     $("view-grouped").className = state.view === "grouped" ? "on" : "";
     $("view-timeline").className = state.view === "timeline" ? "on" : "";
-    $("expand").textContent = state.expandAll ? "Collapse" : "Expand all";
-    var sel = $("theme");
-    sel.innerHTML = state.themes.map(function (t) {
-      return '<option value="' + esc(t.id) + '"' + (t.id === state.theme ? " selected" : "") + ">" + esc(t.name) + "</option>";
+    $("expand-lbl").textContent = state.expandAll ? "Collapse" : "Expand all";
+    $("expand-path").setAttribute("d", state.expandAll ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4");
+    var current = state.themes.filter(function (t) { return t.id === state.theme; })[0];
+    $("theme-name").textContent = current ? current.name : "Theme";
+    $("theme-btn").title = "Theme: " + (current ? current.name : "");
+    $("theme-menu").innerHTML = state.themes.map(function (t) {
+      return '<button type="button" role="menuitem" data-theme-id="' + esc(t.id) + '"' + (t.id === state.theme ? ' class="on"' : "") + ">" + esc(t.name) + "</button>";
     }).join("");
     $("status").textContent = state.status;
+    $("status").title = state.status;
+    // The bar drops its labels when the window is narrow.
+    document.body.setAttribute("data-bar", window.innerWidth < 760 ? "compact" : "full");
   }
 
   function draw() {
@@ -438,7 +444,10 @@
       }
       return;
     }
-    if (ev.target && ev.target.tagName === "SELECT") { return; }
+    if (!themeMenu.hidden) {
+      if (ev.key === "Escape") { setMenu(false); ev.preventDefault(); }
+      return;
+    }
     switch (ev.key) {
       case "j": case "ArrowDown": move(1); break;
       case "k": case "ArrowUp": move(-1); break;
@@ -458,10 +467,23 @@
   $("view-grouped").addEventListener("click", function () { setView("grouped"); });
   $("view-timeline").addEventListener("click", function () { setView("timeline"); });
   $("expand").addEventListener("click", function () { setExpand(!state.expandAll); });
-  $("theme").addEventListener("change", function () {
-    state.theme = this.value;
-    post({ type: "setTheme", theme: this.value });
+  // Theme menu: the palette button opens it; a click outside or Esc
+  // closes it.
+  var themeMenu = $("theme-menu");
+  function setMenu(open) { themeMenu.hidden = !open; }
+  $("theme-btn").addEventListener("click", function (ev) {
+    ev.stopPropagation();
+    setMenu(themeMenu.hidden);
   });
+  themeMenu.addEventListener("click", function (ev) {
+    var item = ev.target.closest("[data-theme-id]");
+    if (!item) { return; }
+    state.theme = item.getAttribute("data-theme-id");
+    setMenu(false);
+    draw();
+    post({ type: "setTheme", theme: state.theme });
+  });
+  document.addEventListener("click", function () { setMenu(false); });
 
   main.addEventListener("click", function (ev) {
     var t = ev.target;
