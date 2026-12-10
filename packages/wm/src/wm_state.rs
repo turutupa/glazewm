@@ -81,7 +81,8 @@ pub struct WmState {
   pub pending_zoom_changes: Vec<Uuid>,
 
   /// IDs of the windows shown without border and with square corners,
-  /// since they fill their screen (zoomed or fullscreen). Used to restore
+  /// since they fill their screen (zoomed or fullscreen) or are a
+  /// scratchpad's full-edge panel (see `is_bare`). Used to restore
   /// their window effects once they no longer do.
   pub screen_filling_windows: HashSet<Uuid>,
 

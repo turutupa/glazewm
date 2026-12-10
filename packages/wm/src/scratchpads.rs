@@ -903,6 +903,17 @@ impl Scratchpads {
     self.docks.get(key).copied()
   }
 
+  /// Whether the given window is a shown scratchpad in the full-edge
+  /// panel state. Such a window is shown like a side panel: without
+  /// border and with square corners.
+  pub fn is_shown_panel(&self, window_id: Uuid) -> bool {
+    self
+      .by_window_id(window_id)
+      .filter(|entry| !entry.is_stashed())
+      .and_then(|entry| self.dock(&entry.placement_key()))
+      .is_some_and(Dock::is_panel)
+  }
+
   /// Records that the given scratchpad is docked to an edge.
   pub fn set_dock(&mut self, key: PlacementKey, dock: Dock) {
     self.docks.insert(key, dock);

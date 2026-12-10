@@ -30,6 +30,7 @@ use crate::{
   cursor::jump_kind,
   models::{Container, WindowContainer},
   pending_sync::CursorJumpReason,
+  scratchpads::Scratchpads,
   traits::{
     CommonGetters, PositionGetters, TilingDirectionGetters, WindowGetters,
   },
@@ -161,6 +162,7 @@ pub fn platform_sync(
         false,
         AnimatedEffects::default(),
         &mut state.animations,
+        &state.scratchpads,
         config,
       );
     }
@@ -675,10 +677,10 @@ fn redraw_containers(
         }
       }
 
-      // A window that starts or stops filling its screen gets its window
-      // effects again, which leave out the border and rounded corners
-      // while it fills it (see `fills_screen`).
-      let fills_screen = fills_screen(window);
+      // A window that starts or stops filling its screen (or being a
+      // scratchpad panel) gets its window effects again, which leave out
+      // the border and rounded corners meanwhile (see `is_bare`).
+      let fills_screen = is_bare(window, &state.scratchpads);
 
       if fills_screen
         != state.screen_filling_windows.contains(&window.id())
@@ -695,6 +697,7 @@ fn redraw_containers(
           window.id() == focused_container.id(),
           AnimatedEffects::default(),
           &mut state.animations,
+          &state.scratchpads,
           config,
         );
       }
@@ -1442,7 +1445,8 @@ fn apply_focused_window_effects(
         focus_animation_for(window, &animation_config, config)
           // A window that fills its screen has no border to animate.
           .filter(|animation| {
-            !(animation.animates_border && fills_screen(window))
+            !(animation.animates_border
+              && is_bare(window, &state.scratchpads))
           })
           .map(|animation| (animation_config, animation))
       })
@@ -1457,6 +1461,7 @@ fn apply_focused_window_effects(
         true,
         animated_effects,
         &mut state.animations,
+        &state.scratchpads,
         config,
       );
 
@@ -1477,6 +1482,7 @@ fn apply_focused_window_effects(
     true,
     AnimatedEffects::default(),
     &mut state.animations,
+    &state.scratchpads,
     config,
   );
 }
@@ -1603,6 +1609,9 @@ fn apply_window_effects(
   // LINT: `animations` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
   animations: &mut WindowAnimations,
+  // LINT: `scratchpads` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  scratchpads: &Scratchpads,
   config: &UserConfig,
 ) {
   // Finish any focus animation first, so that it can't overwrite the
@@ -1620,10 +1629,11 @@ fn apply_window_effects(
     &window_effects.other_windows
   };
 
-  // A window that fills its screen looks like a maximized window: no
-  // border and square corners, whatever the effects config.
+  // A window that fills its screen looks like a maximized window, and a
+  // scratchpad panel like a side panel: no border and square corners,
+  // whatever the effects config.
   #[cfg(target_os = "windows")]
-  let fills_screen = fills_screen(window);
+  let fills_screen = is_bare(window, scratchpads);
 
   #[cfg(target_os = "windows")]
   if fills_screen {
@@ -1665,15 +1675,17 @@ fn apply_window_effects(
   }
 }
 
-/// Gets whether the WM makes a window fill its screen: zoomed or
-/// fullscreen. Like maximized windows, such windows are shown without
-/// border and with square corners.
+/// Gets whether a window is shown bare (without border and with square
+/// corners, whatever `window_effects` sets): the WM makes it fill its
+/// screen (zoomed or fullscreen), like a maximized window, or it's a
+/// scratchpad's full-edge panel, like a side panel.
 #[cfg(target_os = "windows")]
-fn fills_screen(window: &WindowContainer) -> bool {
+fn is_bare(window: &WindowContainer, scratchpads: &Scratchpads) -> bool {
   match window {
     WindowContainer::TilingWindow(window) => window.zoom().is_some(),
     WindowContainer::NonTilingWindow(window) => {
       matches!(window.state(), WindowState::Fullscreen(_))
+        || scratchpads.is_shown_panel(window.id())
     }
   }
 }
@@ -1769,16 +1781,20 @@ mod tests {
   use std::time::Duration;
 
   use wm_common::{
-    FloatingStateConfig, FullscreenStateConfig, WindowState,
+    FloatingStateConfig, FullscreenStateConfig, ScratchpadPosition,
+    WindowState,
   };
-  use wm_platform::{WindowId, WindowZOrder};
+  use wm_platform::{NativeWindow, WindowId, WindowZOrder};
 
   use super::{
-    accordion_slide_order, accordion_slide_step, fills_screen,
-    stacked_z_orders,
+    accordion_slide_order, accordion_slide_step, is_bare, stacked_z_orders,
   };
   use crate::{
-    models::{Monitor, NonTilingWindow, TilingWindow, Workspace, Zoom},
+    models::{
+      Monitor, NonTilingWindow, TilingWindow, WindowContainer, Workspace,
+      Zoom,
+    },
+    scratchpads::{Dock, ScratchpadEntry, Scratchpads},
     traits::CommonGetters,
   };
 
@@ -1809,13 +1825,61 @@ mod tests {
       tiling_window_ids: vec![zoomed.id(), tiled.id()],
     }));
 
-    assert!(fills_screen(&zoomed.clone().into()));
-    assert!(!fills_screen(&tiled.into()));
-    assert!(!fills_screen(&floating.into()));
-    assert!(fills_screen(&fullscreen.into()));
+    let scratchpads = Scratchpads::default();
+    assert!(is_bare(&zoomed.clone().into(), &scratchpads));
+    assert!(!is_bare(&tiled.into(), &scratchpads));
+    assert!(!is_bare(&floating.into(), &scratchpads));
+    assert!(is_bare(&fullscreen.into(), &scratchpads));
 
     workspace.set_zoom(None);
-    assert!(!fills_screen(&zoomed.into()));
+    assert!(!is_bare(&zoomed.into(), &scratchpads));
+  }
+
+  /// A scratchpad is bare (no border, square corners) only while it's a
+  /// shown full-edge panel: not docked, centered or hidden.
+  #[test]
+  fn scratchpad_is_bare_only_as_shown_panel() {
+    let window = NonTilingWindow::mock()
+      .state(WindowState::Floating(FloatingStateConfig::default()))
+      .call();
+    let entry =
+      ScratchpadEntry::new(None, window.id(), NativeWindow::mock());
+    let key = entry.placement_key();
+    let window: WindowContainer = window.into();
+
+    let mut scratchpads = Scratchpads::default();
+    scratchpads.insert(entry);
+    assert!(!is_bare(&window, &scratchpads));
+
+    // Docked: border and corners from `window_effects`.
+    scratchpads
+      .set_dock(key.clone(), Dock::docked(ScratchpadPosition::Left));
+    assert!(!is_bare(&window, &scratchpads));
+
+    // Entering the panel state.
+    scratchpads
+      .set_dock(key.clone(), Dock::panel(ScratchpadPosition::Left));
+    assert!(is_bare(&window, &scratchpads));
+
+    // Hidden, it's no longer shown as a panel.
+    scratchpads.stash(window.id(), NonTilingWindow::mock().call());
+    assert!(!is_bare(&window, &scratchpads));
+    scratchpads.take_stashed(window.id());
+    assert!(is_bare(&window, &scratchpads));
+
+    // Stepping back to docked, then centered.
+    scratchpads
+      .set_dock(key.clone(), Dock::docked(ScratchpadPosition::Left));
+    assert!(!is_bare(&window, &scratchpads));
+    scratchpads
+      .set_dock(key.clone(), Dock::docked(ScratchpadPosition::Center));
+    assert!(!is_bare(&window, &scratchpads));
+
+    // `reset-scratchpad` forgets the panel.
+    scratchpads
+      .set_dock(key.clone(), Dock::panel(ScratchpadPosition::Top));
+    scratchpads.forget_placement(&key);
+    assert!(!is_bare(&window, &scratchpads));
   }
 
   /// Bug report: focusing a window beside an accordion placed every
