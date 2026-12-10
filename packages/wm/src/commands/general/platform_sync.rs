@@ -660,11 +660,11 @@ fn redraw_containers(
         };
 
       // A zoom that covers the whole monitor is marked too, so that the
-      // taskbar goes behind it.
+      // taskbar goes behind it. This includes a maximized zoom when the
+      // taskbar is auto-hidden, whose edge would otherwise stay on top.
       let is_zoomed_over_taskbar = window
         .as_tiling_window()
-        .and_then(TilingWindow::zoom)
-        .is_some_and(|zoom| !zoom.maximized);
+        .is_some_and(TilingWindow::is_zoomed_over_monitor);
 
       if is_transitioning_fullscreen {
         if let Err(err) = window.native().mark_fullscreen(

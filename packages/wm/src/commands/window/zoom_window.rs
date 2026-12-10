@@ -263,4 +263,41 @@ mod tests {
       monitor.native_properties().working_area
     );
   }
+
+  #[test]
+  fn maximized_zoom_is_over_monitor_when_working_area_is_whole_monitor() {
+    let (_monitor, workspace, windows, _floating) = zoomed_workspace();
+
+    // A zoom that isn't maximized covers the whole monitor.
+    #[cfg(target_os = "windows")]
+    assert!(windows[0].is_zoomed_over_monitor());
+    assert!(!windows[1].is_zoomed_over_monitor());
+
+    // A maximized zoom leaves the taskbar's part of the monitor free.
+    workspace.set_zoom(Some(Zoom {
+      maximized: true,
+      ..zoom_of(&workspace)
+    }));
+    assert!(!windows[0].is_zoomed_over_monitor());
+
+    // With an auto-hidden taskbar, the working area is the whole monitor.
+    let zoom = zoom_of(&workspace);
+    let window = TilingWindow::mock().call();
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![window.clone().into()])
+      .call();
+    let _monitor = Monitor::mock()
+      .working_area(crate::test_utils::mock_bounds())
+      .workspaces(vec![workspace.clone()])
+      .call();
+    workspace.set_zoom(Some(Zoom {
+      window_id: window.id(),
+      tiling_window_ids: tiling_window_ids(&workspace),
+      ..zoom
+    }));
+    assert!(window.is_zoomed_over_monitor());
+
+    workspace.set_zoom(None);
+    assert!(!window.is_zoomed_over_monitor());
+  }
 }
