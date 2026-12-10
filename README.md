@@ -621,7 +621,7 @@ window_behavior:
   fullscreen_as_zoom: false
 ```
 
-To have a workspace's only window fill the screen, while two or more windows tile as usual, set `gaps.single_window_outer_gap` to `"0px"`.
+To have a workspace's only window fill the screen, while two or more windows tile as usual, set each side of `gaps.single_window_outer_gap` (`top`, `right`, `bottom`, `left`) to `"0px"`.
 
 ### Config: Binding modes
 
