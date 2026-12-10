@@ -1,0 +1,310 @@
+//! The window: a `tao` window hosting a `WebView2` page through `wry`.
+
+use std::{borrow::Cow, path::PathBuf, sync::mpsc::Sender};
+
+use anyhow::Context;
+use tao::{
+  dpi::LogicalSize,
+  event::{Event, WindowEvent},
+  event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+  window::WindowBuilder,
+};
+use wry::{
+  http::{header::CONTENT_TYPE, Request, Response, StatusCode},
+  NewWindowResponse, WebContext, WebView, WebViewBuilder,
+};
+
+use super::{
+  listener::{self, Command, ListenerEvent},
+  system,
+};
+use crate::{
+  ipc::{PageMessage, SystemColors},
+  panel::{Action, Panel},
+  settings::{app_dir, Settings},
+  themes::load_user_themes,
+  Args,
+};
+
+/// Custom protocol the page is served from.
+const PROTOCOL: &str = "glzn";
+
+/// Page origin; `WebView2` maps custom protocols to `http://<name>.localhost`.
+const ORIGIN: &str = "http://glzn.localhost";
+
+/// Content security policy: only the embedded assets, no network.
+const CSP: &str = "default-src 'none'; script-src 'self'; \
+  style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+  font-src 'self'; connect-src 'none'; base-uri 'none'; \
+  form-action 'none'; frame-ancestors 'none'";
+
+/// Embedded page assets as `(path, content type, bytes)`.
+const ASSETS: [(&str, &str, &[u8]); 3] = [
+  (
+    "/index.html",
+    "text/html; charset=utf-8",
+    include_bytes!("../../assets/index.html"),
+  ),
+  (
+    "/app.css",
+    "text/css; charset=utf-8",
+    include_bytes!("../../assets/app.css"),
+  ),
+  (
+    "/app.js",
+    "text/javascript; charset=utf-8",
+    include_bytes!("../../assets/app.js"),
+  ),
+];
+
+/// Events delivered to the UI thread.
+#[derive(Debug)]
+enum UserEvent {
+  /// From the notification listener.
+  Listener(ListenerEvent),
+  /// From the page.
+  Page(PageMessage),
+  /// System colours changed.
+  Colors(SystemColors),
+  /// `GlazeWM` could not hide the panel; minimize it instead.
+  HideFallback,
+}
+
+/// Where notifications come from.
+enum Feed {
+  /// The system's notifications.
+  Live(Sender<Command>),
+  /// Fake data (`--demo`).
+  Demo,
+}
+
+/// Runs the viewer until its window is closed.
+pub fn run(args: &Args) -> anyhow::Result<()> {
+  let dir = app_dir()?;
+  let settings_path = dir.join("settings.toml");
+  let user_themes = load_user_themes(&dir.join("themes"));
+
+  let mut panel = Panel::new(
+    Settings::load(&settings_path),
+    Some(settings_path),
+    user_themes,
+    args.theme.as_deref(),
+  );
+
+  let event_loop =
+    EventLoopBuilder::<UserEvent>::with_user_event().build();
+  let proxy = event_loop.create_proxy();
+
+  let window = WindowBuilder::new()
+    .with_title("GlazeWM Notifications")
+    .with_inner_size(LogicalSize::new(1000.0, 640.0))
+    .with_min_inner_size(LogicalSize::new(280.0, 160.0))
+    .build(&event_loop)
+    .context("Cannot create window.")?;
+
+  let mut web_context = WebContext::new(Some(webview_data_dir()?));
+  let webview = build_webview(&window, &mut web_context, proxy.clone())?;
+
+  let colors = color_watcher(&proxy);
+  if let Some(watcher) = &colors {
+    match watcher.current() {
+      Ok(current) => panel.set_system_colors(current),
+      Err(err) => tracing::warn!("Cannot read system colours: {err:#}"),
+    }
+  }
+
+  let feed = if args.demo {
+    panel.set_status("Demo data".to_string());
+    panel.set_notifications(crate::demo::notifications(now_ms()));
+    Feed::Demo
+  } else {
+    let listener_proxy = proxy.clone();
+    Feed::Live(listener::spawn(move |event| {
+      let _ = listener_proxy.send_event(UserEvent::Listener(event));
+    }))
+  };
+
+  let mut focused = false;
+
+  event_loop.run(move |event, _, control_flow| {
+    *control_flow = ControlFlow::Wait;
+
+    // Keep these alive for the life of the loop.
+    let _ = (&web_context, &colors);
+
+    match event {
+      Event::WindowEvent { event, .. } => match event {
+        WindowEvent::CloseRequested => *control_flow = ControlFlow::Exit,
+        WindowEvent::Focused(now_focused) => {
+          // Losing focus is when the panel is hidden or left: what was
+          // on screen counts as seen from then on.
+          if focused && !now_focused {
+            panel.mark_shown();
+            render(&webview, &panel);
+          }
+          focused = now_focused;
+        }
+        _ => {}
+      },
+      Event::UserEvent(event) => match event {
+        UserEvent::Listener(ListenerEvent::Snapshot(notifications)) => {
+          panel.set_notifications(notifications);
+          render(&webview, &panel);
+        }
+        UserEvent::Listener(ListenerEvent::Status(status)) => {
+          panel.set_status(status);
+          render(&webview, &panel);
+        }
+        UserEvent::Colors(colors) => {
+          panel.set_system_colors(colors);
+          render(&webview, &panel);
+        }
+        UserEvent::HideFallback => window.set_minimized(true),
+        UserEvent::Page(message) => {
+          for action in panel.handle(message) {
+            perform(action, &webview, &panel, &feed, &proxy);
+          }
+        }
+      },
+      _ => {}
+    }
+  })
+}
+
+/// Carries out an action requested by the panel state.
+fn perform(
+  action: Action,
+  webview: &WebView,
+  panel: &Panel,
+  feed: &Feed,
+  proxy: &EventLoopProxy<UserEvent>,
+) {
+  match action {
+    Action::Render => render(webview, panel),
+    Action::Open { uri, aumid } => {
+      let result = match &uri {
+        Some(uri) => system::open_uri(uri),
+        None => system::activate_app(&aumid),
+      };
+
+      if let Err(err) = result {
+        tracing::warn!("Cannot open notification's app: {err:#}");
+      }
+    }
+    Action::Dismiss(ids) => match feed {
+      Feed::Live(sender) => {
+        let _ = sender.send(Command::Dismiss(ids));
+      }
+      Feed::Demo => tracing::info!("Demo mode: dismiss ignored."),
+    },
+    Action::Hide => {
+      let proxy = proxy.clone();
+      system::hide_via_glazewm(move || {
+        let _ = proxy.send_event(UserEvent::HideFallback);
+      });
+    }
+  }
+}
+
+/// Sends the panel state to the page.
+fn render(webview: &WebView, panel: &Panel) {
+  let script = match panel.render_script() {
+    Ok(script) => script,
+    Err(err) => {
+      tracing::error!("Cannot encode panel state: {err:#}");
+      return;
+    }
+  };
+
+  if let Err(err) = webview.evaluate_script(&script) {
+    tracing::warn!("Cannot update page: {err}");
+  }
+}
+
+/// Builds the `WebView` serving the embedded page.
+fn build_webview(
+  window: &tao::window::Window,
+  web_context: &mut WebContext,
+  proxy: EventLoopProxy<UserEvent>,
+) -> anyhow::Result<WebView> {
+  WebViewBuilder::new_with_web_context(web_context)
+    .with_custom_protocol(PROTOCOL.to_string(), |_, request| {
+      serve(&request)
+    })
+    .with_url(format!("{ORIGIN}/index.html"))
+    .with_navigation_handler(|url| url.starts_with(ORIGIN))
+    .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+    .with_devtools(cfg!(debug_assertions))
+    .with_ipc_handler(move |request: Request<String>| {
+      match PageMessage::parse(request.body()) {
+        Ok(message) => {
+          let _ = proxy.send_event(UserEvent::Page(message));
+        }
+        Err(err) => tracing::warn!("Ignoring page message: {err}"),
+      }
+    })
+    .build(window)
+    .context("Cannot create WebView2. Is the WebView2 runtime installed?")
+}
+
+/// Serves an embedded asset.
+fn serve(request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+  let path = match request.uri().path() {
+    "/" => "/index.html",
+    path => path,
+  };
+
+  let asset = ASSETS.iter().find(|(asset_path, _, _)| *asset_path == path);
+
+  let response = match asset {
+    Some((_, content_type, bytes)) => Response::builder()
+      .header(CONTENT_TYPE, *content_type)
+      .header("Content-Security-Policy", CSP)
+      .header("X-Content-Type-Options", "nosniff")
+      .body(Cow::Borrowed(*bytes)),
+    None => Response::builder()
+      .status(StatusCode::NOT_FOUND)
+      .body(Cow::Borrowed(&[][..])),
+  };
+
+  response.unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
+}
+
+/// Starts watching the system colours, if possible.
+fn color_watcher(
+  proxy: &EventLoopProxy<UserEvent>,
+) -> Option<system::ColorWatcher> {
+  let proxy = proxy.clone();
+  match system::ColorWatcher::new(move |colors| {
+    let _ = proxy.send_event(UserEvent::Colors(colors));
+  }) {
+    Ok(watcher) => Some(watcher),
+    Err(err) => {
+      tracing::warn!("Cannot watch system colours: {err:#}");
+      None
+    }
+  }
+}
+
+/// The `WebView2` profile folder, under `%LOCALAPPDATA%`.
+///
+/// The default (next to the exe) is not writable under Program Files.
+fn webview_data_dir() -> anyhow::Result<PathBuf> {
+  let local =
+    std::env::var_os("LOCALAPPDATA").context("No LOCALAPPDATA.")?;
+  Ok(
+    PathBuf::from(local)
+      .join("glzr.io")
+      .join("glazewm-notifications")
+      .join("webview2"),
+  )
+}
+
+/// Current time in milliseconds since the Unix epoch.
+fn now_ms() -> i64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map_or(0, |elapsed| {
+      i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+    })
+}

@@ -1,0 +1,190 @@
+//! Fake notifications for `--demo` mode. Nothing here is real data.
+
+use crate::{classify::SLACK_AUMID, model::RawNotification};
+
+/// Builds a fake notification.
+fn fake(
+  id: u32,
+  aumid: &str,
+  app: &str,
+  texts: &[&str],
+  launch: Option<&str>,
+  minutes_ago: i64,
+  now_ms: i64,
+) -> RawNotification {
+  RawNotification {
+    id,
+    aumid: aumid.to_string(),
+    app_name: app.to_string(),
+    texts: texts.iter().map(ToString::to_string).collect(),
+    launch: launch.map(ToString::to_string),
+    created_ms: now_ms - minutes_ago * 60_000,
+  }
+}
+
+/// Returns the demo notifications, timed relative to `now_ms`.
+#[must_use]
+pub fn notifications(now_ms: i64) -> Vec<RawNotification> {
+  let outlook = "Microsoft.Office.OUTLOOK.EXE.15";
+  let dm = Some("slack://channel?id=D0DEMO1&team=T0DEMO&message=1.1");
+  let channel = Some("slack://channel?id=C0DEMO2&team=T0DEMO&message=1.2");
+  let group = Some("slack://channel?id=G0DEMO3&team=T0DEMO&message=1.3");
+
+  vec![
+    fake(
+      1,
+      SLACK_AUMID,
+      "Slack",
+      &["Maya Chen", "Lunch at 1?"],
+      dm,
+      9,
+      now_ms,
+    ),
+    fake(
+      2,
+      SLACK_AUMID,
+      "Slack",
+      &["Maya Chen", "The new place by the park"],
+      dm,
+      8,
+      now_ms,
+    ),
+    fake(
+      3,
+      SLACK_AUMID,
+      "Slack",
+      &["Maya Chen", "I can book for four"],
+      dm,
+      5,
+      now_ms,
+    ),
+    fake(
+      4,
+      SLACK_AUMID,
+      "Slack",
+      &[
+        "#design-review",
+        "Leo Park: the sidebar spacing feels much calmer now",
+      ],
+      channel,
+      45,
+      now_ms,
+    ),
+    fake(
+      5,
+      SLACK_AUMID,
+      "Slack",
+      &[
+        "#design-review",
+        "Ines Ward: agreed, shipping the relaxed variant",
+      ],
+      channel,
+      32,
+      now_ms,
+    ),
+    fake(
+      6,
+      SLACK_AUMID,
+      "Slack",
+      &[
+        "Leo Park, Ines Ward",
+        "Can we move standup to 9:45 tomorrow?",
+      ],
+      group,
+      57,
+      now_ms,
+    ),
+    fake(
+      7,
+      outlook,
+      "Outlook",
+      &[
+        "Priya Novak",
+        "Quarterly planning notes",
+        "Hi all, attached are the notes from Tuesday.",
+      ],
+      None,
+      95,
+      now_ms,
+    ),
+    fake(
+      8,
+      outlook,
+      "Outlook",
+      &[
+        "Priya Novak",
+        "Re: Offsite dates",
+        "The second week of March works best.",
+      ],
+      None,
+      2000,
+      now_ms,
+    ),
+    fake(
+      9,
+      outlook,
+      "Outlook",
+      &[
+        "Tom Reyes",
+        "Badge photo reminder",
+        "Please upload a photo before Friday.",
+      ],
+      None,
+      1500,
+      now_ms,
+    ),
+    fake(
+      10,
+      "Demo.Codex",
+      "Codex",
+      &[
+        "Task finished",
+        "Refactor workspace layout (3 files changed)",
+      ],
+      None,
+      42,
+      now_ms,
+    ),
+    fake(
+      11,
+      "Demo.Terminal",
+      "Terminal",
+      &["Command finished", "cargo build --release (exit 0)"],
+      None,
+      49,
+      now_ms,
+    ),
+    fake(
+      12,
+      "Windows.SystemToast.SecurityAndMaintenance",
+      "Security",
+      &["Scan complete", "No threats found."],
+      None,
+      3000,
+      now_ms,
+    ),
+    fake(
+      13,
+      "DellInc.DemoUpdate",
+      "Updates",
+      &["Updates will install tonight"],
+      None,
+      4000,
+      now_ms,
+    ),
+  ]
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::{badges::BadgeTracker, view::build_groups};
+
+  #[test]
+  fn demo_data_groups_cleanly() {
+    let groups =
+      build_groups(&notifications(10_000_000), &BadgeTracker::new());
+    assert_eq!(groups.len(), 9);
+    assert_eq!(groups.iter().filter(|g| g.low).count(), 2);
+  }
+}

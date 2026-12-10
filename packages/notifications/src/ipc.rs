@@ -1,0 +1,132 @@
+//! Messages between the page and the backend.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{settings::ViewMode, themes::ThemeInfo, view::GroupView};
+
+/// A message posted by the page with `window.ipc.postMessage`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum PageMessage {
+  /// The page has loaded and wants the current state.
+  Ready,
+  /// Open a notification in its app.
+  Open {
+    /// Notification ID.
+    id: u32,
+  },
+  /// Dismiss notifications.
+  Dismiss {
+    /// Notification IDs.
+    ids: Vec<u32>,
+  },
+  /// Hide the panel.
+  Hide,
+  /// Switch between grouped and timeline view.
+  SetView {
+    /// New view.
+    view: ViewMode,
+  },
+  /// Pick a theme.
+  SetTheme {
+    /// Theme ID.
+    theme: String,
+  },
+}
+
+impl PageMessage {
+  /// Parses a message posted by the page.
+  pub fn parse(text: &str) -> anyhow::Result<Self> {
+    Ok(serde_json::from_str(text)?)
+  }
+}
+
+/// The system's colours, used by the "Windows" theme.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SystemColors {
+  /// Whether apps use dark mode.
+  pub dark: bool,
+  /// Accent colour as `#rrggbb`.
+  pub accent: String,
+}
+
+impl Default for SystemColors {
+  fn default() -> Self {
+    Self {
+      dark: true,
+      accent: "#8fb3d9".to_string(),
+    }
+  }
+}
+
+/// The whole state the page renders.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageState<'a> {
+  /// Notification groups.
+  pub groups: &'a [GroupView],
+  /// Current view.
+  pub view: ViewMode,
+  /// Current theme ID.
+  pub theme: &'a str,
+  /// Themes for the picker.
+  pub themes: &'a [ThemeInfo],
+  /// CSS rule for the current user theme, if one is picked.
+  pub user_css: Option<String>,
+  /// System colours for the "Windows" theme.
+  pub system: &'a SystemColors,
+  /// Short status line (e.g. how updates are received).
+  pub status: &'a str,
+}
+
+impl PageState<'_> {
+  /// Returns the script that hands this state to the page.
+  pub fn to_script(&self) -> anyhow::Result<String> {
+    let json = serde_json::to_string(self)?;
+    Ok(format!("window.glzn && window.glzn.update({json});"))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parses_page_messages() {
+    assert_eq!(
+      PageMessage::parse(r#"{"type":"ready"}"#).expect("ready"),
+      PageMessage::Ready
+    );
+    assert_eq!(
+      PageMessage::parse(r#"{"type":"dismiss","ids":[1,2]}"#)
+        .expect("dismiss"),
+      PageMessage::Dismiss { ids: vec![1, 2] }
+    );
+    assert_eq!(
+      PageMessage::parse(r#"{"type":"setView","view":"timeline"}"#)
+        .expect("view"),
+      PageMessage::SetView {
+        view: ViewMode::Timeline
+      }
+    );
+    assert!(PageMessage::parse(r#"{"type":"format","disk":"C"}"#).is_err());
+  }
+
+  #[test]
+  fn state_script_is_a_single_call() {
+    let system = SystemColors::default();
+    let state = PageState {
+      groups: &[],
+      view: ViewMode::Grouped,
+      theme: "nord",
+      themes: &[],
+      user_css: None,
+      system: &system,
+      status: "ok",
+    };
+    let script = state.to_script().expect("script");
+    assert!(script.starts_with("window.glzn && window.glzn.update({"));
+    assert!(script.contains("\"view\":\"grouped\""));
+    assert!(script.ends_with(");"));
+  }
+}

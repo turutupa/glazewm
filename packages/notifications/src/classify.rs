@@ -1,0 +1,352 @@
+//! Classification of notifications into sources, conversations and
+//! priority.
+
+use serde::Serialize;
+use url::Url;
+
+use crate::model::RawNotification;
+
+/// AUMID of the Slack desktop app.
+pub const SLACK_AUMID: &str = "com.tinyspeck.slackdesktop";
+
+/// Where a notification comes from, which decides how it is grouped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+  /// Slack: grouped by conversation.
+  Slack,
+  /// Outlook: grouped by sender.
+  Outlook,
+  /// Any other app: grouped by app.
+  App,
+}
+
+/// Kind of a Slack conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConversationKind {
+  /// Direct message with one person.
+  Dm,
+  /// Named channel.
+  Channel,
+  /// Group direct message.
+  Group,
+}
+
+/// The parts of a Slack `launch` URI that identify a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlackLink {
+  /// Conversation ID (`D…`, `C…` or other).
+  pub id: String,
+  /// Workspace (team) ID.
+  pub team: Option<String>,
+  /// Message timestamp.
+  pub message: Option<String>,
+  /// Thread timestamp, for replies in a thread.
+  pub thread_ts: Option<String>,
+}
+
+/// Returns the source of a notification from its AUMID.
+#[must_use]
+pub fn source_of(aumid: &str) -> Source {
+  let lower = aumid.to_ascii_lowercase();
+
+  if lower == SLACK_AUMID {
+    Source::Slack
+  } else if lower.contains("outlook") {
+    Source::Outlook
+  } else {
+    Source::App
+  }
+}
+
+/// Whether notifications from this AUMID are low priority (system,
+/// security and vendor update toasts), shown collapsed.
+#[must_use]
+pub fn is_low_priority(aumid: &str) -> bool {
+  let lower = aumid.to_ascii_lowercase();
+
+  lower.starts_with("windows.systemtoast.")
+    || lower.contains("defender")
+    || lower.contains("sechealthui")
+    || lower.starts_with("dell")
+    || lower.contains(".dell")
+    || lower.contains("dellinc.")
+    || lower.contains("supportassist")
+}
+
+/// Parses a Slack `launch` URI (`slack://…?id=…&team=…`).
+///
+/// Returns `None` if it is not a `slack:` URI or has no `id`.
+#[must_use]
+pub fn parse_slack_launch(launch: &str) -> Option<SlackLink> {
+  let url = Url::parse(launch.trim()).ok()?;
+
+  if url.scheme() != "slack" {
+    return None;
+  }
+
+  let mut link = SlackLink {
+    id: String::new(),
+    team: None,
+    message: None,
+    thread_ts: None,
+  };
+
+  for (key, value) in url.query_pairs() {
+    let value = value.trim();
+    if value.is_empty() {
+      continue;
+    }
+
+    match key.as_ref() {
+      "id" => link.id = value.to_string(),
+      "team" => link.team = Some(value.to_string()),
+      "message" => link.message = Some(value.to_string()),
+      "thread_ts" => link.thread_ts = Some(value.to_string()),
+      _ => {}
+    }
+  }
+
+  (!link.id.is_empty()).then_some(link)
+}
+
+/// Returns the kind of a Slack conversation.
+///
+/// Uses the conversation ID when known (`D…` = DM, `C…` = channel,
+/// anything else = group); otherwise the toast title (`#…` = channel,
+/// a comma-separated list of names = group, else DM).
+#[must_use]
+pub fn conversation_kind(
+  conversation_id: Option<&str>,
+  title: &str,
+) -> ConversationKind {
+  if let Some(id) = conversation_id {
+    return match id.chars().next() {
+      Some('D') => ConversationKind::Dm,
+      Some('C') => ConversationKind::Channel,
+      _ => ConversationKind::Group,
+    };
+  }
+
+  let title = title.trim();
+  if title.starts_with('#') {
+    ConversationKind::Channel
+  } else if title.contains(", ") {
+    ConversationKind::Group
+  } else {
+    ConversationKind::Dm
+  }
+}
+
+/// Returns the sender of an Outlook mail toast (its first text).
+#[must_use]
+pub fn outlook_sender(notification: &RawNotification) -> Option<&str> {
+  notification.text(0)
+}
+
+/// Returns the key notifications are grouped by, unique across sources.
+#[must_use]
+pub fn group_key(notification: &RawNotification) -> String {
+  if is_low_priority(&notification.aumid) {
+    return format!("app:{}", notification.aumid);
+  }
+
+  match source_of(&notification.aumid) {
+    Source::Slack => {
+      let link =
+        notification.launch.as_deref().and_then(parse_slack_launch);
+
+      match link {
+        Some(link) => {
+          format!("slack:{}:{}", link.team.unwrap_or_default(), link.id)
+        }
+        None => format!(
+          "slack-title:{}",
+          notification.text(0).unwrap_or_default()
+        ),
+      }
+    }
+    Source::Outlook => format!(
+      "outlook:{}",
+      outlook_sender(notification)
+        .unwrap_or_default()
+        .to_lowercase()
+    ),
+    Source::App => format!("app:{}", notification.aumid),
+  }
+}
+
+/// Whether a `launch` string can be opened through protocol activation.
+///
+/// Only absolute URIs with a scheme other than ones that would run code
+/// or read files are allowed.
+#[must_use]
+pub fn launch_uri(launch: &str) -> Option<Url> {
+  let url = Url::parse(launch.trim()).ok()?;
+
+  let blocked = ["file", "javascript", "vbscript", "data", "about"];
+  if blocked.contains(&url.scheme()) {
+    return None;
+  }
+
+  Some(url)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn toast(
+    aumid: &str,
+    texts: &[&str],
+    launch: Option<&str>,
+  ) -> RawNotification {
+    RawNotification {
+      id: 1,
+      aumid: aumid.to_string(),
+      app_name: "App".to_string(),
+      texts: texts.iter().map(ToString::to_string).collect(),
+      launch: launch.map(ToString::to_string),
+      created_ms: 0,
+    }
+  }
+
+  #[test]
+  fn parses_slack_launch() {
+    let link = parse_slack_launch(
+      "slack://channel?id=C0TEST&team=T0TEST&message=1700000000.000100&thread_ts=1699999999.000200",
+    )
+    .expect("valid link");
+
+    assert_eq!(link.id, "C0TEST");
+    assert_eq!(link.team.as_deref(), Some("T0TEST"));
+    assert_eq!(link.message.as_deref(), Some("1700000000.000100"));
+    assert_eq!(link.thread_ts.as_deref(), Some("1699999999.000200"));
+  }
+
+  #[test]
+  fn rejects_non_slack_or_missing_id() {
+    assert!(parse_slack_launch("https://example.com/?id=C1").is_none());
+    assert!(parse_slack_launch("slack://channel?team=T1").is_none());
+    assert!(parse_slack_launch("slack://channel?id=").is_none());
+    assert!(parse_slack_launch("not a uri").is_none());
+  }
+
+  #[test]
+  fn decodes_percent_encoded_slack_values() {
+    let link = parse_slack_launch("slack://channel?id=D0TEST&team=T%30X")
+      .expect("link");
+    assert_eq!(link.team.as_deref(), Some("T0X"));
+  }
+
+  #[test]
+  fn conversation_kind_from_id() {
+    assert_eq!(conversation_kind(Some("D123"), "x"), ConversationKind::Dm);
+    assert_eq!(
+      conversation_kind(Some("C123"), "x"),
+      ConversationKind::Channel
+    );
+    assert_eq!(
+      conversation_kind(Some("G123"), "#x"),
+      ConversationKind::Group
+    );
+  }
+
+  #[test]
+  fn conversation_kind_from_title() {
+    assert_eq!(
+      conversation_kind(None, "#general"),
+      ConversationKind::Channel
+    );
+    assert_eq!(
+      conversation_kind(None, "Ann Example, Bo Sample"),
+      ConversationKind::Group
+    );
+    assert_eq!(
+      conversation_kind(None, "Ann Example"),
+      ConversationKind::Dm
+    );
+  }
+
+  #[test]
+  fn classifies_sources() {
+    assert_eq!(source_of(SLACK_AUMID), Source::Slack);
+    assert_eq!(
+      source_of("Microsoft.Office.OUTLOOK.EXE.15"),
+      Source::Outlook
+    );
+    assert_eq!(
+      source_of("Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows"),
+      Source::Outlook
+    );
+    assert_eq!(source_of("Some.Other.App"), Source::App);
+  }
+
+  #[test]
+  fn classifies_low_priority() {
+    assert!(is_low_priority(
+      "Windows.SystemToast.SecurityAndMaintenance"
+    ));
+    assert!(is_low_priority("Windows.Defender.SecurityCenter"));
+    assert!(is_low_priority(
+      "Microsoft.Windows.SecHealthUI_cw5n1h2txyewy!SecHealthUI"
+    ));
+    assert!(is_low_priority("DellInc.DellUpdate_htrsf667h5kn2!App"));
+    assert!(is_low_priority("Dell.SupportAssist"));
+    assert!(!is_low_priority(SLACK_AUMID));
+    assert!(!is_low_priority("Microsoft.Office.OUTLOOK.EXE.15"));
+    assert!(!is_low_priority("Contoso.Modeller"));
+  }
+
+  #[test]
+  fn outlook_sender_is_first_text() {
+    let mail = toast(
+      "Microsoft.Office.OUTLOOK.EXE.15",
+      &["  Sample Sender ", "Subject", "Preview"],
+      None,
+    );
+    assert_eq!(outlook_sender(&mail), Some("Sample Sender"));
+    assert_eq!(outlook_sender(&toast("Outlook", &[" "], None)), None);
+  }
+
+  #[test]
+  fn group_keys() {
+    let by_id = toast(
+      SLACK_AUMID,
+      &["#general", "hi"],
+      Some("slack://channel?id=C1&team=T1"),
+    );
+    assert_eq!(group_key(&by_id), "slack:T1:C1");
+
+    let by_title = toast(SLACK_AUMID, &["#general", "hi"], None);
+    assert_eq!(group_key(&by_title), "slack-title:#general");
+
+    let mail_a = toast(
+      "Microsoft.Office.OUTLOOK.EXE.15",
+      &["Sample Sender", "a"],
+      None,
+    );
+    let mail_b = toast(
+      "Microsoft.Office.OUTLOOK.EXE.15",
+      &["sample sender", "b"],
+      None,
+    );
+    assert_eq!(group_key(&mail_a), group_key(&mail_b));
+
+    let app = toast("Contoso.Modeller", &["Done"], None);
+    assert_eq!(group_key(&app), "app:Contoso.Modeller");
+
+    let low = toast("Windows.SystemToast.Example", &["x"], None);
+    assert_eq!(group_key(&low), "app:Windows.SystemToast.Example");
+  }
+
+  #[test]
+  fn launch_uri_blocks_unsafe_schemes() {
+    assert!(launch_uri("slack://channel?id=C1").is_some());
+    assert!(launch_uri("ms-settings:windowsupdate").is_some());
+    assert!(launch_uri("file:///C:/x.exe").is_none());
+    assert!(launch_uri("javascript:alert(1)").is_none());
+    assert!(launch_uri("--plain-arguments").is_none());
+  }
+}
