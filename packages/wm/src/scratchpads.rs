@@ -1125,7 +1125,7 @@ pub fn dock_action(
     .or(configured_edge)
     .unwrap_or(ScratchpadPosition::Center);
 
-  let is_panel = dock.is_some_and(|dock| dock.is_panel());
+  let is_panel = dock.is_some_and(Dock::is_panel);
   let target = dock_position(current, direction);
 
   // Towards its own edge: a dock becomes a panel, a panel stays one.
