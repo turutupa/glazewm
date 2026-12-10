@@ -137,6 +137,20 @@ impl TilingWindow {
     }
   }
 
+  /// Gets whether the window is zoomed over its whole monitor.
+  ///
+  /// This is also the case for a maximized zoom when the working area is
+  /// the whole monitor (e.g. with an auto-hidden taskbar).
+  pub fn is_zoomed_over_monitor(&self) -> bool {
+    self.zoom().is_some()
+      && self.monitor().is_some_and(|monitor| {
+        matches!(
+          (self.display_rect(), monitor.to_rect()),
+          (Ok(display_rect), Ok(monitor_rect)) if display_rect == monitor_rect
+        )
+      })
+  }
+
   pub fn to_dto(&self) -> anyhow::Result<ContainerDto> {
     let rect = self.display_rect()?;
 
