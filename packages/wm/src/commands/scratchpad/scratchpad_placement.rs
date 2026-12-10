@@ -8,8 +8,8 @@ use crate::{
   scratchpads::{
     dock_action, inner_area, panel_rect, resize_anchor,
     resized_scratchpad_rect, scratchpad_rect, Dock, DockAction,
-    PlacementKey, RelativePlacement, ResizedSize, ScratchpadEntry,
-    ScratchpadFrame, Scratchpads, SizeChange,
+    PlacementKey, RelativePlacement, ResizeAnchor, ResizedSize,
+    ScratchpadEntry, ScratchpadFrame, Scratchpads, SizeChange,
   },
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
@@ -286,8 +286,10 @@ fn placement_at(
 
 /// Gets the placement of a scratchpad window for the given dock: at its
 /// edge (see `placement_at`), stretched into a full-edge panel if it's
-/// one (see `panel_rect`). A panel keeps the thickness it has docked, so
-/// both share the size from `resize-scratchpad`.
+/// one (see `panel_rect`). A panel fills the monitor's working area
+/// along its edge, without outer gaps or margins, and keeps the
+/// thickness it has docked, so both share the size from
+/// `resize-scratchpad`.
 fn placement_for_dock(
   dock: Dock,
   entry: &ScratchpadEntry,
@@ -305,7 +307,7 @@ fn placement_for_dock(
   Ok(panel_rect(
     dock.edge,
     &docked,
-    &workspace.max_workspace_rect()?,
+    &workspace.working_area_rect()?,
   ))
 }
 
@@ -429,7 +431,8 @@ pub fn resize_scratchpad(
     None => ScratchpadFrame::at(placed.clone()),
   };
 
-  let placement = resized_scratchpad_rect(
+  // A panel is resized like its dock at that edge, then stretched again.
+  let resized = resized_scratchpad_rect(
     &frame,
     anchor,
     change,
@@ -438,6 +441,13 @@ pub fn resize_scratchpad(
     &area,
     scale_factor,
   );
+
+  let placement = match anchor {
+    ResizeAnchor::Panel(edge) => {
+      panel_rect(edge, &resized, &workspace.working_area_rect()?)
+    }
+    _ => resized.clone(),
+  };
 
   if placement == placed {
     info!("Scratchpad can't be resized further ({change:?}): {window}");
@@ -454,8 +464,7 @@ pub fn resize_scratchpad(
   if let Some(position) = anchor.position() {
     let inner = inner_area(&margin, &area, scale_factor);
 
-    if let Some(size) = ResizedSize::from_rect(&placement, &inner, anchor)
-    {
+    if let Some(size) = ResizedSize::from_rect(&resized, &inner, anchor) {
       state.scratchpads.remember_size(key, position, size);
     }
 
@@ -978,6 +987,62 @@ mod tests {
     // And once more, to the center.
     push(&mut setup, &[Direction::Right]);
     assert_centered(&setup.window.floating_placement(), &setup.area);
+  }
+
+  #[test]
+  fn panel_covers_outer_gaps_unlike_its_dock() {
+    let mut setup = Setup::new(None);
+    let workspace = setup.window.workspace().expect("workspace");
+    workspace.set_gaps_config(
+      UserConfig::mock_from_yaml(
+        "gaps:
+  outer_gap:
+    top: '20px'
+    right: '20px'
+    bottom: '20px'
+    left: '20px'
+",
+      )
+      .value
+      .gaps,
+    );
+    setup.area = workspace.max_workspace_rect().expect("area");
+    let working = workspace.working_area_rect().expect("working area");
+    assert_ne!(setup.area, working);
+    setup.place(Rect::from_xy(400, 300, 600, 400));
+
+    for (direction, edge) in [
+      (Direction::Left, ScratchpadPosition::Left),
+      (Direction::Up, ScratchpadPosition::Top),
+    ] {
+      push(&mut setup, std::slice::from_ref(&direction));
+      let docked = setup.window.floating_placement();
+
+      push(&mut setup, &[direction]);
+      let panel = setup.window.floating_placement();
+
+      assert_eq!(
+        setup.state.scratchpads.dock(&setup.key),
+        Some(Dock::panel(edge))
+      );
+      assert_ne!(panel, docked);
+
+      if edge == ScratchpadPosition::Left {
+        // Full height of the working area, docked width.
+        assert_eq!(panel.width(), docked.width());
+        assert_eq!(
+          (panel.left, panel.top, panel.bottom),
+          (working.left, working.top, working.bottom)
+        );
+      } else {
+        // Full width of the working area, docked height.
+        assert_eq!(panel.height(), docked.height());
+        assert_eq!(
+          (panel.top, panel.left, panel.right),
+          (working.top, working.left, working.right)
+        );
+      }
+    }
   }
 
   #[test]

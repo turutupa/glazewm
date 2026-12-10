@@ -374,10 +374,10 @@ impl ScratchpadFrame {
 /// moving further away from it.
 ///
 /// At a position, the result is placed there like `scratchpad_rect`
-/// (flush against its edge, inside the margins). A panel ignores the
-/// margins: it stays flush against `area`'s edge and fills it along that
-/// edge. A free one keeps its real center, moved only as far as needed
-/// to stay inside the margins.
+/// (flush against its edge, inside the margins). A panel is resized like
+/// its dock, and the result is where that dock goes: stretch it with
+/// `panel_rect`. A free one keeps its real center, moved only as far as
+/// needed to stay inside the margins.
 #[must_use]
 pub fn resized_scratchpad_rect(
   frame: &ScratchpadFrame,
@@ -389,14 +389,6 @@ pub fn resized_scratchpad_rect(
   scale_factor: Option<f32>,
 ) -> Rect {
   let inner = inner_area(margin, area, scale_factor);
-
-  // A panel is placed against `area`'s edge and fills it along that
-  // edge, but its thickness stays within the margins like its dock's, so
-  // that the dock at that edge can take the same size.
-  let place_area = match anchor {
-    ResizeAnchor::Panel(_) => area.clone(),
-    _ => inner.clone(),
-  };
   let (resizes_width, resizes_height) = anchor.axes();
 
   let resize_axis = |placed: i32, actual: i32, total: i32, max: i32| {
@@ -429,7 +421,7 @@ pub fn resized_scratchpad_rect(
       inner.width(),
     )
   } else {
-    placed.width().clamp(1, place_area.width())
+    placed.width().clamp(1, inner.width())
   };
 
   let height = if resizes_height {
@@ -440,12 +432,12 @@ pub fn resized_scratchpad_rect(
       inner.height(),
     )
   } else {
-    placed.height().clamp(1, place_area.height())
+    placed.height().clamp(1, inner.height())
   };
 
   match anchor {
     ResizeAnchor::At(position) | ResizeAnchor::Panel(position) => {
-      position_in(position, width, height, &place_area)
+      position_in(position, width, height, &inner)
     }
     ResizeAnchor::Free => {
       let center = actual.center_point();
@@ -2635,43 +2627,71 @@ mod tests {
   fn resizes_panel_by_its_free_edge_only() {
     use ScratchpadPosition::{Bottom, Right};
 
-    let margin = length("20px");
+    // `AREA` is inside 20px outer gaps of this working area.
+    let working = Rect::from_xy(-20, -20, 1040, 840);
 
-    // A right panel moves only its left edge, and stays full height
-    // and flush against the area's edge despite the margin.
-    let grown = resized_scratchpad_rect(
-      &ScratchpadFrame::at(Rect::from_xy(700, 0, 300, 800)),
-      ResizeAnchor::Panel(Right),
-      SizeChange::Grow,
-      &length("5%"),
-      &margin,
-      &AREA,
-      None,
-    );
-    assert_eq!(grown, Rect::from_xy(650, 0, 350, 800));
+    // Resized like its dock, then stretched over the working area.
+    let resize_panel = |placed: Rect, edge, change| {
+      let docked = resized_scratchpad_rect(
+        &ScratchpadFrame::at(placed),
+        ResizeAnchor::Panel(edge),
+        change,
+        &length("5%"),
+        &length("0px"),
+        &AREA,
+        None,
+      );
+      panel_rect(edge, &docked, &working)
+    };
 
-    let shrunk = resized_scratchpad_rect(
-      &ScratchpadFrame::at(Rect::from_xy(0, 600, 1000, 200)),
-      ResizeAnchor::Panel(Bottom),
-      SizeChange::Shrink,
-      &length("5%"),
-      &margin,
-      &AREA,
-      None,
+    // A right panel moves only its left edge, and stays full height and
+    // flush against the working area's edge, without outer gaps.
+    assert_eq!(
+      resize_panel(
+        Rect::from_xy(720, -20, 300, 840),
+        Right,
+        SizeChange::Grow
+      ),
+      Rect::from_xy(670, -20, 350, 840)
     );
-    assert_eq!(shrunk, Rect::from_xy(0, 640, 1000, 160));
 
-    // Its thickness stays within the margins, like its dock's.
-    let full = resized_scratchpad_rect(
-      &ScratchpadFrame::at(Rect::from_xy(50, 0, 950, 800)),
-      ResizeAnchor::Panel(Right),
-      SizeChange::Grow,
-      &length("5%"),
-      &margin,
-      &AREA,
-      None,
+    assert_eq!(
+      resize_panel(
+        Rect::from_xy(-20, 620, 1040, 200),
+        Bottom,
+        SizeChange::Shrink
+      ),
+      Rect::from_xy(-20, 660, 1040, 160)
     );
-    assert_eq!(full, Rect::from_xy(40, 0, 960, 800));
+
+    // Its thickness stays within the dock's area, like its dock's.
+    assert_eq!(
+      resize_panel(
+        Rect::from_xy(70, -20, 950, 840),
+        Right,
+        SizeChange::Grow
+      ),
+      Rect::from_xy(20, -20, 1000, 840)
+    );
+  }
+
+  #[test]
+  fn panel_differs_from_dock_without_margin() {
+    use ScratchpadPosition::{Left, Top};
+
+    // A stash window docked without margin already fills `AREA` along
+    // its edge; its panel also covers the outer gaps.
+    let working = Rect::from_xy(-20, -20, 1040, 840);
+
+    let docked_left = default_rect(Left);
+    let left = panel_rect(Left, &docked_left, &working);
+    assert_ne!(left, docked_left);
+    assert_eq!(left, Rect::from_xy(-20, -20, 300, 840));
+
+    let docked_top = default_rect(Top);
+    let top = panel_rect(Top, &docked_top, &working);
+    assert_ne!(top, docked_top);
+    assert_eq!(top, Rect::from_xy(-20, -20, 1040, 320));
   }
 
   #[test]

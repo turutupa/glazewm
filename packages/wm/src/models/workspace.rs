@@ -150,6 +150,12 @@ impl Workspace {
     )
   }
 
+  /// Gets the bounds of a workspace without any outer gaps: the monitor's
+  /// working area (inside appbars such as a status bar).
+  pub fn working_area_rect(&self) -> anyhow::Result<Rect> {
+    self.workspace_rect_with_gap_config(&RectDelta::zero())
+  }
+
   /// Gets the maximum bounds of a workspace considering both `outer_gap`
   /// and `single_window_outer_gap` config values.
   pub fn max_workspace_rect(&self) -> anyhow::Result<Rect> {
