@@ -15,13 +15,13 @@ use crate::{
   animations::AnimationKind,
   commands::{
     container::{flatten_split_container, move_container_within_tree},
-    window::{end_zoom, update_window_state},
+    window::update_window_state,
   },
   drag_preview::{
     clear_invalid_drag_preview, start_drag_preview, update_drag_preview,
   },
   events::handle_window_moved_or_resized_end,
-  models::{Monitor, NonTilingWindow, TilingWindow, WindowContainer},
+  models::{Monitor, NonTilingWindow, WindowContainer},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -270,20 +270,11 @@ pub fn handle_window_moved_or_resized(
 
     // A zoomed window covers its monitor on purpose, so only maximizing it
     // makes it fullscreen.
-    let zoom = window.as_tiling_window().and_then(TilingWindow::zoom);
+    let is_zoomed = window
+      .as_tiling_window()
+      .is_some_and(|window| window.zoom().is_some());
 
-    // A maximized zoom is maximized by the WM, and un-maximizing it (e.g.
-    // with the restore button) ends the zoom.
-    if zoom.as_ref().is_some_and(|zoom| zoom.maximized) {
-      if !is_maximized && old_is_maximized {
-        let workspace = window.workspace().context("No workspace.")?;
-        end_zoom(&workspace, state);
-      }
-
-      return Ok(());
-    }
-
-    let should_fullscreen = if zoom.is_some() {
+    let should_fullscreen = if is_zoomed {
       false
     } else if is_scratchpad {
       let bounds = nearest_monitor.native_properties().bounds;

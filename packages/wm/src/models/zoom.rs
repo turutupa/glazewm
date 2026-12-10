@@ -9,13 +9,8 @@ pub struct Zoom {
   /// ID of the zoomed tiling window.
   pub window_id: Uuid,
 
-  /// Whether the window is maximized (filling the monitor's working area,
-  /// leaving the taskbar visible) instead of covering the whole monitor.
-  ///
-  /// # Platform-specific
-  ///
-  /// - **Windows**: The OS maximizes the window if it has a maximize
-  ///   button, so it looks like any maximized window.
+  /// Whether the window fills the monitor's working area (leaving the
+  /// taskbar visible) instead of the whole monitor.
   pub maximized: bool,
 
   /// Tiling windows of the workspace when the zoom started. A tiling
