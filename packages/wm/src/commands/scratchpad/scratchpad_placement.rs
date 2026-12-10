@@ -79,6 +79,20 @@ pub fn shown_position(
     .map_or_else(|| configured_position(entry, config), |dock| dock.edge)
 }
 
+/// Gets the edge a scratchpad window is shown at as a full-edge panel,
+/// or `None` if it isn't shown as one.
+pub fn shown_panel_edge(
+  entry: &ScratchpadEntry,
+  state: &WmState,
+  config: &UserConfig,
+) -> Option<ScratchpadPosition> {
+  state
+    .scratchpads
+    .dock(&entry.placement_key())
+    .filter(|dock| dock.is_panel() && remembers_placement(entry, config))
+    .map(|dock| dock.edge)
+}
+
 /// Gets the placement of a scratchpad window from its config, ignoring
 /// any placement the user gave it.
 ///

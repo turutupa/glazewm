@@ -110,6 +110,8 @@ mod tests {
     assert!(!animations.workspace_switch.enabled);
     assert!(!animations.window_focus.enabled);
     assert!(!animations.scratchpad.enabled);
+    assert!(!animations.scratchpad_slide.enabled);
+    assert_eq!(animations.scratchpad_slide.duration_ms, 180);
     assert!(!animations.scratchpad_resize.enabled);
     assert_eq!(animations.scratchpad_resize.duration_ms, 120);
     assert_eq!(

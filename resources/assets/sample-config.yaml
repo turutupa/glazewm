@@ -160,6 +160,16 @@ animations:
     duration_ms: 150
     easing: 'ease_out_cubic'
 
+  # Slide a scratchpad in its full-edge panel state in and out like a
+  # drawer: from fully off its monitor's edge when shown, and back out to
+  # that edge when hidden. Toggling it mid-slide turns it around. Used
+  # for panels instead of `scratchpad`; docked and floating scratchpads
+  # are unaffected.
+  scratchpad_slide:
+    enabled: false
+    duration_ms: 180
+    easing: 'ease_out_cubic'
+
   # Grow or shrink a scratchpad window smoothly with `resize-scratchpad`.
   # Apps that redraw slowly (e.g. browsers) can stutter while resized
   # frame by frame. A key held down restarts it from where it is.

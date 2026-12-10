@@ -1,22 +1,28 @@
+#[cfg(target_os = "windows")]
+use std::time::Duration;
+
 use anyhow::Context;
 use tracing::{info, warn};
 #[cfg(target_os = "windows")]
 use wm_common::HideMethod;
 use wm_common::{DisplayState, WindowState};
 #[cfg(target_os = "windows")]
-use wm_platform::NativeWindowWindowsExt;
+use wm_platform::{NativeWindow, NativeWindowWindowsExt};
 
-use super::has_scratchpad_focus;
+use super::{has_scratchpad_focus, shown_panel_edge};
 #[cfg(target_os = "windows")]
-use crate::animations::AnimationKind;
+use crate::animations::{
+  drawer_hidden_frame, move_animation_steps, AnimationKind, SlideSide,
+};
 use crate::{
+  animations::drawer_side,
   commands::{
     container::{detach_container, set_focused_descendant},
     window::update_window_state,
     workspace::deactivate_workspace,
   },
   models::{Container, NonTilingWindow, WindowContainer, Workspace},
-  traits::{CommonGetters, WindowGetters},
+  traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
 };
@@ -56,6 +62,15 @@ pub fn hide_scratchpad(
 
   let workspace = window.workspace().context("No workspace.")?;
 
+  // A full-edge panel slides out to its edge like a drawer, if enabled.
+  // LINT: `drawer_side` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  let drawer_side = state
+    .scratchpads
+    .by_window_id(window_id)
+    .and_then(|entry| shown_panel_edge(entry, state, config))
+    .and_then(drawer_side);
+
   // Get the container to focus once the window is removed. This is `None`
   // if the window isn't focused, e.g. when it hides because another
   // window got focus, which then keeps it.
@@ -71,7 +86,16 @@ pub fn hide_scratchpad(
       .cancel(window.native().id(), AnimationKind::Focus);
   }
 
-  hide_native_window(&window, &workspace, state, config);
+  #[cfg(target_os = "windows")]
+  let is_sliding_out = drawer_side
+    .is_some_and(|side| slide_out_drawer(&window, side, state, config));
+
+  #[cfg(not(target_os = "windows"))]
+  let is_sliding_out = false;
+
+  if !is_sliding_out {
+    hide_native_window(&window, &workspace, state, config);
+  }
 
   detach_container(window.clone().into())?;
   window.set_display_state(DisplayState::Hidden);
@@ -161,6 +185,102 @@ fn is_minimized(container: &Container) -> bool {
     .is_ok_and(|window| window.state() == WindowState::Minimized)
 }
 
+/// Hides the native window where it is, with the given hide method:
+/// cloaked (and taken off the taskbar unless `show_all_in_taskbar`) or
+/// hidden. Does nothing for `HideMethod::PlaceInCorner`, which moves it
+/// instead. Failures are logged, since the window might already be gone.
+#[cfg(target_os = "windows")]
+fn hide_native_in_place(
+  native: &NativeWindow,
+  hide_method: &HideMethod,
+  show_all_in_taskbar: bool,
+) {
+  let result = match hide_method {
+    HideMethod::Cloak => native.set_cloaked(true).and_then(|()| {
+      if show_all_in_taskbar {
+        Ok(())
+      } else {
+        native.set_taskbar_visibility(false)
+      }
+    }),
+    HideMethod::Hide => native.hide(),
+    HideMethod::PlaceInCorner => Ok(()),
+  };
+
+  if let Err(err) = result {
+    warn!("Failed to hide scratchpad window: {err}");
+  }
+}
+
+/// Starts sliding a shown full-edge panel out to its edge like a drawer
+/// (`animations.scratchpad_slide`), hiding it once it's off its monitor.
+///
+/// The slide starts where the window is, so a panel hidden while still
+/// sliding in turns around. Showing it again during the slide cancels
+/// it, and it slides back in from where it is (see `drawer_start`).
+///
+/// Returns `false` without starting anything if the slide is off, the
+/// hide method is `PlaceInCorner` (which moves hidden windows itself), or
+/// the window isn't shown; the caller then hides it right away.
+#[cfg(target_os = "windows")]
+fn slide_out_drawer(
+  window: &NonTilingWindow,
+  side: SlideSide,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> bool {
+  let slide_config = &config.value.animations.scratchpad_slide;
+  let hide_method = config.value.general.hide_method.clone();
+
+  if !slide_config.enabled
+    || hide_method == HideMethod::PlaceInCorner
+    || window.display_state() != DisplayState::Shown
+  {
+    return false;
+  }
+
+  // Same coordinate space as the frames `platform_sync` animates, which
+  // include shadow borders.
+  let Ok(current) = window.native().frame_with_shadows() else {
+    return false;
+  };
+
+  let Ok(shown) = window.to_rect().and_then(|rect| {
+    Ok(rect.apply_delta(&window.total_border_delta()?, None))
+  }) else {
+    return false;
+  };
+
+  let native = window.native().clone();
+  let mut steps = move_animation_steps(
+    native.clone(),
+    current,
+    drawer_hidden_frame(&shown, side),
+    false,
+    Duration::ZERO,
+    false,
+  );
+
+  // Once off its edge, it's hidden there. A cancelled slide isn't hidden:
+  // it's cancelled by the window being shown (or hidden) again.
+  let mut move_to_end = steps.finish;
+  let show_all_in_taskbar = config.value.general.show_all_in_taskbar;
+  steps.finish = Box::new(move || {
+    move_to_end();
+    hide_native_in_place(&native, &hide_method, show_all_in_taskbar);
+  });
+
+  state.animations.start(
+    window.native().id(),
+    AnimationKind::Move,
+    Duration::from_millis(u64::from(slide_config.duration_ms)),
+    slide_config.easing,
+    steps,
+  );
+
+  true
+}
+
 /// Hides the native window with the configured hide method. Failures are
 /// logged, since the window might already be gone.
 fn hide_native_window(
@@ -175,23 +295,12 @@ fn hide_native_window(
   #[cfg(target_os = "windows")]
   {
     let hide_method = &config.value.general.hide_method;
-    let native = window.native();
 
-    let result = match hide_method {
-      HideMethod::Cloak => native.set_cloaked(true).and_then(|()| {
-        if config.value.general.show_all_in_taskbar {
-          Ok(())
-        } else {
-          native.set_taskbar_visibility(false)
-        }
-      }),
-      HideMethod::Hide => native.hide(),
-      HideMethod::PlaceInCorner => Ok(()),
-    };
-
-    if let Err(err) = result {
-      warn!("Failed to hide scratchpad window: {err}");
-    }
+    hide_native_in_place(
+      &window.native(),
+      hide_method,
+      config.value.general.show_all_in_taskbar,
+    );
 
     if *hide_method != HideMethod::PlaceInCorner {
       return;

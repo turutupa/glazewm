@@ -20,8 +20,8 @@ use wm_platform::{WindowId, WindowZOrder};
 
 #[cfg(target_os = "windows")]
 use crate::animations::{
-  focus_animation, move_animation_steps, slide_start_frame, AnimationKind,
-  FocusAnimation,
+  drawer_start, focus_animation, move_animation_steps, slide_start_frame,
+  AnimationKind, FocusAnimation,
 };
 use crate::{
   animations::{
@@ -617,7 +617,7 @@ fn redraw_containers(
     let move_hint = if let Some(slide) = slide_in {
       MoveHint::SlideIn(slide)
     } else if let Some(reveal) = reveal {
-      MoveHint::Reveal(reveal.side)
+      MoveHint::Reveal(reveal)
     } else if zoom_changes.contains(&window.id())
       && window.display_state() == DisplayState::Shown
     {
@@ -948,9 +948,9 @@ enum MoveHint<'a> {
   /// Slides in as part of a workspace switch (`workspace_switch`).
   SlideIn(&'a WorkspaceSlide),
 
-  /// Slides in from the given side as a scratchpad being shown
-  /// (`scratchpad`).
-  Reveal(SlideSide),
+  /// Slides in as a scratchpad being shown (`scratchpad`, or
+  /// `scratchpad_slide` for a drawer).
+  Reveal(ScratchpadReveal),
 
   /// Grows or shrinks as a scratchpad resized with `resize-scratchpad`
   /// (`scratchpad_resize`).
@@ -1010,9 +1010,9 @@ fn move_animation_start(
         .then(|| slide_in_start(window, target, workspace_slide, config))
         .flatten();
     }
-    MoveHint::Reveal(side) => {
+    MoveHint::Reveal(reveal) => {
       return is_positionable
-        .then(|| reveal_start(window, target, side, config))
+        .then(|| reveal_start(window, target, reveal, config))
         .flatten();
     }
     MoveHint::Resize => {
@@ -1168,12 +1168,14 @@ fn slide_in_start(
 }
 
 /// Gets where a scratchpad window being shown starts sliding in from:
-/// slightly past its target, toward the given side.
+/// slightly past its target, toward the side of the reveal. A drawer
+/// starts fully off its edge, or where it is if it's still sliding out,
+/// so that a toggle mid-slide turns it around (see `drawer_start`).
 #[cfg(target_os = "windows")]
 fn reveal_start(
   window: &WindowContainer,
   target: &Rect,
-  side: SlideSide,
+  reveal: ScratchpadReveal,
   config: &UserConfig,
 ) -> Option<MoveAnimationStart> {
   // With `HideMethod::PlaceInCorner`, a window only counts as shown once a
@@ -1183,12 +1185,24 @@ fn reveal_start(
     return None;
   }
 
+  if reveal.is_drawer {
+    // Same coordinate space as `target`, which includes shadow borders.
+    let current = window.native().frame_with_shadows().ok();
+
+    return Some(MoveAnimationStart {
+      from: drawer_start(current.as_ref(), target, reveal.side),
+      animate_size: false,
+      config: config.value.animations.scratchpad_slide.clone(),
+      delay: Duration::ZERO,
+    });
+  }
+
   let workspace_rect = window.workspace()?.max_workspace_rect().ok()?;
 
   Some(MoveAnimationStart {
     from: slide_start_frame(
       target,
-      side,
+      reveal.side,
       workspace_rect.width(),
       workspace_rect.height(),
     ),

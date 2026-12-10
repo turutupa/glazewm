@@ -46,6 +46,11 @@ pub struct AnimationsConfig {
   /// that it's shown at.
   pub scratchpad: MoveAnimationConfig,
 
+  /// Animation of a scratchpad in its full-edge panel state sliding in
+  /// from fully off its edge when shown, and back out when hidden, like
+  /// a drawer. Used for panels instead of `scratchpad`.
+  pub scratchpad_slide: MoveAnimationConfig,
+
   /// Animation of a scratchpad window growing or shrinking with
   /// `resize-scratchpad`. Its size is animated along with its position.
   pub scratchpad_resize: MoveAnimationConfig,

@@ -1,10 +1,13 @@
 use anyhow::Context;
 use tracing::info;
 use uuid::Uuid;
-use wm_common::{FloatingStateConfig, WindowState};
+use wm_common::{
+  AnimationsConfig, FloatingStateConfig, ScratchpadPosition, WindowState,
+};
 
 use super::{
-  is_dialog_of, remembers_placement, scratchpad_placement, shown_position,
+  is_dialog_of, remembers_placement, scratchpad_placement,
+  shown_panel_edge, shown_position,
 };
 use crate::{
   animations::ScratchpadReveal,
@@ -17,6 +20,31 @@ use crate::{
   user_config::UserConfig,
   wm_state::WmState,
 };
+
+/// Gets how a hidden scratchpad window slides in when shown, if at all.
+///
+/// A full-edge panel (at `panel_edge`) slides in like a drawer with
+/// `animations.scratchpad_slide`, and not at all while that's off. Other
+/// scratchpads slide in from the edge of `position` with
+/// `animations.scratchpad`.
+fn reveal_for(
+  window_id: Uuid,
+  position: ScratchpadPosition,
+  panel_edge: Option<ScratchpadPosition>,
+  animations: &AnimationsConfig,
+) -> Option<ScratchpadReveal> {
+  match panel_edge {
+    Some(edge) => animations
+      .scratchpad_slide
+      .enabled
+      .then(|| ScratchpadReveal::drawer(window_id, edge))
+      .flatten(),
+    None => animations
+      .scratchpad
+      .enabled
+      .then(|| ScratchpadReveal::new(window_id, position)),
+  }
+}
 
 /// Shows a scratchpad window on the focused workspace, floating on top
 /// at the scratchpad's position, and focuses it.
@@ -59,6 +87,7 @@ pub fn show_scratchpad(
     .by_window_id(window_id)
     .context("Window is not a scratchpad.")?;
   let reveal_position = shown_position(entry, state, config);
+  let panel_edge = shown_panel_edge(entry, state, config);
 
   info!(
     "Showing scratchpad: {}",
@@ -83,10 +112,12 @@ pub fn show_scratchpad(
     if let Some(stashed) = state.scratchpads.take_stashed(window_id) {
       // Only hidden windows slide in, from the edge they're shown at. A
       // shown one is just put in place.
-      if config.value.animations.scratchpad.enabled {
-        state.pending_scratchpad_reveal =
-          Some(ScratchpadReveal::new(window_id, reveal_position));
-      }
+      state.pending_scratchpad_reveal = reveal_for(
+        window_id,
+        reveal_position,
+        panel_edge,
+        &config.value.animations,
+      );
 
       attach_stashed_window(stashed, &target_workspace, state)?
     } else {
@@ -193,4 +224,57 @@ fn scratchpad_window(
     .container_by_id(window_id)
     .and_then(|container| container.as_window_container().ok())
     .context("Scratchpad window is not in the container tree.")
+}
+
+#[cfg(test)]
+mod tests {
+  use uuid::Uuid;
+  use wm_common::{AnimationsConfig, ScratchpadPosition};
+
+  use super::reveal_for;
+  use crate::animations::SlideSide;
+
+  /// Animations with the given reveal and drawer slides switched on.
+  fn animations(scratchpad: bool, slide: bool) -> AnimationsConfig {
+    let mut animations = AnimationsConfig::default();
+    animations.scratchpad.enabled = scratchpad;
+    animations.scratchpad_slide.enabled = slide;
+    animations
+  }
+
+  #[test]
+  fn panels_slide_like_drawers_only_with_scratchpad_slide() {
+    use ScratchpadPosition::Left;
+    let id = Uuid::new_v4();
+
+    let drawer =
+      reveal_for(id, Left, Some(Left), &animations(false, true))
+        .expect("drawer");
+    assert!(drawer.is_drawer);
+    assert_eq!(drawer.side, SlideSide::Left);
+
+    // `scratchpad` alone doesn't slide panels.
+    assert_eq!(
+      reveal_for(id, Left, Some(Left), &animations(true, false)),
+      None
+    );
+  }
+
+  #[test]
+  fn docked_and_floating_keep_their_reveal() {
+    use ScratchpadPosition::{Center, Left};
+    let id = Uuid::new_v4();
+
+    // `scratchpad_slide` doesn't change them.
+    assert_eq!(reveal_for(id, Left, None, &animations(false, true)), None);
+
+    let docked =
+      reveal_for(id, Left, None, &animations(true, true)).expect("reveal");
+    assert!(!docked.is_drawer);
+    assert_eq!(docked.side, SlideSide::Left);
+
+    let centered = reveal_for(id, Center, None, &animations(true, false))
+      .expect("reveal");
+    assert_eq!(centered.side, SlideSide::Top);
+  }
 }
