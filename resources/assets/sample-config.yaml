@@ -236,7 +236,7 @@ window_behavior:
 
   # Whether `set-fullscreen` and `toggle-fullscreen` zoom tiling windows
   # instead of taking them out of the layout. A zoomed window fills its
-  # monitor (its working area with `--maximized`), but keeps its place in
+  # monitor (or is maximized with `--maximized`), but keeps its place in
   # the layout, so the other windows don't move. The zoom ends as soon as
   # another tiling window of the workspace gets focus or joins the
   # workspace.

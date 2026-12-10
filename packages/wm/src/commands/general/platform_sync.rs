@@ -775,6 +775,20 @@ fn reposition_window(
         WS_MAXIMIZEBOX,
       };
 
+      // Whether the window is maximized by the OS: a maximized fullscreen
+      // window, or a maximized zoom (which then looks the same as a
+      // maximized window, e.g. without the border Windows draws around
+      // windows that aren't maximized).
+      let maximizes =
+        match &window.state() {
+          WindowState::Fullscreen(fullscreen) => fullscreen.maximized,
+          WindowState::Tiling => window
+            .as_tiling_window()
+            .and_then(TilingWindow::zoom)
+            .is_some_and(|zoom| zoom.maximized),
+          _ => false,
+        } && window.native().has_window_style(WS_MAXIMIZEBOX);
+
       // Restore window if it's minimized/maximized and shouldn't be. This
       // is needed to be able to move and resize it.
       let should_restore = match &window.state() {
@@ -789,7 +803,7 @@ fn reposition_window(
         WindowState::Minimized => false,
         _ => {
           window.native().is_minimized()?
-            || window.native().is_maximized()?
+            || !maximizes && window.native().is_maximized()?
         }
       };
 
@@ -813,15 +827,25 @@ fn reposition_window(
             window.native().minimize()?;
           }
         }
-        WindowState::Fullscreen(fullscreen)
-          if fullscreen.maximized
-            && window.native().has_window_style(WS_MAXIMIZEBOX) =>
-        {
+        WindowState::Fullscreen(_) if maximizes => {
           if !window.native().is_maximized()? {
             window.native().maximize()?;
           }
 
           window.native().set_window_pos(z_order, &rect, swp_flags)?;
+        }
+        // A maximized zoom keeps the OS's maximized frame, so only its
+        // z-order is updated.
+        WindowState::Tiling if maximizes => {
+          if !window.native().is_maximized()? {
+            window.native().maximize()?;
+          }
+
+          window.native().set_window_pos(
+            z_order,
+            &rect,
+            swp_flags | SWP_NOMOVE | SWP_NOSIZE,
+          )?;
         }
         // Already moving to the target, so only its z-order is updated. A
         // window still waiting to slide in stays hidden until it starts.
