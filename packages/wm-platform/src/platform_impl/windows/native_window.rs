@@ -9,9 +9,10 @@ use windows::{
     Graphics::{
       Dwm::{
         DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
-        DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
-        DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+        DWMWA_CLOAKED, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
+        DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+        DWMWCP_ROUNDSMALL,
       },
       Gdi::{
         RedrawWindow, HRGN, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
@@ -655,6 +656,25 @@ impl NativeWindow {
       None => DWMWA_COLOR_NONE,
     };
 
+    unsafe {
+      #[allow(clippy::cast_possible_truncation)]
+      DwmSetWindowAttribute(
+        self.hwnd(),
+        DWMWA_BORDER_COLOR,
+        std::ptr::from_ref(&bgr).cast(),
+        std::mem::size_of::<u32>() as u32,
+      )?;
+    }
+
+    Ok(())
+  }
+
+  /// Implements [`NativeWindowWindowsExt::reset_border_color`].
+  pub(crate) fn reset_border_color(&self) -> crate::Result<()> {
+    let bgr = DWMWA_COLOR_DEFAULT;
+
+    // SAFETY: `bgr` is a `u32` that outlives the call, and its size is
+    // the one passed.
     unsafe {
       #[allow(clippy::cast_possible_truncation)]
       DwmSetWindowAttribute(

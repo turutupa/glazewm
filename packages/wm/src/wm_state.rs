@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{collections::HashSet, time::Instant};
 
 use anyhow::Context;
 use tokio::sync::mpsc::{self};
@@ -80,6 +80,11 @@ pub struct WmState {
   /// is updated.
   pub pending_zoom_changes: Vec<Uuid>,
 
+  /// IDs of the windows shown without border and with square corners,
+  /// since they fill their screen (zoomed or fullscreen). Used to restore
+  /// their window effects once they no longer do.
+  pub screen_filling_windows: HashSet<Uuid>,
+
   /// Time since a previously focused window was unmanaged or minimized.
   ///
   /// Used to decide whether to override incoming focus events.
@@ -135,6 +140,7 @@ impl WmState {
       pending_scratchpad_reveal: None,
       pending_scratchpad_resize: None,
       pending_zoom_changes: Vec::new(),
+      screen_filling_windows: HashSet::new(),
       recent_workspace_name: None,
       pending_launches: Vec::new(),
       unmanaged_or_minimized_timestamp: None,

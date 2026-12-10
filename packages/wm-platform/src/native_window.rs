@@ -303,6 +303,14 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn set_border_color(&self, color: Option<&Color>) -> crate::Result<()>;
 
+  /// Gives the window's border back the color the OS would give it (e.g.
+  /// the accent color), undoing `set_border_color`.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn reset_border_color(&self) -> crate::Result<()>;
+
   /// Sets the corner style of the window.
   ///
   /// # Platform-specific
@@ -430,6 +438,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn set_border_color(&self, color: Option<&Color>) -> crate::Result<()> {
     self.inner.set_border_color(color)
+  }
+
+  fn reset_border_color(&self) -> crate::Result<()> {
+    self.inner.reset_border_color()
   }
 
   fn set_corner_style(

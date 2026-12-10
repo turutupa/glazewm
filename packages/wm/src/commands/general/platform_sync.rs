@@ -674,6 +674,30 @@ fn redraw_containers(
           tracing::warn!("Failed to mark window as fullscreen: {}", err);
         }
       }
+
+      // A window that starts or stops filling its screen gets its window
+      // effects again, which leave out the border and rounded corners
+      // while it fills it (see `fills_screen`).
+      let fills_screen = fills_screen(window);
+
+      if fills_screen
+        != state.screen_filling_windows.contains(&window.id())
+      {
+        if fills_screen {
+          state.screen_filling_windows.insert(window.id());
+        } else {
+          state.screen_filling_windows.remove(&window.id());
+          reset_unconfigured_effects(window, config);
+        }
+
+        apply_window_effects(
+          window,
+          window.id() == focused_container.id(),
+          AnimatedEffects::default(),
+          &mut state.animations,
+          config,
+        );
+      }
     }
 
     // Skip setting taskbar visibility if the window is hidden (has no
@@ -1416,6 +1440,10 @@ fn apply_focused_window_effects(
     if let Some((animation_config, animation)) =
       animation_config.and_then(|animation_config| {
         focus_animation_for(window, &animation_config, config)
+          // A window that fills its screen has no border to animate.
+          .filter(|animation| {
+            !(animation.animates_border && fills_screen(window))
+          })
           .map(|animation| (animation_config, animation))
       })
     {
@@ -1592,11 +1620,23 @@ fn apply_window_effects(
     &window_effects.other_windows
   };
 
+  // A window that fills its screen looks like a maximized window: no
+  // border and square corners, whatever the effects config.
+  #[cfg(target_os = "windows")]
+  let fills_screen = fills_screen(window);
+
+  #[cfg(target_os = "windows")]
+  if fills_screen {
+    _ = window.native().set_border_color(None);
+    _ = window.native().set_corner_style(&CornerStyle::Square);
+  }
+
   // Skip if both focused + non-focused window effects are disabled.
   #[cfg(target_os = "windows")]
   if (window_effects.focused_window.border.enabled
     || window_effects.other_windows.border.enabled)
     && !animated_effects.border
+    && !fills_screen
   {
     apply_border_effect(window, effect_config);
   }
@@ -1609,8 +1649,9 @@ fn apply_window_effects(
   }
 
   #[cfg(target_os = "windows")]
-  if window_effects.focused_window.corner_style.enabled
-    || window_effects.other_windows.corner_style.enabled
+  if (window_effects.focused_window.corner_style.enabled
+    || window_effects.other_windows.corner_style.enabled)
+    && !fills_screen
   {
     apply_corner_effect(window, effect_config);
   }
@@ -1621,6 +1662,42 @@ fn apply_window_effects(
     && !animated_effects.transparency
   {
     apply_transparency_effect(window, effect_config);
+  }
+}
+
+/// Gets whether a window fills its screen as a GlazeWM fullscreen: zoomed
+/// or fullscreen. Like maximized windows, such windows are shown without
+/// border and with square corners.
+#[cfg(target_os = "windows")]
+fn fills_screen(window: &WindowContainer) -> bool {
+  match window {
+    WindowContainer::TilingWindow(window) => window.zoom().is_some(),
+    WindowContainer::NonTilingWindow(window) => {
+      matches!(window.state(), WindowState::Fullscreen(_))
+    }
+  }
+}
+
+/// Gives a window that no longer fills its screen back the border and
+/// corners the OS would give it, where the effects config doesn't set
+/// them (see `apply_window_effects`).
+#[cfg(target_os = "windows")]
+fn reset_unconfigured_effects(
+  window: &WindowContainer,
+  config: &UserConfig,
+) {
+  let window_effects = &config.value.window_effects;
+
+  if !window_effects.focused_window.border.enabled
+    && !window_effects.other_windows.border.enabled
+  {
+    _ = window.native().reset_border_color();
+  }
+
+  if !window_effects.focused_window.corner_style.enabled
+    && !window_effects.other_windows.corner_style.enabled
+  {
+    _ = window.native().set_corner_style(&CornerStyle::Default);
   }
 }
 
@@ -1691,11 +1768,55 @@ fn apply_transparency_effect(
 mod tests {
   use std::time::Duration;
 
+  use wm_common::{
+    FloatingStateConfig, FullscreenStateConfig, WindowState,
+  };
   use wm_platform::{WindowId, WindowZOrder};
 
   use super::{
-    accordion_slide_order, accordion_slide_step, stacked_z_orders,
+    accordion_slide_order, accordion_slide_step, fills_screen,
+    stacked_z_orders,
   };
+  use crate::{
+    models::{Monitor, NonTilingWindow, TilingWindow, Workspace, Zoom},
+    traits::CommonGetters,
+  };
+
+  /// Only zoomed and fullscreen windows lose their border and rounded
+  /// corners: tiled and floating windows keep their window effects.
+  #[test]
+  fn only_zoomed_and_fullscreen_windows_fill_screen() {
+    let zoomed = TilingWindow::mock().call();
+    let tiled = TilingWindow::mock().call();
+    let floating = NonTilingWindow::mock()
+      .state(WindowState::Floating(FloatingStateConfig::default()))
+      .call();
+    let fullscreen = NonTilingWindow::mock()
+      .state(WindowState::Fullscreen(FullscreenStateConfig::default()))
+      .call();
+
+    let workspace = Workspace::mock()
+      .tiling_containers(vec![zoomed.clone().into(), tiled.clone().into()])
+      .non_tiling_windows(vec![floating.clone(), fullscreen.clone()])
+      .call();
+
+    let _monitor =
+      Monitor::mock().workspaces(vec![workspace.clone()]).call();
+
+    workspace.set_zoom(Some(Zoom {
+      window_id: zoomed.id(),
+      maximized: true,
+      tiling_window_ids: vec![zoomed.id(), tiled.id()],
+    }));
+
+    assert!(fills_screen(&zoomed.clone().into()));
+    assert!(!fills_screen(&tiled.into()));
+    assert!(!fills_screen(&floating.into()));
+    assert!(fills_screen(&fullscreen.into()));
+
+    workspace.set_zoom(None);
+    assert!(!fills_screen(&zoomed.into()));
+  }
 
   /// Bug report: focusing a window beside an accordion placed every
   /// accordion window right after the focused one, the least recently

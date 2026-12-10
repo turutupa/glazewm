@@ -621,6 +621,8 @@ window_behavior:
   fullscreen_as_zoom: false
 ```
 
+On Windows, zoomed and fullscreen windows are shown like maximized windows: without a border and with square corners, whatever `window_effects` sets.
+
 To have a workspace's only window fill the screen, while two or more windows tile as usual, set each side of `gaps.single_window_outer_gap` (`top`, `right`, `bottom`, `left`) to `"0px"`.
 
 ### Config: Binding modes
