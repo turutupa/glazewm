@@ -1665,8 +1665,8 @@ fn apply_window_effects(
   }
 }
 
-/// Gets whether a window fills its screen as a GlazeWM fullscreen: zoomed
-/// or fullscreen. Like maximized windows, such windows are shown without
+/// Gets whether the WM makes a window fill its screen: zoomed or
+/// fullscreen. Like maximized windows, such windows are shown without
 /// border and with square corners.
 #[cfg(target_os = "windows")]
 fn fills_screen(window: &WindowContainer) -> bool {
