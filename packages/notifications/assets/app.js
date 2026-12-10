@@ -314,7 +314,7 @@
         var content = open || state.expandAll
           ? itemList(g, title)
           : '<div class="it pv2">' + rich(itemText(g, newestItem(g), title)) + "</div>";
-        return '<div class="acc' + (open ? " sel" : "") + (g.low ? " low" : "") + '"><div class="ah" data-key="g' + esc(g.key) + '">' + groupIcon(g) +
+        return '<div class="acc' + (open ? " sel" : "") + (g.low ? " low" : "") + '" data-key="g' + esc(g.key) + '"><div class="ah">' + groupIcon(g) +
           '<div class="nm">' + esc(title) + '</div><div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>" +
           content + (open ? actions() : "") + "</div>";
       });
