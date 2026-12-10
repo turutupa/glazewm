@@ -32,6 +32,16 @@ pub enum PageMessage {
     /// Theme ID.
     theme: String,
   },
+  /// Pin an app section to the top, or unpin it.
+  TogglePin {
+    /// Section key.
+    section: String,
+  },
+  /// Set the order of app sections (after a drag).
+  SetOrder {
+    /// Section keys, top first.
+    order: Vec<String>,
+  },
 }
 
 impl PageMessage {

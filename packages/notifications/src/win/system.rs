@@ -1,14 +1,30 @@
 //! System integration: colours, opening apps and hiding the panel.
 
-use std::{os::windows::process::CommandExt, process::Command, thread};
+use std::{
+  os::windows::process::CommandExt,
+  path::{Path, PathBuf},
+  process::{Command, Stdio},
+  thread,
+  time::{Duration, Instant},
+};
 
 use anyhow::bail;
 use url::Url;
 use windows::{
-  core::{w, HSTRING},
+  core::{w, HSTRING, PWSTR},
   Foundation::TypedEventHandler,
   Win32::{
-    Foundation::HWND,
+    Foundation::{CloseHandle, HWND},
+    System::{
+      Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
+        PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+      },
+      Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+      },
+    },
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
   },
   UI::{
@@ -126,28 +142,145 @@ fn shell_open(target: &str) -> anyhow::Result<()> {
   Ok(())
 }
 
+/// How long the `GlazeWM` CLI may take before the panel hides itself.
+const CLI_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Hides the panel through the `GlazeWM` scratchpad command.
 ///
-/// Calls `fallback` if the command cannot run or fails (e.g. `GlazeWM`
-/// is not running), so the window can hide itself.
+/// Uses the CLI of the running `GlazeWM` (another install's CLI on
+/// `PATH` may not reach it). Calls `fallback` if the command cannot run,
+/// fails or takes longer than 3 seconds, so the window can hide itself.
 pub fn hide_via_glazewm(fallback: impl FnOnce() + Send + 'static) {
-  let spawned = Command::new("glazewm")
+  let cli = running_wm_dir()
+    .and_then(|dir| cli_beside(&dir))
+    .unwrap_or_else(|| PathBuf::from("glazewm"));
+
+  let spawned = Command::new(&cli)
     .args(["command", "toggle-scratchpad", "--name", "notifications"])
     .creation_flags(CREATE_NO_WINDOW)
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
     .spawn();
 
-  match spawned {
-    Ok(mut child) => {
-      thread::spawn(move || match child.wait() {
-        Ok(status) if status.success() => {}
-        _ => fallback(),
-      });
-    }
+  let mut child = match spawned {
+    Ok(child) => child,
     Err(err) => {
       tracing::info!("GlazeWM CLI unavailable ({err}); hiding window.");
       fallback();
+      return;
     }
+  };
+
+  thread::spawn(move || {
+    let started = Instant::now();
+    loop {
+      match child.try_wait() {
+        Ok(Some(status)) if status.success() => return,
+        Ok(None) if started.elapsed() < CLI_TIMEOUT => {
+          thread::sleep(Duration::from_millis(50));
+        }
+        result => {
+          if matches!(result, Ok(None)) {
+            tracing::info!("GlazeWM CLI timed out; hiding window.");
+            let _ = child.kill();
+          }
+          fallback();
+          return;
+        }
+      }
+    }
+  });
+}
+
+/// Returns the CLI installed with `GlazeWM` in `dir`: `glazewm-cli.exe`
+/// beside it, or `cli\glazewm.exe` (the installer's layout).
+fn cli_beside(dir: &Path) -> Option<PathBuf> {
+  [
+    dir.join("glazewm-cli.exe"),
+    dir.join("cli").join("glazewm.exe"),
+  ]
+  .into_iter()
+  .find(|path| path.is_file())
+}
+
+/// Returns the folder of the running `GlazeWM` (`glazewm.exe`, not the
+/// CLI of the same name in a `cli` folder).
+fn running_wm_dir() -> Option<PathBuf> {
+  // SAFETY: Takes a snapshot of the process list; the handle is closed
+  // below.
+  let snapshot =
+    unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+
+  let mut entry = PROCESSENTRY32W {
+    dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).ok()?,
+    ..Default::default()
+  };
+
+  let mut found = None;
+
+  // SAFETY: `entry` is a valid, sized `PROCESSENTRY32W`.
+  let mut more =
+    unsafe { Process32FirstW(snapshot, &raw mut entry) }.is_ok();
+
+  while more {
+    let len = entry
+      .szExeFile
+      .iter()
+      .position(|c| *c == 0)
+      .unwrap_or(entry.szExeFile.len());
+    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+
+    if name.eq_ignore_ascii_case("glazewm.exe") {
+      let dir = process_path(entry.th32ProcessID)
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .filter(|dir| {
+          !dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("cli"))
+        });
+
+      if dir.is_some() {
+        found = dir;
+        break;
+      }
+    }
+
+    // SAFETY: As above.
+    more = unsafe { Process32NextW(snapshot, &raw mut entry) }.is_ok();
   }
+
+  // SAFETY: `snapshot` is a handle this function owns.
+  let _ = unsafe { CloseHandle(snapshot) };
+
+  found
+}
+
+/// Returns the full path of a process's exe.
+fn process_path(pid: u32) -> Option<PathBuf> {
+  // SAFETY: Opens a query-only handle, closed below.
+  let handle =
+    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+      .ok()?;
+
+  let mut buffer = [0u16; 1024];
+  let mut len = u32::try_from(buffer.len()).ok()?;
+
+  // SAFETY: `buffer` holds `len` wide characters.
+  let result = unsafe {
+    QueryFullProcessImageNameW(
+      handle,
+      PROCESS_NAME_WIN32,
+      PWSTR(buffer.as_mut_ptr()),
+      &raw mut len,
+    )
+  };
+
+  // SAFETY: `handle` is owned here.
+  let _ = unsafe { CloseHandle(handle) };
+
+  result.ok()?;
+  let len = usize::try_from(len).ok()?.min(buffer.len());
+  Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
 }
 
 #[cfg(test)]

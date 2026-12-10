@@ -28,6 +28,9 @@ pub struct Settings {
   pub theme: String,
   /// Grouped or timeline view.
   pub view: ViewMode,
+  /// App sections placed by the user (pinned or dragged), top first.
+  /// Sections not listed follow, newest first.
+  pub order: Vec<String>,
 }
 
 impl Default for Settings {
@@ -35,7 +38,37 @@ impl Default for Settings {
     Self {
       theme: "windows".to_string(),
       view: ViewMode::Grouped,
+      order: Vec::new(),
     }
+  }
+}
+
+/// Most sections kept in `order`, to bound the settings file.
+const MAX_ORDER: usize = 200;
+
+impl Settings {
+  /// Pins `section` to the top of the order, or removes it if it is
+  /// already placed.
+  pub fn toggle_pin(&mut self, section: &str) {
+    if let Some(index) = self.order.iter().position(|key| key == section) {
+      self.order.remove(index);
+    } else {
+      self.order.insert(0, section.to_string());
+      self.order.truncate(MAX_ORDER);
+    }
+  }
+
+  /// Sets the order from a drag: the given sections first, in that
+  /// order, then previously placed sections not given.
+  pub fn set_order(&mut self, order: Vec<String>) {
+    let mut next: Vec<String> = Vec::new();
+    for key in order.into_iter().chain(self.order.drain(..)) {
+      if !key.is_empty() && !next.contains(&key) {
+        next.push(key);
+      }
+    }
+    next.truncate(MAX_ORDER);
+    self.order = next;
   }
 }
 
@@ -94,9 +127,35 @@ mod tests {
     let settings = Settings {
       theme: "nord".to_string(),
       view: ViewMode::Timeline,
+      order: vec!["slack".to_string()],
     };
     let text = toml::to_string(&settings).expect("encode");
     assert_eq!(Settings::from_toml(&text).expect("decode"), settings);
+  }
+
+  #[test]
+  fn pins_and_unpins() {
+    let mut settings = Settings::default();
+    settings.toggle_pin("slack");
+    settings.toggle_pin("outlook");
+    assert_eq!(settings.order, ["outlook", "slack"]);
+    settings.toggle_pin("slack");
+    assert_eq!(settings.order, ["outlook"]);
+  }
+
+  #[test]
+  fn drag_order_keeps_other_placed_sections() {
+    let mut settings = Settings {
+      order: vec!["a".into(), "b".into(), "c".into()],
+      ..Settings::default()
+    };
+    settings.set_order(vec![
+      "c".into(),
+      "x".into(),
+      "a".into(),
+      "c".into(),
+    ]);
+    assert_eq!(settings.order, ["c", "x", "a", "b"]);
   }
 
   #[test]

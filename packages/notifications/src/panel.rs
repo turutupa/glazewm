@@ -161,6 +161,18 @@ impl Panel {
         }
         vec![Action::Render]
       }
+      PageMessage::TogglePin { section } => {
+        self.settings.toggle_pin(&section);
+        self.save();
+        self.regroup();
+        vec![Action::Render]
+      }
+      PageMessage::SetOrder { order } => {
+        self.settings.set_order(order);
+        self.save();
+        self.regroup();
+        vec![Action::Render]
+      }
     }
   }
 
@@ -186,7 +198,11 @@ impl Panel {
 
   /// Rebuilds the groups after notifications or badges change.
   fn regroup(&mut self) {
-    self.groups = build_groups(&self.notifications, &self.badges);
+    self.groups = build_groups(
+      &self.notifications,
+      &self.badges,
+      &self.settings.order,
+    );
   }
 
   /// Saves settings, logging failures.
@@ -269,6 +285,7 @@ mod tests {
     let settings = Settings {
       theme: "gone".to_string(),
       view: ViewMode::Grouped,
+      order: Vec::new(),
     };
     let panel = Panel::new(settings, None, Vec::new(), None);
     assert_eq!(panel.settings().theme, "windows");

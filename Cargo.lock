@@ -2082,6 +2082,7 @@ dependencies = [
  "anyhow",
  "clap",
  "home",
+ "regex",
  "serde",
  "serde_json",
  "tao",

@@ -4,13 +4,17 @@ A Windows notifications viewer for GlazeWM. GlazeWM draws no UI itself, so
 this is a companion exe, installed next to `glazewm-watcher.exe` and opened
 as a scratchpad (`alt+n`).
 
-It lists the toasts in the Windows action center, grouped:
+It lists the toasts in the Windows action center with one section per
+app:
 
-- **Slack** by conversation (DM, channel or group).
-- **Outlook** by sender.
-- **Everything else** by app.
-- **Low priority** (Defender, Dell updates, `Windows.SystemToast.*`) in a
-  collapsed section.
+- **Slack**: one entry per conversation (DM, channel or group).
+- **Outlook**: *Mail* by sender, *Reminders* by meeting.
+- **Other apps**: one entry per app.
+- **Low priority** (Defender, Dell updates, `Windows.SystemToast.*`): one
+  collapsed section at the bottom.
+
+Sections are sorted newest first. Pin one to the top (`p`, or the pin on
+its header) or drag headers to reorder; the order is saved.
 
 A Grouped / Timeline switch (`t`) is remembered. The layout follows the
 window size: sidebar plus content when wide and tall, an accordion when
@@ -23,7 +27,8 @@ narrow, columns when wide and short.
 | `x` | Dismiss (the group, or the item in timeline view) |
 | `/` | Search |
 | `t` | Grouped / timeline |
-| `Esc` | Hide (runs `glazewm command toggle-scratchpad --name notifications`; minimizes itself if that fails) |
+| `p` | Pin / unpin the selected app's section |
+| `Esc` | Hide (runs `toggle-scratchpad --name notifications` with the running GlazeWM's own CLI; minimizes itself if that fails or takes over 3 s) |
 
 Badges count notifications that arrived since the panel was last shown
 (since it last lost focus), not unread state.

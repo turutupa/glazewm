@@ -23,6 +23,8 @@ fn fake(
 }
 
 /// Returns the demo notifications, timed relative to `now_ms`.
+// A plain data list; splitting it would not make it clearer.
+#[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn notifications(now_ms: i64) -> Vec<RawNotification> {
   let outlook = "Microsoft.Office.OUTLOOK.EXE.15";
@@ -183,7 +185,7 @@ mod tests {
   #[test]
   fn demo_data_groups_cleanly() {
     let groups =
-      build_groups(&notifications(10_000_000), &BadgeTracker::new());
+      build_groups(&notifications(10_000_000), &BadgeTracker::new(), &[]);
     assert_eq!(groups.len(), 9);
     assert_eq!(groups.iter().filter(|g| g.low).count(), 2);
   }

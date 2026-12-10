@@ -120,25 +120,44 @@
 
   // ---- Rendering ----------------------------------------------------
 
-  function sectionName(g) {
-    if (g.source === "slack") { return "Slack"; }
-    if (g.source === "outlook") { return "Outlook"; }
-    return "Apps";
+  /** Keys of the non-low-priority app sections, in display order. */
+  function sectionOrder() {
+    var out = [];
+    state.groups.forEach(function (g) {
+      if (!g.low && out.indexOf(g.section) === -1) { out.push(g.section); }
+    });
+    return out;
+  }
+
+  /** Pins or unpins the selected entry's app section. */
+  function pinCurrent() {
+    var e = current();
+    if (e && !e.g.low) { post({ type: "togglePin", section: e.g.section }); }
   }
 
   /** Adds section headers before groups in grouped view. */
+  /** Adds a header per app section (draggable, with a pin), Outlook's
+   *  Mail / Reminders sub-headings, and one collapsed low-priority
+   *  section, before the groups in grouped view. */
   function withSections(groups, each) {
-    var h = "", last = null;
+    var h = "", lastSec = null, lastSub = null, lowDone = false;
     var lows = groups.filter(function (g) { return g.low; }).length;
     groups.forEach(function (g) {
-      var sec = g.low ? "low" : sectionName(g);
-      if (sec !== last) {
-        if (g.low) {
+      if (g.low) {
+        if (!lowDone) {
           h += '<div class="sec toggle" data-low="1">Low priority &middot; ' + lows + " " + (lowOpen || query ? "&#9662;" : "&#9656;") + "</div>";
-        } else {
-          h += '<div class="sec">' + (sec === "Apps" ? "" : tile(sec)) + esc(sec) + "</div>";
+          lowDone = true;
         }
-        last = sec;
+      } else if (g.section !== lastSec) {
+        h += '<div class="sec app" draggable="true" data-section="' + esc(g.section) + '">' + tile(g.section_name) +
+          '<span class="sn">' + esc(g.section_name) + "</span>" +
+          '<button class="pin' + (g.pinned ? " on" : "") + '" data-pin="' + esc(g.section) + '" title="' + (g.pinned ? "Unpin" : "Pin to top") + ' (p)">&#128204;</button></div>';
+        lastSec = g.section;
+        lastSub = null;
+      }
+      if (!g.low && g.sub && g.sub !== lastSub) {
+        h += '<div class="sub">' + esc(g.sub) + "</div>";
+        lastSub = g.sub;
       }
       if (!g.low || lowOpen || query) { h += each(g); }
     });
@@ -147,10 +166,17 @@
 
   function newestItem(g) { return g.items[g.items.length - 1]; }
 
+  /** Row title: the group's title, or for plain apps (the section header
+   *  already names the app) the newest notification's title. */
+  function rowTitle(g) {
+    if (g.source === "app" && !g.low) { return newestItem(g).title || g.app; }
+    return g.title;
+  }
+
   function sidebarRow(g, isSel) {
-    var last = newestItem(g);
+    var last = newestItem(g), title = rowTitle(g);
     return '<div class="row' + (isSel ? " sel" : "") + (g.low ? " low" : "") + '" data-key="g' + esc(g.key) + '">' +
-      groupIcon(g) + '<div class="tx2"><span class="nm">' + esc(g.title) + '</span><div class="pv">' + esc(last.title === g.title ? last.body : last.title) + "</div></div>" +
+      groupIcon(g) + '<div class="tx2"><span class="nm">' + esc(title) + '</span><div class="pv">' + esc(last.title === title ? last.body : last.title) + "</div></div>" +
       '<div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>";
   }
 
@@ -224,7 +250,7 @@
           return '<div class="it"><span class="tm">' + esc(when(it.time_ms)) + "</span>" + esc(g.source === "app" || g.source === "outlook" ? [it.title, it.body].filter(Boolean).join("\n") : it.body) + "</div>";
         }).join("") + actions() : "";
         return '<div class="acc' + (open ? " sel" : "") + (g.low ? " low" : "") + '"><div class="ah" data-key="g' + esc(g.key) + '">' + groupIcon(g) +
-          '<div class="nm">' + esc(g.title) + '</div><div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>" + its + "</div>";
+          '<div class="nm">' + esc(rowTitle(g)) + '</div><div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>" + its + "</div>";
       });
     }
     main.innerHTML = '<div class="acc-list" id="list">' + (h || '<div class="empty">No notifications</div>') + "</div>";
@@ -239,7 +265,7 @@
       var g = e.g;
       var its = e.it ? [e.it] : g.items.slice().reverse();
       return '<div class="col' + (i === idx ? " sel" : "") + (g.low ? " low" : "") + '" data-key="' + esc(e.key) + '"><div class="ch">' + tile(g.app) +
-        '<span class="nm">' + esc(g.title) + "</span>" + (e.it ? "" : badge(g.badge)) + '</div><div class="cis">' +
+        '<span class="nm">' + esc(e.it ? g.title : g.section_name + " · " + rowTitle(g)) + "</span>" + (e.it ? "" : badge(g.badge)) + '</div><div class="cis">' +
         its.map(function (it) {
           return '<div class="ci"><span class="tm">' + esc(when(it.time_ms)) + "</span>" + esc([it.title === g.title ? "" : it.title, it.body].filter(Boolean).join("\n")) + "</div>";
         }).join("") + "</div></div>";
@@ -341,6 +367,7 @@
       case "x": case "Delete": dismissCurrent(); break;
       case "/": search.focus(); search.select(); break;
       case "t": setView(state.view === "grouped" ? "timeline" : "grouped"); break;
+      case "p": pinCurrent(); break;
       case "Escape": post({ type: "hide" }); break;
       default: return;
     }
@@ -359,6 +386,8 @@
     var t = ev.target;
     var dismiss = t.closest("[data-dismiss]");
     if (dismiss) { post({ type: "dismiss", ids: [Number(dismiss.getAttribute("data-dismiss"))] }); return; }
+    var pin = t.closest("[data-pin]");
+    if (pin) { post({ type: "togglePin", section: pin.getAttribute("data-pin") }); return; }
     var act = t.closest("[data-act]");
     if (act) { if (act.getAttribute("data-act") === "open") { openCurrent(); } else { dismissCurrent(); } return; }
     if (t.closest("[data-low]")) { lowOpen = !lowOpen; draw(); return; }
@@ -368,6 +397,40 @@
 
   main.addEventListener("dblclick", function (ev) {
     if (ev.target.closest("[data-key]")) { openCurrent(); }
+  });
+
+  // Drag an app section's header onto another to move it there.
+  var dragged = null;
+  main.addEventListener("dragstart", function (ev) {
+    var sec = ev.target.closest && ev.target.closest("[data-section]");
+    if (!sec) { return; }
+    dragged = sec.getAttribute("data-section");
+    ev.dataTransfer.effectAllowed = "move";
+    ev.dataTransfer.setData("text/plain", dragged);
+    sec.classList.add("dragging");
+  });
+  main.addEventListener("dragover", function (ev) {
+    var sec = dragged && ev.target.closest("[data-section]");
+    if (!sec) { return; }
+    ev.preventDefault();
+    Array.prototype.forEach.call(main.querySelectorAll(".drop"), function (el) { el.classList.remove("drop"); });
+    if (sec.getAttribute("data-section") !== dragged) { sec.classList.add("drop"); }
+  });
+  main.addEventListener("dragend", function () {
+    dragged = null;
+    Array.prototype.forEach.call(main.querySelectorAll(".drop, .dragging"), function (el) { el.classList.remove("drop", "dragging"); });
+  });
+  main.addEventListener("drop", function (ev) {
+    var sec = dragged && ev.target.closest("[data-section]");
+    if (!sec) { return; }
+    ev.preventDefault();
+    var target = sec.getAttribute("data-section");
+    if (target !== dragged) {
+      var order = sectionOrder().filter(function (k) { return k !== dragged; });
+      order.splice(order.indexOf(target), 0, dragged);
+      post({ type: "setOrder", order: order });
+    }
+    dragged = null;
   });
 
   window.addEventListener("resize", draw);

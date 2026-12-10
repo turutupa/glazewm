@@ -1,6 +1,9 @@
 //! Classification of notifications into sources, conversations and
 //! priority.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde::Serialize;
 use url::Url;
 
@@ -51,7 +54,9 @@ pub struct SlackLink {
 pub fn source_of(aumid: &str) -> Source {
   let lower = aumid.to_ascii_lowercase();
 
-  if lower == SLACK_AUMID {
+  // The Store app's AUMID adds a package suffix
+  // (`com.tinyspeck.slackdesktop_<id>!Slack`).
+  if lower.starts_with(SLACK_AUMID) {
     Source::Slack
   } else if lower.contains("outlook") {
     Source::Outlook
@@ -145,6 +150,49 @@ pub fn outlook_sender(notification: &RawNotification) -> Option<&str> {
   notification.text(0)
 }
 
+/// Matches a line that is only a meeting time, e.g. `Wed 3:00 PM`,
+/// `3:00 PM - 3:30 PM` or `12/10 15:00`.
+static TIME_LINE: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(
+    r"(?i)^(?:[a-z]{3,9},?\s+)?(?:\d{1,2}/\d{1,2}(?:/\d{2,4})?\s+)?\d{1,2}:\d{2}(?:\s?[ap]\.?m\.?)?(?:\s*[-–]\s*\d{1,2}:\d{2}(?:\s?[ap]\.?m\.?)?)?$",
+  )
+  .expect("valid regex")
+});
+
+/// Whether an Outlook toast is a calendar reminder rather than mail.
+///
+/// Reminders are meeting title, location and time: a text that is only
+/// a time, a Teams meeting location, or "In N minutes" / "Now" marks
+/// one.
+#[must_use]
+pub fn is_outlook_reminder(notification: &RawNotification) -> bool {
+  notification.texts.iter().skip(1).any(|text| {
+    let text = text.trim();
+    let lower = text.to_lowercase();
+
+    text.len() <= 64 && TIME_LINE.is_match(text)
+      || lower.contains("teams meeting")
+      || lower == "now"
+      || (lower.starts_with("in ")
+        && (lower.ends_with("minutes") || lower.ends_with("minute")))
+  })
+}
+
+/// Returns the key of the app section a notification is listed under:
+/// `slack`, `outlook` or `app:<AUMID>`.
+#[must_use]
+pub fn section_key(notification: &RawNotification) -> String {
+  if is_low_priority(&notification.aumid) {
+    return format!("app:{}", notification.aumid);
+  }
+
+  match source_of(&notification.aumid) {
+    Source::Slack => "slack".to_string(),
+    Source::Outlook => "outlook".to_string(),
+    Source::App => format!("app:{}", notification.aumid),
+  }
+}
+
 /// Returns the key notifications are grouped by, unique across sources.
 #[must_use]
 pub fn group_key(notification: &RawNotification) -> String {
@@ -167,6 +215,10 @@ pub fn group_key(notification: &RawNotification) -> String {
         ),
       }
     }
+    Source::Outlook if is_outlook_reminder(notification) => format!(
+      "outlook-reminder:{}",
+      notification.text(0).unwrap_or_default().to_lowercase()
+    ),
     Source::Outlook => format!(
       "outlook:{}",
       outlook_sender(notification)
@@ -210,6 +262,57 @@ mod tests {
       launch: launch.map(ToString::to_string),
       created_ms: 0,
     }
+  }
+
+  #[test]
+  fn store_slack_aumid_is_slack() {
+    assert_eq!(
+      source_of("com.tinyspeck.slackdesktop_0abcdefghij0!Slack"),
+      Source::Slack
+    );
+  }
+
+  #[test]
+  fn detects_outlook_reminders() {
+    let outlook = "Microsoft.Office.OUTLOOK.EXE.15";
+    for texts in [
+      &["Design sync", "Room 4; or online", "Wed 3:00 PM"][..],
+      &["Design sync", "Microsoft Teams Meeting"][..],
+      &["Design sync", "3:00 PM - 3:30 PM"][..],
+      &["Design sync", "In 5 minutes"][..],
+      &["Design sync", "12/10 15:00"][..],
+    ] {
+      assert!(
+        is_outlook_reminder(&toast(outlook, texts, None)),
+        "{texts:?}"
+      );
+    }
+
+    for texts in [
+      &["Sample Sender", "Lunch", "See you at 3:00 PM by the door"][..],
+      &["Sample Sender", "Re: plan", "Preview text"][..],
+    ] {
+      assert!(
+        !is_outlook_reminder(&toast(outlook, texts, None)),
+        "{texts:?}"
+      );
+    }
+
+    let reminder = toast(outlook, &["Design Sync", "Wed 3:00 PM"], None);
+    assert_eq!(group_key(&reminder), "outlook-reminder:design sync");
+  }
+
+  #[test]
+  fn section_keys() {
+    assert_eq!(section_key(&toast(SLACK_AUMID, &["x"], None)), "slack");
+    assert_eq!(
+      section_key(&toast("Microsoft.Office.OUTLOOK.EXE.15", &["x"], None)),
+      "outlook"
+    );
+    assert_eq!(
+      section_key(&toast("Contoso.App", &["x"], None)),
+      "app:Contoso.App"
+    );
   }
 
   #[test]
