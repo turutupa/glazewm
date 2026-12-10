@@ -6,10 +6,10 @@ use wm_platform::{Direction, LengthValue, Rect};
 use crate::{
   models::{WindowContainer, Workspace},
   scratchpads::{
-    dock_action, inner_area, resize_anchor, resized_scratchpad_rect,
-    scratchpad_rect, Dock, DockAction, PlacementKey, RelativePlacement,
-    ResizeAnchor, ResizedSize, ScratchpadEntry, ScratchpadFrame,
-    Scratchpads, SizeChange,
+    dock_action, inner_area, panel_rect, resize_anchor,
+    resized_scratchpad_rect, scratchpad_rect, Dock, DockAction,
+    PlacementKey, RelativePlacement, ResizedSize, ScratchpadEntry,
+    ScratchpadFrame, Scratchpads, SizeChange,
   },
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
@@ -46,7 +46,13 @@ pub fn scratchpad_placement(
   // placement, so that pixel sizes and margins stay exact on monitors of
   // other sizes.
   if let Some(dock) = scratchpads.dock(&key) {
-    return placement_at(dock.edge, entry, workspace, scratchpads, config);
+    return placement_for_dock(
+      dock,
+      entry,
+      workspace,
+      scratchpads,
+      config,
+    );
   }
 
   match scratchpads.placement(&key) {
@@ -145,18 +151,24 @@ pub fn dock_scratchpad(
 
   // Taken off an edge, it's kept at the center like at an edge: its size
   // there is the center's, and `resize-scratchpad` keeps it centered.
-  let edge = match action {
-    DockAction::DockTo(edge) => edge,
-    DockAction::Center => ScratchpadPosition::Center,
+  let dock = match action {
+    DockAction::DockTo(edge) => Dock::docked(edge),
+    DockAction::Panel(edge) => Dock::panel(edge),
+    DockAction::Center => Dock::docked(ScratchpadPosition::Center),
   };
 
-  let placement =
-    placement_at(edge, &entry, &workspace, &state.scratchpads, config)?;
+  let placement = placement_for_dock(
+    dock,
+    &entry,
+    &workspace,
+    &state.scratchpads,
+    config,
+  )?;
   set_scratchpad_placement(window, placement, state);
 
   // Recording the placement undocks it, so it's docked afterwards.
   remember_scratchpad_placement(window, state)?;
-  state.scratchpads.set_dock(key, Dock { edge });
+  state.scratchpads.set_dock(key, dock);
 
   Ok(())
 }
@@ -269,6 +281,31 @@ fn placement_at(
     &area,
     scale_factor,
     scratchpads.resized_size(&entry.placement_key(), position),
+  ))
+}
+
+/// Gets the placement of a scratchpad window for the given dock: at its
+/// edge (see `placement_at`), stretched into a full-edge panel if it's
+/// one (see `panel_rect`). A panel keeps the thickness it has docked, so
+/// both share the size from `resize-scratchpad`.
+fn placement_for_dock(
+  dock: Dock,
+  entry: &ScratchpadEntry,
+  workspace: &Workspace,
+  scratchpads: &Scratchpads,
+  config: &UserConfig,
+) -> anyhow::Result<Rect> {
+  let docked =
+    placement_at(dock.edge, entry, workspace, scratchpads, config)?;
+
+  if !dock.is_panel() {
+    return Ok(docked);
+  }
+
+  Ok(panel_rect(
+    dock.edge,
+    &docked,
+    &workspace.max_workspace_rect()?,
   ))
 }
 
@@ -411,8 +448,10 @@ pub fn resize_scratchpad(
   queue_resize_animation(window, state, config);
 
   // At a position, the size goes with that position, so that it stays
-  // docked there (or at its configured position).
-  if let ResizeAnchor::At(position) = anchor {
+  // docked there (or at its configured position). A panel's size is
+  // relative to the area its dock is placed in (inside the margins), so
+  // that the dock at that edge gets the same thickness.
+  if let Some(position) = anchor.position() {
     let inner = inner_area(&margin, &area, scale_factor);
 
     if let Some(size) = ResizedSize::from_rect(&placement, &inner, anchor)
@@ -710,9 +749,7 @@ mod tests {
 
     let placement =
       RelativePlacement::from_rect(&left, &setup.area).expect("area");
-    let dock = Dock {
-      edge: ScratchpadPosition::Left,
-    };
+    let dock = Dock::docked(ScratchpadPosition::Left);
     setup
       .state
       .scratchpads
@@ -872,9 +909,7 @@ mod tests {
     assert_centered(&setup.window.floating_placement(), &setup.area);
     assert_eq!(
       setup.state.scratchpads.dock(&setup.key),
-      Some(Dock {
-        edge: ScratchpadPosition::Center
-      })
+      Some(Dock::docked(ScratchpadPosition::Center))
     );
 
     // Resizing keeps it centered, and the size belongs to the center.
@@ -886,6 +921,104 @@ mod tests {
       .scratchpads
       .resized_size(&setup.key, ScratchpadPosition::Center)
       .is_some());
+  }
+
+  /// Pushes the scratchpad in the given directions with the keyboard.
+  fn push(setup: &mut Setup, directions: &[Direction]) {
+    for direction in directions {
+      dock_scratchpad(
+        &setup.window,
+        direction,
+        &mut setup.state,
+        &setup.config,
+      )
+      .expect("dock succeeds");
+    }
+  }
+
+  #[test]
+  fn panel_shares_its_resized_size_with_its_dock() {
+    let mut setup = Setup::new(None);
+    setup.place(Rect::from_xy(400, 300, 600, 400));
+
+    // Free → docked left → full-height left panel.
+    push(&mut setup, &[Direction::Left, Direction::Left]);
+
+    let panel = setup.window.floating_placement();
+    assert_eq!(
+      (panel.left, panel.top, panel.height()),
+      (setup.area.left, setup.area.top, setup.area.height())
+    );
+    assert_eq!(
+      setup.state.scratchpads.dock(&setup.key),
+      Some(Dock::panel(ScratchpadPosition::Left))
+    );
+
+    // Only the free (right) edge moves, and it stays a panel.
+    setup.resize(SizeChange::Grow, None);
+    let grown = setup.window.floating_placement();
+    assert_eq!(grown.width(), panel.width() + setup.width_step());
+    assert_eq!(
+      (grown.left, grown.top, grown.height()),
+      (panel.left, panel.top, panel.height())
+    );
+    assert_eq!(
+      setup.state.scratchpads.dock(&setup.key),
+      Some(Dock::panel(ScratchpadPosition::Left))
+    );
+
+    // Stepping back docks it at the same edge with the new width.
+    push(&mut setup, &[Direction::Right]);
+    assert_eq!(setup.window.floating_placement().width(), grown.width());
+    assert_eq!(
+      setup.state.scratchpads.dock(&setup.key),
+      Some(Dock::docked(ScratchpadPosition::Left))
+    );
+
+    // And once more, to the center.
+    push(&mut setup, &[Direction::Right]);
+    assert_centered(&setup.window.floating_placement(), &setup.area);
+  }
+
+  #[test]
+  fn configured_sidebar_with_margin_becomes_flush_panel() {
+    let mut setup = Setup::new(Some("term"));
+    setup.config = UserConfig::mock_from_yaml(
+      "scratchpads:
+  - name: 'term'
+    position: 'right'
+    margin: '20px'
+",
+    );
+
+    push(&mut setup, &[Direction::Right]);
+
+    let panel = setup.window.floating_placement();
+    assert_eq!(panel.right, setup.area.right);
+    assert_eq!(
+      (panel.top, panel.bottom),
+      (setup.area.top, setup.area.bottom)
+    );
+
+    // Hidden and shown again, the panel is placed again from its dock.
+    let entry = setup
+      .state
+      .scratchpads
+      .by_window_id(setup.window.id())
+      .cloned()
+      .expect("entry");
+    let workspace = setup.window.workspace().expect("workspace");
+    assert_eq!(
+      super::scratchpad_placement(
+        &entry,
+        &setup.window,
+        &workspace,
+        &setup.state,
+        &setup.config,
+      )
+      .expect("placement"),
+      panel
+    );
   }
 
   #[test]

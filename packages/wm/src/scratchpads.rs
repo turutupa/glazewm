@@ -218,6 +218,10 @@ pub enum ResizeAnchor {
   /// (an edge or the center) while the user hasn't moved it.
   At(ScratchpadPosition),
 
+  /// A full-edge panel at the given edge (see `panel_rect`). Only its
+  /// free edge moves, like a dock at that edge.
+  Panel(ScratchpadPosition),
+
   /// Placed freely by the user (dragged, undocked, or a stash window).
   Free,
 }
@@ -229,14 +233,26 @@ impl ResizeAnchor {
   /// bottom edge only the height, and otherwise both.
   #[must_use]
   pub fn axes(self) -> (bool, bool) {
-    match self {
-      Self::At(ScratchpadPosition::Left | ScratchpadPosition::Right) => {
+    match self.position() {
+      Some(ScratchpadPosition::Left | ScratchpadPosition::Right) => {
         (true, false)
       }
-      Self::At(ScratchpadPosition::Top | ScratchpadPosition::Bottom) => {
+      Some(ScratchpadPosition::Top | ScratchpadPosition::Bottom) => {
         (false, true)
       }
-      Self::At(ScratchpadPosition::Center) | Self::Free => (true, true),
+      Some(ScratchpadPosition::Center) | None => (true, true),
+    }
+  }
+
+  /// Gets the position the resized size is remembered for: the edge of a
+  /// dock or panel (which share it), or the configured position.
+  ///
+  /// Returns `None` for a freely placed scratchpad.
+  #[must_use]
+  pub fn position(self) -> Option<ScratchpadPosition> {
+    match self {
+      Self::At(position) | Self::Panel(position) => Some(position),
+      Self::Free => None,
     }
   }
 }
@@ -251,10 +267,13 @@ pub fn resize_anchor(
   dock: Option<Dock>,
   configured_position: Option<ScratchpadPosition>,
 ) -> ResizeAnchor {
-  dock
-    .map(|dock| dock.edge)
-    .or(configured_position)
-    .map_or(ResizeAnchor::Free, ResizeAnchor::At)
+  match dock {
+    Some(dock) if dock.is_panel() => ResizeAnchor::Panel(dock.edge),
+    _ => dock
+      .map(|dock| dock.edge)
+      .or(configured_position)
+      .map_or(ResizeAnchor::Free, ResizeAnchor::At),
+  }
 }
 
 /// Whether `resize-scratchpad` grows or shrinks the scratchpad.
@@ -355,8 +374,10 @@ impl ScratchpadFrame {
 /// moving further away from it.
 ///
 /// At a position, the result is placed there like `scratchpad_rect`
-/// (flush against its edge, inside the margins). A free one keeps its
-/// real center, moved only as far as needed to stay inside the margins.
+/// (flush against its edge, inside the margins). A panel ignores the
+/// margins: it stays flush against `area`'s edge and fills it along that
+/// edge. A free one keeps its real center, moved only as far as needed
+/// to stay inside the margins.
 #[must_use]
 pub fn resized_scratchpad_rect(
   frame: &ScratchpadFrame,
@@ -368,6 +389,14 @@ pub fn resized_scratchpad_rect(
   scale_factor: Option<f32>,
 ) -> Rect {
   let inner = inner_area(margin, area, scale_factor);
+
+  // A panel is placed against `area`'s edge and fills it along that
+  // edge, but its thickness stays within the margins like its dock's, so
+  // that the dock at that edge can take the same size.
+  let place_area = match anchor {
+    ResizeAnchor::Panel(_) => area.clone(),
+    _ => inner.clone(),
+  };
   let (resizes_width, resizes_height) = anchor.axes();
 
   let resize_axis = |placed: i32, actual: i32, total: i32, max: i32| {
@@ -400,7 +429,7 @@ pub fn resized_scratchpad_rect(
       inner.width(),
     )
   } else {
-    placed.width().clamp(1, inner.width())
+    placed.width().clamp(1, place_area.width())
   };
 
   let height = if resizes_height {
@@ -411,12 +440,12 @@ pub fn resized_scratchpad_rect(
       inner.height(),
     )
   } else {
-    placed.height().clamp(1, inner.height())
+    placed.height().clamp(1, place_area.height())
   };
 
   match anchor {
-    ResizeAnchor::At(position) => {
-      position_in(position, width, height, &inner)
+    ResizeAnchor::At(position) | ResizeAnchor::Panel(position) => {
+      position_in(position, width, height, &place_area)
     }
     ResizeAnchor::Free => {
       let center = actual.center_point();
@@ -467,6 +496,31 @@ fn min_resized_length(total: i32, scale_factor: Option<f32>) -> i32 {
 pub struct Dock {
   /// The edge it's docked to, or `Center` once it's taken off an edge.
   pub edge: ScratchpadPosition,
+
+  /// Whether it's stretched into a full-edge panel along `edge` (see
+  /// `panel_rect`), rather than docked with its margins.
+  pub panel: bool,
+}
+
+impl Dock {
+  /// Creates a dock at the given edge (or the center), with margins.
+  #[must_use]
+  pub fn docked(edge: ScratchpadPosition) -> Self {
+    Self { edge, panel: false }
+  }
+
+  /// Creates a full-edge panel at the given edge.
+  #[must_use]
+  pub fn panel(edge: ScratchpadPosition) -> Self {
+    Self { edge, panel: true }
+  }
+
+  /// Whether it's a full-edge panel at an edge. A panel at the center
+  /// doesn't exist, and counts as docked there.
+  #[must_use]
+  pub fn is_panel(self) -> bool {
+    self.panel && self.edge != ScratchpadPosition::Center
+  }
 }
 
 /// A scratchpad whose `launch` command was run and whose window hasn't
@@ -1032,16 +1086,34 @@ pub enum DockAction {
   /// Dock it to the given edge.
   DockTo(ScratchpadPosition),
 
+  /// Stretch it into a full-edge panel along the given edge.
+  Panel(ScratchpadPosition),
+
   /// Take it off its edge, to the center (at its size there).
   Center,
 }
 
+/// Gets the edge that moving in the given direction goes towards.
+fn edge_towards(direction: &Direction) -> ScratchpadPosition {
+  match direction {
+    Direction::Left => ScratchpadPosition::Left,
+    Direction::Right => ScratchpadPosition::Right,
+    Direction::Up => ScratchpadPosition::Top,
+    Direction::Down => ScratchpadPosition::Bottom,
+  }
+}
+
 /// Gets what moving a scratchpad in a direction does.
+///
+/// The states at an edge form steps: free (or centered) → docked (with
+/// margins) → full-edge panel. Moving towards the edge it's docked to
+/// makes it a panel there; moving away from the edge of a panel docks it
+/// there again, and away from a dock centers it. Any other direction
+/// docks it to that edge, so the direction decides the edge.
 ///
 /// `dock` is the edge it's docked to, if any. `configured_edge` is the
 /// edge it's configured at, while it's still at its configured placement
-/// (i.e. not moved by the user); it then counts as docked there, so the
-/// opposite direction centers it.
+/// (i.e. not moved by the user); it then counts as docked there.
 #[must_use]
 pub fn dock_action(
   dock: Option<Dock>,
@@ -1053,7 +1125,22 @@ pub fn dock_action(
     .or(configured_edge)
     .unwrap_or(ScratchpadPosition::Center);
 
-  match dock_position(current, direction) {
+  let is_panel = dock.is_some_and(|dock| dock.is_panel());
+  let target = dock_position(current, direction);
+
+  // Towards its own edge: a dock becomes a panel, a panel stays one.
+  if current != ScratchpadPosition::Center
+    && edge_towards(direction) == current
+  {
+    return DockAction::Panel(current);
+  }
+
+  // Away from a panel's edge: one step back, to a dock there.
+  if is_panel && target == ScratchpadPosition::Center {
+    return DockAction::DockTo(current);
+  }
+
+  match target {
     ScratchpadPosition::Center => DockAction::Center,
     edge => DockAction::DockTo(edge),
   }
@@ -1089,6 +1176,32 @@ pub fn scratchpad_rect(
     .clamp(1, inner.height());
 
   position_in(position, width, height, &inner)
+}
+
+/// Gets where a full-edge panel at `edge` is shown within the given area
+/// (the workspace, inside its outer gaps): flush against that edge of
+/// `area` and filling it along the edge, with the thickness of `docked`,
+/// its placement when docked there (so both share one size).
+///
+/// At the center, which has no panel, returns `docked`.
+#[must_use]
+pub fn panel_rect(
+  edge: ScratchpadPosition,
+  docked: &Rect,
+  area: &Rect,
+) -> Rect {
+  let width = docked.width().clamp(1, area.width().max(1));
+  let height = docked.height().clamp(1, area.height().max(1));
+
+  match edge {
+    ScratchpadPosition::Center => docked.clone(),
+    ScratchpadPosition::Left | ScratchpadPosition::Right => {
+      position_in(edge, width, area.height(), area)
+    }
+    ScratchpadPosition::Top | ScratchpadPosition::Bottom => {
+      position_in(edge, area.width(), height, area)
+    }
+  }
 }
 
 /// Gets the area a scratchpad is placed in: the given area (the
@@ -1142,7 +1255,7 @@ mod tests {
   use wm_platform::{Direction, LengthValue, NativeWindow, Rect};
 
   use super::{
-    dock_action, dock_position, inner_area, resize_anchor,
+    dock_action, dock_position, inner_area, panel_rect, resize_anchor,
     resized_scratchpad_rect, scratchpad_rect, Dock, DockAction,
     PlacementKey, RelativePlacement, ResizeAnchor, ResizedSize,
     ScratchpadEntry, ScratchpadFrame, Scratchpads, SizeChange, StashStep,
@@ -1733,9 +1846,7 @@ mod tests {
 
   #[test]
   fn undocks_to_the_center() {
-    let dock = Dock {
-      edge: ScratchpadPosition::Left,
-    };
+    let dock = Dock::docked(ScratchpadPosition::Left);
 
     // Wherever it was before it was docked.
     assert_eq!(
@@ -1785,9 +1896,7 @@ mod tests {
     let mut scratchpads = Scratchpads::default();
     let unnamed = entry(None);
     let key = unnamed.placement_key();
-    let dock = Dock {
-      edge: ScratchpadPosition::Left,
-    };
+    let dock = Dock::docked(ScratchpadPosition::Left);
 
     scratchpads.insert(unnamed.clone());
     scratchpads.remember_placement(key.clone(), placement);
@@ -1801,9 +1910,7 @@ mod tests {
 
   #[test]
   fn forgets_docks_with_placements() {
-    let dock = Dock {
-      edge: ScratchpadPosition::Top,
-    };
+    let dock = Dock::docked(ScratchpadPosition::Top);
 
     let mut scratchpads = Scratchpads::default();
     let named = entry(Some("term"));
@@ -2138,7 +2245,7 @@ mod tests {
   fn resize_anchor_prefers_dock_over_configured_position() {
     use ScratchpadPosition::{Bottom, Center, Left};
 
-    let dock = Dock { edge: Left };
+    let dock = Dock::docked(Left);
 
     assert_eq!(
       resize_anchor(Some(dock), Some(Bottom)),
@@ -2392,6 +2499,179 @@ mod tests {
     );
 
     assert_eq!(grown, Rect::from_xy(20, 20, 450, 340));
+  }
+
+  #[test]
+  fn pushing_towards_own_edge_makes_a_panel() {
+    use ScratchpadPosition::{Bottom, Left, Right, Top};
+
+    for (edge, direction) in [
+      (Left, Direction::Left),
+      (Right, Direction::Right),
+      (Top, Direction::Up),
+      (Bottom, Direction::Down),
+    ] {
+      assert_eq!(
+        dock_action(Some(Dock::docked(edge)), None, &direction),
+        DockAction::Panel(edge)
+      );
+
+      // Pushing a panel further keeps it a panel.
+      assert_eq!(
+        dock_action(Some(Dock::panel(edge)), None, &direction),
+        DockAction::Panel(edge)
+      );
+    }
+  }
+
+  #[test]
+  fn configured_edge_becomes_a_panel() {
+    assert_eq!(
+      dock_action(
+        None,
+        Some(ScratchpadPosition::Bottom),
+        &Direction::Down
+      ),
+      DockAction::Panel(ScratchpadPosition::Bottom)
+    );
+  }
+
+  #[test]
+  fn pushing_away_steps_back_one_state() {
+    use ScratchpadPosition::{Left, Top};
+
+    // Panel → docked at the same edge.
+    assert_eq!(
+      dock_action(Some(Dock::panel(Left)), None, &Direction::Right),
+      DockAction::DockTo(Left)
+    );
+    assert_eq!(
+      dock_action(Some(Dock::panel(Top)), None, &Direction::Down),
+      DockAction::DockTo(Top)
+    );
+
+    // Docked → centered.
+    assert_eq!(
+      dock_action(Some(Dock::docked(Left)), None, &Direction::Right),
+      DockAction::Center
+    );
+  }
+
+  #[test]
+  fn push_direction_decides_the_edge_at_a_corner() {
+    use ScratchpadPosition::{Left, Top};
+
+    // Docked or a panel at the top, pushed left: the direction decides,
+    // so it docks to the left edge.
+    for dock in [Dock::docked(Top), Dock::panel(Top)] {
+      assert_eq!(
+        dock_action(Some(dock), None, &Direction::Left),
+        DockAction::DockTo(Left)
+      );
+    }
+
+    // Pushed left again from there, it's a full-height left panel.
+    assert_eq!(
+      dock_action(Some(Dock::docked(Left)), None, &Direction::Left),
+      DockAction::Panel(Left)
+    );
+  }
+
+  #[test]
+  fn center_is_never_a_panel() {
+    let center = Dock::panel(ScratchpadPosition::Center);
+    assert!(!center.is_panel());
+
+    // From the center, a direction docks to that edge.
+    assert_eq!(
+      dock_action(Some(center), None, &Direction::Up),
+      DockAction::DockTo(ScratchpadPosition::Top)
+    );
+    assert_eq!(
+      resize_anchor(Some(center), None),
+      ResizeAnchor::At(ScratchpadPosition::Center)
+    );
+  }
+
+  #[test]
+  fn panel_fills_the_area_along_its_edge_with_docked_thickness() {
+    use ScratchpadPosition::{Bottom, Center, Left, Right, Top};
+
+    let area = Rect::from_xy(100, 50, 1000, 800);
+    let docked_side = Rect::from_xy(120, 70, 300, 760);
+    let docked_bar = Rect::from_xy(120, 600, 960, 200);
+
+    assert_eq!(
+      panel_rect(Left, &docked_side, &area),
+      Rect::from_xy(100, 50, 300, 800)
+    );
+    assert_eq!(
+      panel_rect(Right, &docked_side, &area),
+      Rect::from_xy(800, 50, 300, 800)
+    );
+    assert_eq!(
+      panel_rect(Top, &docked_bar, &area),
+      Rect::from_xy(100, 50, 1000, 200)
+    );
+    assert_eq!(
+      panel_rect(Bottom, &docked_bar, &area),
+      Rect::from_xy(100, 650, 1000, 200)
+    );
+    assert_eq!(panel_rect(Center, &docked_side, &area), docked_side);
+  }
+
+  #[test]
+  fn resize_anchor_of_panel() {
+    use ScratchpadPosition::Left;
+
+    let anchor = resize_anchor(Some(Dock::panel(Left)), None);
+    assert_eq!(anchor, ResizeAnchor::Panel(Left));
+    assert_eq!(anchor.axes(), (true, false));
+    assert_eq!(anchor.position(), Some(Left));
+    assert_eq!(ResizeAnchor::Free.position(), None);
+  }
+
+  #[test]
+  fn resizes_panel_by_its_free_edge_only() {
+    use ScratchpadPosition::{Bottom, Right};
+
+    let margin = length("20px");
+
+    // A right panel moves only its left edge, and stays full height
+    // and flush against the area's edge despite the margin.
+    let grown = resized_scratchpad_rect(
+      &ScratchpadFrame::at(Rect::from_xy(700, 0, 300, 800)),
+      ResizeAnchor::Panel(Right),
+      SizeChange::Grow,
+      &length("5%"),
+      &margin,
+      &AREA,
+      None,
+    );
+    assert_eq!(grown, Rect::from_xy(650, 0, 350, 800));
+
+    let shrunk = resized_scratchpad_rect(
+      &ScratchpadFrame::at(Rect::from_xy(0, 600, 1000, 200)),
+      ResizeAnchor::Panel(Bottom),
+      SizeChange::Shrink,
+      &length("5%"),
+      &margin,
+      &AREA,
+      None,
+    );
+    assert_eq!(shrunk, Rect::from_xy(0, 640, 1000, 160));
+
+    // Its thickness stays within the margins, like its dock's.
+    let full = resized_scratchpad_rect(
+      &ScratchpadFrame::at(Rect::from_xy(50, 0, 950, 800)),
+      ResizeAnchor::Panel(Right),
+      SizeChange::Grow,
+      &length("5%"),
+      &margin,
+      &AREA,
+      None,
+    );
+    assert_eq!(full, Rect::from_xy(40, 0, 960, 800));
   }
 
   #[test]
