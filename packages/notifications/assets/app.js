@@ -169,7 +169,8 @@
     state.groups.forEach(function (g) {
       if (g.section === section) { g.items.forEach(function (it) { ids.push(it.id); }); }
     });
-    if (ids.length) { post({ type: "dismiss", ids: ids }); }
+    var card = $("list") && $("list").querySelector('[data-section="' + CSS.escape(section) + '"]');
+    dismissIds(ids, card && card.closest(".appcard"));
   }
 
   /** Pins or unpins the selected entry's app section. */
@@ -484,8 +485,56 @@
     if (!e) { return; }
     var entries = navEntries(), idx = selected(entries);
     var next = entries[idx + 1] || entries[idx - 1];
+    var list = $("list"), el = list && list.querySelector('[data-key="' + CSS.escape(e.key) + '"]');
+    if (el && !el.classList.contains("acc") && el.closest(".acc")) { el = el.closest(".acc"); }
     selKey = next ? next.key : null;
-    post({ type: "dismiss", ids: e.it ? [e.it.id] : e.g.items.map(function (it) { return it.id; }) });
+    dismissIds(e.it ? [e.it.id] : e.g.items.map(function (it) { return it.id; }), el);
+  }
+
+  // Ids dismissed here, mapped to when they may show again. Windows can
+  // take a poll or two to drop them; until then they stay hidden.
+  var dismissed = {};
+  var DISMISS_HOLD_MS = 15000;
+  var animating = false;
+
+  /** Drops dismissed items, and groups left empty, from `groups`. */
+  function withoutDismissed(groups) {
+    var now = Date.now();
+    Object.keys(dismissed).forEach(function (id) { if (dismissed[id] < now) { delete dismissed[id]; } });
+    var out = [];
+    (groups || []).forEach(function (g) {
+      var items = g.items.filter(function (it) { return !dismissed[it.id]; });
+      if (items.length === g.items.length) { out.push(g); }
+      else if (items.length) { out.push(Object.assign({}, g, { items: items })); }
+    });
+    return out;
+  }
+
+  /**
+   * Dismisses `ids` at once: they leave the list right away (sliding
+   * `el` out when given) and the backend removes them from Windows.
+   */
+  function dismissIds(ids, el) {
+    if (!ids.length) { return; }
+    var until = Date.now() + DISMISS_HOLD_MS;
+    ids.forEach(function (id) { dismissed[id] = until; });
+    post({ type: "dismiss", ids: ids });
+    var finish = function () { animating = false; state.groups = withoutDismissed(state.groups); draw(true); };
+    if (!el || reduceMotion) { finish(); return; }
+    // Slide out to the side, then close the gap.
+    animating = true;
+    var h = el.getBoundingClientRect().height;
+    el.style.height = h + "px";
+    el.style.overflow = "hidden";
+    el.style.transition = "transform 180ms ease-in, opacity 180ms ease-in";
+    el.style.transform = "translateX(40%)";
+    el.style.opacity = "0";
+    setTimeout(function () {
+      el.style.transition = "height 160ms ease-out, margin 160ms ease-out, padding 160ms ease-out";
+      el.style.height = "0px"; el.style.marginTop = "0px"; el.style.marginBottom = "0px";
+      el.style.paddingTop = "0px"; el.style.paddingBottom = "0px";
+      setTimeout(finish, 170);
+    }, 180);
   }
 
   function setView(view) {
@@ -555,7 +604,7 @@
   main.addEventListener("click", function (ev) {
     var t = ev.target;
     var dismiss = t.closest("[data-dismiss]");
-    if (dismiss) { post({ type: "dismiss", ids: [Number(dismiss.getAttribute("data-dismiss"))] }); return; }
+    if (dismiss) { dismissIds([Number(dismiss.getAttribute("data-dismiss"))], dismiss.closest(".msg,.card,.ci")); return; }
     var clr = t.closest("[data-clear]");
     if (clr) { clearSection(clr.getAttribute("data-clear")); return; }
     var pin = t.closest("[data-pin]");
@@ -605,15 +654,17 @@
     dragged = null;
   });
 
-  window.addEventListener("resize", draw);
+  window.addEventListener("resize", function () { draw(); });
 
   window.glzn = {
     /** Receives the full state from the backend. */
     update: function (next) {
       // The selection is kept by key; `draw` falls back to the first
-      // entry if it no longer exists.
+      // entry if it no longer exists. Notifications dismissed here but
+      // not yet gone from Windows stay hidden.
+      next.groups = withoutDismissed(next.groups);
       state = next;
-      draw();
+      if (!animating) { draw(); }
     }
   };
 
