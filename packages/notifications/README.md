@@ -81,6 +81,7 @@ Every colour, scrollbars included, comes from CSS custom properties:
 | `--win` | Window background |
 | `--side` | Sidebar, accordion and column background |
 | `--surf`, `--surf2` | Cards, inputs, hover |
+| `--card` | App section cards (default: between `--side` and `--surf`) |
 | `--tx`, `--mu` | Text, muted text |
 | `--ac`, `--acbg` | Accent, selection background |
 | `--tiletx` | Text on app tiles and avatars |

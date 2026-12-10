@@ -44,7 +44,7 @@ pub struct GroupView {
   /// Sub-heading within the section (`Mail` or `Reminders` for
   /// Outlook).
   pub sub: Option<String>,
-  /// Whether the section has a place in the user's order.
+  /// Whether the section is pinned to the top.
   pub pinned: bool,
   /// Source, which decides the section and how items are drawn.
   pub source: Source,
@@ -68,16 +68,43 @@ pub struct GroupView {
   pub items: Vec<ItemView>,
 }
 
+/// How the user arranged the app sections.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Arrangement<'a> {
+  /// Sections pinned to the top.
+  pub pinned: &'a [String],
+  /// Sections in dragged order.
+  pub order: &'a [String],
+}
+
+impl Arrangement<'_> {
+  /// Sort key of a section: pinned first, then dragged order, then the
+  /// rest.
+  fn rank(&self, section: &str) -> (bool, usize) {
+    let order = self
+      .order
+      .iter()
+      .position(|key| key == section)
+      .unwrap_or(usize::MAX);
+    (!self.is_pinned(section), order)
+  }
+
+  /// Whether a section is pinned.
+  fn is_pinned(&self, section: &str) -> bool {
+    self.pinned.iter().any(|key| key == section)
+  }
+}
+
 /// Builds the groups shown in the panel.
 ///
-/// Sections (one per app) come in the user's `order` first, then the
-/// rest newest first, with low-priority sections last. Within a
-/// section, groups are sorted by sub-heading, then newest first.
+/// Sections (one per app) come pinned first, then in the dragged order,
+/// then the rest newest first, with low-priority sections last. Within
+/// a section, groups are sorted by sub-heading, then newest first.
 #[must_use]
 pub fn build_groups(
   notifications: &[RawNotification],
   badges: &BadgeTracker,
-  order: &[String],
+  arrangement: Arrangement<'_>,
 ) -> Vec<GroupView> {
   let mut groups: Vec<GroupView> = Vec::new();
   let mut index_by_key: HashMap<String, usize> = HashMap::new();
@@ -107,7 +134,7 @@ pub fn build_groups(
         source,
         reminder,
         low,
-        order,
+        arrangement,
       ));
       groups.len() - 1
     });
@@ -129,10 +156,7 @@ pub fn build_groups(
   let section_rank = |group: &GroupView| {
     (
       group.low,
-      order
-        .iter()
-        .position(|key| *key == group.section)
-        .unwrap_or(usize::MAX),
+      arrangement.rank(&group.section),
       std::cmp::Reverse(section_newest.get(&group.section).copied()),
       group.section.clone(),
     )
@@ -156,7 +180,7 @@ fn new_group(
   source: Source,
   reminder: bool,
   low: bool,
-  order: &[String],
+  arrangement: Arrangement<'_>,
 ) -> GroupView {
   let app = notification.app_name.clone();
   let section = section_key(notification);
@@ -206,7 +230,7 @@ fn new_group(
 
   GroupView {
     key,
-    pinned: order.contains(&section),
+    pinned: arrangement.is_pinned(&section),
     section,
     section_name,
     sub,
@@ -329,8 +353,24 @@ mod tests {
 
   #[test]
   fn groups_by_source_rules_and_orders_sections() {
+    // Outlook pinned, Slack dragged above it: pins still win.
+    let pinned = ["outlook".to_string()];
     let order = ["slack".to_string(), "outlook".to_string()];
-    let groups = build_groups(&sample(), &BadgeTracker::new(), &order);
+    let arrangement = Arrangement {
+      pinned: &pinned,
+      order: &order,
+    };
+    let groups =
+      build_groups(&sample(), &BadgeTracker::new(), arrangement);
+    assert_eq!(groups[0].section, "outlook");
+    assert!(groups[0].pinned && !groups[1].pinned);
+
+    let arrangement = Arrangement {
+      pinned: &[],
+      order: &order,
+    };
+    let groups =
+      build_groups(&sample(), &BadgeTracker::new(), arrangement);
     let keys: Vec<&str> = groups.iter().map(|g| g.key.as_str()).collect();
 
     assert_eq!(
@@ -343,7 +383,7 @@ mod tests {
         "app:Windows.SystemToast.Example",
       ]
     );
-    assert!(groups[0].pinned && groups[2].pinned && !groups[3].pinned);
+    assert!(groups.iter().all(|g| !g.pinned), "dragging does not pin");
     assert_eq!(groups[2].section, "outlook");
     assert_eq!(groups[2].sub.as_deref(), Some("Mail"));
     assert_eq!(groups[3].section_name, "Modeller");
@@ -369,7 +409,11 @@ mod tests {
 
   #[test]
   fn unordered_sections_sort_newest_first_low_last() {
-    let groups = build_groups(&sample(), &BadgeTracker::new(), &[]);
+    let groups = build_groups(
+      &sample(),
+      &BadgeTracker::new(),
+      Arrangement::default(),
+    );
     let sections: Vec<&str> =
       groups.iter().map(|g| g.section.as_str()).collect();
     assert_eq!(
@@ -385,7 +429,12 @@ mod tests {
 
     // An ordered low-priority section still stays last.
     let order = ["app:Windows.SystemToast.Example".to_string()];
-    let groups = build_groups(&sample(), &BadgeTracker::new(), &order);
+    let arrangement = Arrangement {
+      pinned: &order,
+      order: &order,
+    };
+    let groups =
+      build_groups(&sample(), &BadgeTracker::new(), arrangement);
     assert!(groups[4].low);
   }
 
@@ -418,7 +467,11 @@ mod tests {
         3,
       ),
     ];
-    let groups = build_groups(&notifications, &BadgeTracker::new(), &[]);
+    let groups = build_groups(
+      &notifications,
+      &BadgeTracker::new(),
+      Arrangement::default(),
+    );
     assert_eq!(groups.len(), 2);
     assert_eq!(groups[0].sub.as_deref(), Some("Mail"));
     assert_eq!(groups[1].sub.as_deref(), Some("Reminders"));
@@ -448,7 +501,7 @@ mod tests {
     let ids: Vec<u32> = more.iter().map(|n| n.id).collect();
     badges.observe(&ids);
 
-    let groups = build_groups(&more, &badges, &[]);
+    let groups = build_groups(&more, &badges, Arrangement::default());
     assert_eq!(groups[0].badge, 1);
     assert!(groups[0].items[2].new);
     assert!(groups.iter().skip(1).all(|g| g.badge == 0));
@@ -474,7 +527,11 @@ mod tests {
         2,
       ),
     ];
-    let groups = build_groups(&notifications, &BadgeTracker::new(), &[]);
+    let groups = build_groups(
+      &notifications,
+      &BadgeTracker::new(),
+      Arrangement::default(),
+    );
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].kind, Some(ConversationKind::Group));
     assert_eq!(groups[0].people, ["Ann Example", "Bo Sample"]);

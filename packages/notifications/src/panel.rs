@@ -12,7 +12,7 @@ use crate::{
   model::RawNotification,
   settings::Settings,
   themes::{self, ThemeInfo, UserTheme},
-  view::{build_groups, GroupView},
+  view::{build_groups, Arrangement, GroupView},
 };
 
 /// Something the platform layer must do after a page message.
@@ -201,7 +201,10 @@ impl Panel {
     self.groups = build_groups(
       &self.notifications,
       &self.badges,
-      &self.settings.order,
+      Arrangement {
+        pinned: &self.settings.pinned,
+        order: &self.settings.order,
+      },
     );
   }
 
@@ -285,7 +288,7 @@ mod tests {
     let settings = Settings {
       theme: "gone".to_string(),
       view: ViewMode::Grouped,
-      order: Vec::new(),
+      ..Settings::default()
     };
     let panel = Panel::new(settings, None, Vec::new(), None);
     assert_eq!(panel.settings().theme, "windows");

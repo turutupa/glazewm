@@ -61,7 +61,19 @@ main{flex:1;min-height:0;display:flex}
 .pin{background:transparent;border:0;cursor:pointer;font-size:12px;padding:0 4px;border-radius:6px;filter:grayscale(1);opacity:0}
 .sec.app:hover .pin{opacity:.5}
 .pin.on{opacity:.9;filter:none}
-.sub{font-size:12px;color:var(--mu);margin:6px 10px 2px 40px;opacity:.8}
+.sub{font-size:12px;color:var(--mu);margin:6px 10px 2px;opacity:.8;text-transform:uppercase;letter-spacing:.04em}
+
+/* One card per app section, a step lighter than the list behind it.
+   `--card` can be set by a theme; by default it sits between `--side`
+   and `--surf`. */
+.appcard{background:var(--card,color-mix(in srgb,var(--surf) 55%,var(--side)));border-radius:14px;padding:4px 4px 6px;margin:0 0 10px}
+.appcard .sec{margin:6px 8px 4px}
+.appcard .sec.app{color:var(--tx);font-size:14px;font-weight:600}
+.appcard .row:hover{background:var(--surf2)}
+.appcard .row{min-height:52px}
+.appcard .acc{background:transparent;margin-bottom:2px}
+.low-card{background:transparent}
+.low-card .sec{color:var(--mu)}
 .row{display:flex;align-items:center;gap:12px;min-height:58px;padding:0 10px;border-radius:12px;cursor:pointer}
 .row:hover{background:var(--surf)}
 .row.sel{background:var(--acbg)}
@@ -71,7 +83,7 @@ main{flex:1;min-height:0;display:flex}
 .card:hover .x,.msg:hover .x{visibility:visible}
 
 /* Wide and tall: sidebar plus content. */
-.side{width:300px;flex:none;background:var(--side);padding:6px 12px 12px;overflow:auto;border-radius:0 14px 0 0}
+.side{width:300px;flex:none;background:var(--side);padding:10px 10px 12px;overflow:auto;border-radius:0 14px 0 0}
 .stage{flex:1;display:flex;flex-direction:column;min-width:0}
 .hd{display:flex;align-items:center;gap:12px;padding:16px 24px 8px}
 .hd h2{margin:0;font-size:19px;font-weight:600;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

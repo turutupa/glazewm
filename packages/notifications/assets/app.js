@@ -52,6 +52,8 @@
     if (g.kind === "channel") { return '<div class="av ch">#</div>'; }
     if (g.people.length > 1) { return '<div class="avs">' + avatar(g.people[0]) + avatar(g.people[1]) + "</div>"; }
     if (g.people.length === 1) { return avatar(g.people[0]); }
+    // In grouped view the card header already shows the app's tile.
+    if (state.view === "grouped" && !g.low) { return ""; }
     return tile(g.app, true);
   }
 
@@ -135,24 +137,25 @@
     if (e && !e.g.low) { post({ type: "togglePin", section: e.g.section }); }
   }
 
-  /** Adds section headers before groups in grouped view. */
-  /** Adds a header per app section (draggable, with a pin), Outlook's
-   *  Mail / Reminders sub-headings, and one collapsed low-priority
-   *  section, before the groups in grouped view. */
+  /** Wraps each app section in a card: a header (draggable, with a
+   *  pin), Outlook's Mail / Reminders sub-headings, then its groups. Low
+   *  priority apps share one collapsed card at the bottom. */
   function withSections(groups, each) {
-    var h = "", lastSec = null, lastSub = null, lowDone = false;
+    var h = "", lastSec = null, lastSub = null, open = false;
     var lows = groups.filter(function (g) { return g.low; }).length;
     groups.forEach(function (g) {
-      if (g.low) {
-        if (!lowDone) {
-          h += '<div class="sec toggle" data-low="1">Low priority &middot; ' + lows + " " + (lowOpen || query ? "&#9662;" : "&#9656;") + "</div>";
-          lowDone = true;
+      var sec = g.low ? "\u0000low" : g.section;
+      if (sec !== lastSec) {
+        if (open) { h += "</section>"; }
+        if (g.low) {
+          h += '<section class="appcard low-card"><div class="sec toggle" data-low="1">Low priority &middot; ' + lows + " " + (lowOpen || query ? "&#9662;" : "&#9656;") + "</div>";
+        } else {
+          h += '<section class="appcard"><div class="sec app" draggable="true" data-section="' + esc(g.section) + '">' + tile(g.section_name) +
+            '<span class="sn">' + esc(g.section_name) + "</span>" +
+            '<button class="pin' + (g.pinned ? " on" : "") + '" data-pin="' + esc(g.section) + '" title="' + (g.pinned ? "Unpin" : "Pin to top") + ' (p)">&#128204;</button></div>';
         }
-      } else if (g.section !== lastSec) {
-        h += '<div class="sec app" draggable="true" data-section="' + esc(g.section) + '">' + tile(g.section_name) +
-          '<span class="sn">' + esc(g.section_name) + "</span>" +
-          '<button class="pin' + (g.pinned ? " on" : "") + '" data-pin="' + esc(g.section) + '" title="' + (g.pinned ? "Unpin" : "Pin to top") + ' (p)">&#128204;</button></div>';
-        lastSec = g.section;
+        open = true;
+        lastSec = sec;
         lastSub = null;
       }
       if (!g.low && g.sub && g.sub !== lastSub) {
@@ -161,6 +164,7 @@
       }
       if (!g.low || lowOpen || query) { h += each(g); }
     });
+    if (open) { h += "</section>"; }
     return h;
   }
 

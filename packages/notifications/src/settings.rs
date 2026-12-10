@@ -28,7 +28,9 @@ pub struct Settings {
   pub theme: String,
   /// Grouped or timeline view.
   pub view: ViewMode,
-  /// App sections placed by the user (pinned or dragged), top first.
+  /// App sections pinned to the top.
+  pub pinned: Vec<String>,
+  /// App sections in the order the user dragged them into, top first.
   /// Sections not listed follow, newest first.
   pub order: Vec<String>,
 }
@@ -38,23 +40,25 @@ impl Default for Settings {
     Self {
       theme: "windows".to_string(),
       view: ViewMode::Grouped,
+      pinned: Vec::new(),
       order: Vec::new(),
     }
   }
 }
 
-/// Most sections kept in `order`, to bound the settings file.
+/// Most sections kept in `order` or `pinned`, to bound the settings
+/// file.
 const MAX_ORDER: usize = 200;
 
 impl Settings {
-  /// Pins `section` to the top of the order, or removes it if it is
-  /// already placed.
+  /// Pins `section` to the top, or unpins it.
   pub fn toggle_pin(&mut self, section: &str) {
-    if let Some(index) = self.order.iter().position(|key| key == section) {
-      self.order.remove(index);
+    if let Some(index) = self.pinned.iter().position(|key| key == section)
+    {
+      self.pinned.remove(index);
     } else {
-      self.order.insert(0, section.to_string());
-      self.order.truncate(MAX_ORDER);
+      self.pinned.push(section.to_string());
+      self.pinned.truncate(MAX_ORDER);
     }
   }
 
@@ -127,6 +131,7 @@ mod tests {
     let settings = Settings {
       theme: "nord".to_string(),
       view: ViewMode::Timeline,
+      pinned: vec!["outlook".to_string()],
       order: vec!["slack".to_string()],
     };
     let text = toml::to_string(&settings).expect("encode");
@@ -138,9 +143,10 @@ mod tests {
     let mut settings = Settings::default();
     settings.toggle_pin("slack");
     settings.toggle_pin("outlook");
-    assert_eq!(settings.order, ["outlook", "slack"]);
+    assert_eq!(settings.pinned, ["slack", "outlook"]);
     settings.toggle_pin("slack");
-    assert_eq!(settings.order, ["outlook"]);
+    assert_eq!(settings.pinned, ["outlook"]);
+    assert!(settings.order.is_empty(), "pins leave the drag order alone");
   }
 
   #[test]

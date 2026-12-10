@@ -180,12 +180,18 @@ pub fn notifications(now_ms: i64) -> Vec<RawNotification> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{badges::BadgeTracker, view::build_groups};
+  use crate::{
+    badges::BadgeTracker,
+    view::{build_groups, Arrangement},
+  };
 
   #[test]
   fn demo_data_groups_cleanly() {
-    let groups =
-      build_groups(&notifications(10_000_000), &BadgeTracker::new(), &[]);
+    let groups = build_groups(
+      &notifications(10_000_000),
+      &BadgeTracker::new(),
+      Arrangement::default(),
+    );
     assert_eq!(groups.len(), 9);
     assert_eq!(groups.iter().filter(|g| g.low).count(), 2);
   }
