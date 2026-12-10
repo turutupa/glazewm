@@ -14,6 +14,11 @@ pub struct NativeWindowProperties {
   pub is_resizable: bool,
   #[cfg(target_os = "windows")]
   pub shadow_borders: RectDelta,
+  /// Visible part of the window's non-client area (see
+  /// `NativeWindowWindowsExt::frame_borders`), as of when it was last not
+  /// maximized.
+  #[cfg(target_os = "windows")]
+  pub frame_borders: RectDelta,
 }
 
 impl TryFrom<&NativeWindow> for NativeWindowProperties {
@@ -31,6 +36,8 @@ impl TryFrom<&NativeWindow> for NativeWindowProperties {
       is_resizable: native_window.is_resizable()?,
       #[cfg(target_os = "windows")]
       shadow_borders: native_window.shadow_borders()?,
+      #[cfg(target_os = "windows")]
+      frame_borders: native_window.frame_borders()?,
     })
   }
 }

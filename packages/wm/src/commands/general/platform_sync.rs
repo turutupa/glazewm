@@ -15,7 +15,9 @@ use wm_common::{
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "windows")]
-use wm_platform::{CornerStyle, OpacityValue, Rect};
+use wm_platform::{
+  CornerStyle, LengthValue, OpacityValue, Rect, RectDelta,
+};
 use wm_platform::{WindowId, WindowZOrder};
 
 #[cfg(target_os = "windows")]
@@ -749,6 +751,19 @@ fn reposition_window(
   }
   .apply_delta(&window.total_border_delta()?, None);
 
+  // A zoomed window's visible frame edges are moved off its monitor, like
+  // a maximized window's.
+  #[cfg(target_os = "windows")]
+  let rect = if window
+    .as_tiling_window()
+    .and_then(TilingWindow::zoom)
+    .is_some()
+  {
+    rect.apply_delta(&zoom_frame_delta(window), None)
+  } else {
+    rect
+  };
+
   // A redraw that doesn't change where the window goes (e.g. once the OS
   // confirms focus that the WM set) leaves an ongoing move animation
   // running, so that it isn't cut short. Any other ongoing move animation
@@ -935,6 +950,27 @@ fn reposition_window(
   }
 
   Ok(())
+}
+
+/// Gets how far a zoomed window's frame extends past its zoom rect, so
+/// that the visible part of its non-client area is moved off the monitor,
+/// like it is for a maximized window.
+///
+/// The sides and bottom are moved off entirely. The top is moved off only
+/// up to the width of the side borders, so that a title bar stays visible.
+#[cfg(target_os = "windows")]
+fn zoom_frame_delta(window: &WindowContainer) -> RectDelta {
+  let frame_borders = window.native_properties().frame_borders;
+  let px = |length: &LengthValue| length.to_px(0, None);
+
+  let side_border = px(&frame_borders.left).max(px(&frame_borders.right));
+
+  RectDelta::new(
+    frame_borders.left.clone(),
+    LengthValue::from_px(px(&frame_borders.top).min(side_border)),
+    frame_borders.right.clone(),
+    frame_borders.bottom.clone(),
+  )
 }
 
 /// How a window being repositioned should move, beyond the default.
@@ -1811,6 +1847,56 @@ mod tests {
     scratchpads::{Dock, ScratchpadEntry, Scratchpads},
     traits::CommonGetters,
   };
+
+  /// A zoomed window's side and bottom frame borders go off the monitor,
+  /// while only a resize border's worth of its top does, so that a title
+  /// bar stays visible.
+  #[test]
+  fn zoom_frame_delta_hides_frame_edges_but_keeps_title_bar() {
+    use wm_platform::{LengthValue, RectDelta};
+
+    use super::zoom_frame_delta;
+    use crate::traits::WindowGetters;
+
+    let px = |delta: &RectDelta| {
+      (
+        delta.left.to_px(0, None),
+        delta.top.to_px(0, None),
+        delta.right.to_px(0, None),
+        delta.bottom.to_px(0, None),
+      )
+    };
+
+    let window = TilingWindow::mock().call();
+    let set_frame_borders = |left, top, right, bottom| {
+      window.update_native_properties(|properties| {
+        properties.frame_borders = RectDelta::new(
+          LengthValue::from_px(left),
+          LengthValue::from_px(top),
+          LengthValue::from_px(right),
+          LengthValue::from_px(bottom),
+        );
+      });
+    };
+
+    // Custom title bar inside the client area: thin edges only.
+    set_frame_borders(2, 0, 2, 2);
+    assert_eq!(
+      px(&zoom_frame_delta(&window.clone().into())),
+      (2, 0, 2, 2)
+    );
+
+    // Standard title bar: only the top resize border goes off.
+    set_frame_borders(1, 45, 1, 1);
+    assert_eq!(
+      px(&zoom_frame_delta(&window.clone().into())),
+      (1, 1, 1, 1)
+    );
+
+    // No visible frame: nothing changes.
+    set_frame_borders(0, 0, 0, 0);
+    assert_eq!(px(&zoom_frame_delta(&window.into())), (0, 0, 0, 0));
+  }
 
   /// Only zoomed and fullscreen windows lose their border and rounded
   /// corners: tiled and floating windows keep their window effects.

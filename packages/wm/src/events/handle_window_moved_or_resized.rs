@@ -120,15 +120,18 @@ pub fn handle_window_moved_or_resized(
       properties.is_maximized = is_maximized;
     });
 
-    // If the window is not maximized, update its cached shadow borders.
-    // Maximized windows temporarily have 0 shadow borders, in which case
-    // we should use its previous value for redraws.
+    // If the window is not maximized, update its cached shadow and frame
+    // borders. Maximized windows temporarily have 0 shadow borders and
+    // can have different frame borders, in which case we should use their
+    // previous values for redraws.
     #[cfg(target_os = "windows")]
     {
       let shadow_borders = try_warn!(window.native().shadow_borders());
+      let frame_borders = try_warn!(window.native().frame_borders());
       if !is_maximized {
         window.update_native_properties(|properties| {
           properties.shadow_borders = shadow_borders;
+          properties.frame_borders = frame_borders;
         });
       }
     }
