@@ -36,10 +36,11 @@ use crate::{
       scratchpad_native_frame, send_to_scratchpad, toggle_scratchpad,
     },
     window::{
-      follow_workspace_switches, ignore_window, is_sticky,
-      move_window_in_direction, move_window_to_workspace, resize_window,
-      set_sticky, set_window_position, set_window_size,
-      update_window_state, WindowPositionTarget,
+      end_invalid_zooms, end_zoom, follow_workspace_switches,
+      ignore_window, is_sticky, move_window_in_direction,
+      move_window_to_workspace, resize_window, set_sticky,
+      set_window_position, set_window_size, update_window_state,
+      zoom_window, WindowPositionTarget,
     },
     workspace::{
       focus_workspace, move_workspace_in_direction,
@@ -56,7 +57,7 @@ use crate::{
     handle_window_title_changed,
   },
   ipc_server::IpcServer,
-  models::{Container, WindowContainer, WorkspaceTarget},
+  models::{Container, TilingWindow, WindowContainer, WorkspaceTarget},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -177,7 +178,23 @@ impl WindowManager {
     config: &mut UserConfig,
   ) -> anyhow::Result<()> {
     follow_workspace_switches(state, config)?;
-    hide_unfocused_scratchpads(state, config)
+    hide_unfocused_scratchpads(state, config)?;
+    end_invalid_zooms(state, config);
+    Ok(())
+  }
+
+  /// Gets the tiling window that the fullscreen commands zoom instead
+  /// (`window_behavior.fullscreen_as_zoom`), if any.
+  fn zoomable_window(
+    window: &WindowContainer,
+    config: &UserConfig,
+  ) -> Option<TilingWindow> {
+    config
+      .value
+      .window_behavior
+      .fullscreen_as_zoom
+      .then(|| window.as_tiling_window().cloned())
+      .flatten()
   }
 
   /// Gets a window from the container tree by its ID.
@@ -667,11 +684,17 @@ impl WindowManager {
           let fullscreen_defaults =
             &config.value.window_behavior.state_defaults.fullscreen;
 
+          let maximized =
+            maximized.unwrap_or(fullscreen_defaults.maximized);
+
+          if let Some(window) = Self::zoomable_window(&window, config) {
+            return zoom_window(&window, maximized, state);
+          }
+
           update_window_state(
             window.clone(),
             WindowState::Fullscreen(FullscreenStateConfig {
-              maximized: maximized
-                .unwrap_or(fullscreen_defaults.maximized),
+              maximized,
               shown_on_top: shown_on_top
                 .unwrap_or(fullscreen_defaults.shown_on_top),
             }),
@@ -701,6 +724,15 @@ impl WindowManager {
       InvokeCommand::SetTiling => {
         match subject_container.as_window_container() {
           Ok(window) => {
+            // A zoomed window goes back to its place in the layout.
+            if let Some(workspace) = window
+              .as_tiling_window()
+              .filter(|window| window.zoom().is_some())
+              .and_then(CommonGetters::workspace)
+            {
+              end_zoom(&workspace, state);
+            }
+
             update_window_state(
               window,
               WindowState::Tiling,
@@ -807,10 +839,24 @@ impl WindowManager {
           let fullscreen_defaults =
             &config.value.window_behavior.state_defaults.fullscreen;
 
+          let maximized =
+            maximized.unwrap_or(fullscreen_defaults.maximized);
+
+          if let Some(window) = Self::zoomable_window(&window, config) {
+            return match window.zoom() {
+              Some(_) => {
+                let workspace =
+                  window.workspace().context("No workspace.")?;
+                end_zoom(&workspace, state);
+                Ok(())
+              }
+              None => zoom_window(&window, maximized, state),
+            };
+          }
+
           let target_state =
             WindowState::Fullscreen(FullscreenStateConfig {
-              maximized: maximized
-                .unwrap_or(fullscreen_defaults.maximized),
+              maximized,
               shown_on_top: shown_on_top
                 .unwrap_or(fullscreen_defaults.shown_on_top),
             });

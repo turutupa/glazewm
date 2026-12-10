@@ -19,7 +19,7 @@ use crate::{
   models::{
     Container, DirectionContainer, InsertionTarget,
     NativeWindowProperties, NonTilingWindow, TilingContainer,
-    WindowContainer,
+    WindowContainer, Zoom,
   },
   traits::{
     CommonGetters, PositionGetters, TilingDirectionGetters,
@@ -107,8 +107,38 @@ impl TilingWindow {
     )
   }
 
+  /// Gets the zoom of the window's workspace if this window is the zoomed
+  /// one.
+  pub fn zoom(&self) -> Option<Zoom> {
+    self
+      .workspace()?
+      .zoom()
+      .filter(|zoom| zoom.window_id == self.id())
+  }
+
+  /// Gets where the window is shown: its monitor while zoomed, otherwise
+  /// its place in the layout (`to_rect`).
+  ///
+  /// # Platform-specific
+  ///
+  /// - **macOS**: A zoom always fills the monitor's working area, since
+  ///   the public APIs only allow window placement within it.
+  pub fn display_rect(&self) -> anyhow::Result<Rect> {
+    let Some(zoom) = self.zoom() else {
+      return self.to_rect();
+    };
+
+    let monitor = self.monitor().context("No monitor.")?;
+
+    if zoom.maximized || cfg!(target_os = "macos") {
+      Ok(monitor.native_properties().working_area)
+    } else {
+      monitor.to_rect()
+    }
+  }
+
   pub fn to_dto(&self) -> anyhow::Result<ContainerDto> {
-    let rect = self.to_rect()?;
+    let rect = self.display_rect()?;
 
     Ok(ContainerDto::Window(WindowDto {
       id: self.id(),
@@ -133,6 +163,7 @@ impl TilingWindow {
       active_drag: self.active_drag(),
       // Tiling windows are never sticky.
       is_sticky: false,
+      is_zoomed: self.zoom().is_some(),
     }))
   }
 }

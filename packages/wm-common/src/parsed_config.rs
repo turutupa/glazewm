@@ -482,6 +482,17 @@ pub struct WindowBehaviorConfig {
   /// changes the defaults for when the state change commands, like
   /// `set_floating`, are used without any flags.
   pub state_defaults: WindowStateDefaultsConfig,
+
+  /// Whether the fullscreen commands (`set-fullscreen`,
+  /// `toggle-fullscreen`) zoom tiling windows instead of taking them out
+  /// of the layout.
+  ///
+  /// A zoomed window fills its monitor but keeps its place in the layout,
+  /// so the other windows don't move. The zoom ends as soon as another
+  /// tiling window of its workspace gets focus or joins the workspace.
+  /// Windows the app or the OS makes fullscreen (e.g. the maximize
+  /// button) still become fullscreen.
+  pub fullscreen_as_zoom: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]

@@ -10,6 +10,7 @@ mod set_window_position;
 mod set_window_size;
 mod unmanage_window;
 mod update_window_state;
+mod zoom_window;
 
 pub use follow_workspace_switches::*;
 pub use ignore_window::*;
@@ -23,3 +24,4 @@ pub use set_window_position::*;
 pub use set_window_size::*;
 pub use unmanage_window::*;
 pub use update_window_state::*;
+pub use zoom_window::*;

@@ -168,6 +168,8 @@ impl NonTilingWindow {
       process_name: self.native_properties().process_name,
       active_drag: self.active_drag(),
       is_sticky: self.is_sticky(),
+      // Only tiling windows are zoomed.
+      is_zoomed: false,
     }))
   }
 }

@@ -609,7 +609,19 @@ window_behavior:
       # Maximize the window if possible. If the window doesn't have a
       # maximize button, then it'll be made fullscreen normally instead.
       maximized: false
+
+  # Whether `set-fullscreen` and `toggle-fullscreen` zoom tiling windows
+  # instead of taking them out of the layout. A zoomed window fills its
+  # monitor (its working area with `--maximized`), but keeps its place in
+  # the layout, so the other windows don't move. The zoom ends as soon as
+  # another tiling window of the workspace gets focus or joins the
+  # workspace. Floating windows (e.g. dialogs) can be focused without
+  # ending it. Windows made fullscreen by the app or the OS (e.g. the
+  # maximize button or F11) still become fullscreen.
+  fullscreen_as_zoom: false
 ```
+
+To have a workspace's only window fill the screen, while two or more windows tile as usual, set `gaps.single_window_outer_gap` to `"0px"`.
 
 ### Config: Binding modes
 

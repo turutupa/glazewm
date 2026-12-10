@@ -74,6 +74,12 @@ pub struct WmState {
   /// platform sync (`animations.scratchpad_resize`).
   pub pending_scratchpad_resize: Option<Uuid>,
 
+  /// IDs of tiling windows that were zoomed or unzoomed since the last
+  /// platform sync, whose size change is animated
+  /// (`animations.fullscreen`) and whose fullscreen mark for the taskbar
+  /// is updated.
+  pub pending_zoom_changes: Vec<Uuid>,
+
   /// Time since a previously focused window was unmanaged or minimized.
   ///
   /// Used to decide whether to override incoming focus events.
@@ -128,6 +134,7 @@ impl WmState {
       scratchpads: Scratchpads::default(),
       pending_scratchpad_reveal: None,
       pending_scratchpad_resize: None,
+      pending_zoom_changes: Vec::new(),
       recent_workspace_name: None,
       pending_launches: Vec::new(),
       unmanaged_or_minimized_timestamp: None,

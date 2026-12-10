@@ -16,7 +16,7 @@ use crate::{
   impl_common_getters, impl_container_debug,
   impl_tiling_direction_getters,
   models::{
-    Container, DirectionContainer, TilingContainer, WindowContainer,
+    Container, DirectionContainer, TilingContainer, WindowContainer, Zoom,
   },
   traits::{CommonGetters, PositionGetters, TilingDirectionGetters},
 };
@@ -34,6 +34,7 @@ struct WorkspaceInner {
   gaps_config: GapsConfig,
   tiling_direction: TilingDirection,
   tiling_layout: TilingLayout,
+  zoom: Option<Zoom>,
 }
 
 impl Workspace {
@@ -57,9 +58,20 @@ impl Workspace {
       gaps_config,
       tiling_direction,
       tiling_layout,
+      zoom: None,
     };
 
     Self(Rc::new(RefCell::new(workspace)))
+  }
+
+  /// The zoomed tiling window of the workspace, if any.
+  pub fn zoom(&self) -> Option<Zoom> {
+    self.0.borrow().zoom.clone()
+  }
+
+  /// Sets or clears the zoomed tiling window of the workspace.
+  pub fn set_zoom(&self, zoom: Option<Zoom>) {
+    self.0.borrow_mut().zoom = zoom;
   }
 
   /// Underlying config for the workspace.

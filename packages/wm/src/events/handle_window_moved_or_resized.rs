@@ -268,7 +268,15 @@ pub fn handle_window_moved_or_resized(
     let is_scratchpad =
       state.scratchpads.by_window_id(window.id()).is_some();
 
-    let should_fullscreen = if is_scratchpad {
+    // A zoomed window covers its monitor on purpose, so only maximizing it
+    // makes it fullscreen.
+    let is_zoomed = window
+      .as_tiling_window()
+      .is_some_and(|window| window.zoom().is_some());
+
+    let should_fullscreen = if is_zoomed {
+      false
+    } else if is_scratchpad {
       let bounds = nearest_monitor.native_properties().bounds;
 
       frame_position.contains_rect(&bounds)

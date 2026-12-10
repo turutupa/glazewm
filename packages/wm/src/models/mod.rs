@@ -10,6 +10,7 @@ mod split_container;
 mod tiling_window;
 mod workspace;
 mod workspace_target;
+mod zoom;
 
 pub use container::*;
 pub use disconnected_monitor::*;
@@ -23,3 +24,4 @@ pub use split_container::*;
 pub use tiling_window::*;
 pub use workspace::*;
 pub use workspace_target::*;
+pub use zoom::*;

@@ -37,7 +37,10 @@ use crate::{
   wm_state::WmState,
 };
 #[cfg(target_os = "windows")]
-use crate::{models::DirectionContainer, traits::TilingSizeGetters};
+use crate::{
+  models::{DirectionContainer, TilingWindow},
+  traits::TilingSizeGetters,
+};
 
 pub fn platform_sync(
   state: &mut WmState,
@@ -63,6 +66,7 @@ pub fn platform_sync(
   let workspace_slide = state.pending_workspace_slide.take();
   let scratchpad_reveal = state.pending_scratchpad_reveal.take();
   let scratchpad_resize = state.pending_scratchpad_resize.take();
+  let zoom_changes = std::mem::take(&mut state.pending_zoom_changes);
 
   let instant_accordion = state
     .pending_sync
@@ -78,6 +82,7 @@ pub fn platform_sync(
       workspace_slide.as_ref(),
       scratchpad_reveal,
       scratchpad_resize,
+      &zoom_changes,
       instant_accordion,
       state,
       config,
@@ -491,11 +496,13 @@ fn stacked_z_orders(
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn redraw_containers(
   focused_container: &Container,
   workspace_slide: Option<&WorkspaceSlide>,
   scratchpad_reveal: Option<ScratchpadReveal>,
   scratchpad_resize: Option<Uuid>,
+  zoom_changes: &[Uuid],
   instant_accordion: Option<Uuid>,
   state: &mut WmState,
   config: &UserConfig,
@@ -609,6 +616,10 @@ fn redraw_containers(
       MoveHint::SlideIn(slide)
     } else if let Some(reveal) = reveal {
       MoveHint::Reveal(reveal.side)
+    } else if zoom_changes.contains(&window.id())
+      && window.display_state() == DisplayState::Shown
+    {
+      MoveHint::Zoom
     } else if scratchpad_resize == Some(window.id())
       && window.display_state() == DisplayState::Shown
     {
@@ -640,18 +651,26 @@ fn redraw_containers(
     // fullscreen without it needing to be marked as not fullscreen.
     #[cfg(target_os = "windows")]
     {
-      let is_transitioning_fullscreen =
-        match (window.prev_state(), window.state()) {
+      let is_transitioning_fullscreen = zoom_changes
+        .contains(&window.id())
+        || match (window.prev_state(), window.state()) {
           (Some(_), WindowState::Fullscreen(s)) if !s.maximized => true,
           (Some(WindowState::Fullscreen(_)), _) => true,
           _ => false,
         };
 
+      // A zoom that covers the whole monitor is marked too, so that the
+      // taskbar goes behind it.
+      let is_zoomed_over_taskbar = window
+        .as_tiling_window()
+        .and_then(TilingWindow::zoom)
+        .is_some_and(|zoom| !zoom.maximized);
+
       if is_transitioning_fullscreen {
-        if let Err(err) = window.native().mark_fullscreen(matches!(
-          window.state(),
-          WindowState::Fullscreen(_)
-        )) {
+        if let Err(err) = window.native().mark_fullscreen(
+          matches!(window.state(), WindowState::Fullscreen(_))
+            || is_zoomed_over_taskbar,
+        ) {
           tracing::warn!("Failed to mark window as fullscreen: {}", err);
         }
       }
@@ -695,9 +714,13 @@ fn reposition_window(
   animations: &mut WindowAnimations,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
-  let rect = window
-    .to_rect()?
-    .apply_delta(&window.total_border_delta()?, None);
+  // A zoomed window is shown over its monitor instead of in its place in
+  // the layout.
+  let rect = match window {
+    WindowContainer::TilingWindow(window) => window.display_rect()?,
+    WindowContainer::NonTilingWindow(window) => window.to_rect()?,
+  }
+  .apply_delta(&window.total_border_delta()?, None);
 
   // A redraw that doesn't change where the window goes (e.g. once the OS
   // confirms focus that the WM set) leaves an ongoing move animation
@@ -906,6 +929,9 @@ enum MoveHint<'a> {
   /// (`scratchpad_resize`).
   Resize,
 
+  /// Grows into or shrinks out of a zoom (`fullscreen`).
+  Zoom,
+
   /// Positioned instantly, without a move animation.
   Instant,
 }
@@ -965,6 +991,11 @@ fn move_animation_start(
     MoveHint::Resize => {
       return is_positionable
         .then(|| resize_start(window, target, config))
+        .flatten();
+    }
+    MoveHint::Zoom => {
+      return is_positionable
+        .then(|| zoom_start(window, target, config))
         .flatten();
     }
     MoveHint::Default => {}
@@ -1156,6 +1187,32 @@ fn resize_start(
     from: current,
     animate_size: true,
     config: config.value.animations.scratchpad_resize.clone(),
+    delay: Duration::ZERO,
+  })
+}
+
+/// Gets where a window that was zoomed or unzoomed starts growing or
+/// shrinking from: where it currently is. Like entering or leaving
+/// fullscreen, it's animated by the `fullscreen` config only.
+#[cfg(target_os = "windows")]
+fn zoom_start(
+  window: &WindowContainer,
+  target: &Rect,
+  config: &UserConfig,
+) -> Option<MoveAnimationStart> {
+  let fullscreen_config = &config.value.animations.fullscreen;
+
+  if !fullscreen_config.enabled {
+    return None;
+  }
+
+  // Same coordinate space as `target`, which includes shadow borders.
+  let current = window.native().frame_with_shadows().ok()?;
+
+  (current != *target).then(|| MoveAnimationStart {
+    from: current,
+    animate_size: true,
+    config: fullscreen_config.clone(),
     delay: Duration::ZERO,
   })
 }

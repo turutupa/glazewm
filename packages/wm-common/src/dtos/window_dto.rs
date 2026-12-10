@@ -34,4 +34,10 @@ pub struct WindowDto {
   /// another workspace. Only floating windows are moved along.
   #[serde(default)]
   pub is_sticky: bool,
+
+  /// Whether the window is zoomed: a tiling window filling its monitor
+  /// while keeping its place in the layout (see
+  /// `window_behavior.fullscreen_as_zoom`).
+  #[serde(default)]
+  pub is_zoomed: bool,
 }
