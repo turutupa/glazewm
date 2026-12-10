@@ -226,7 +226,7 @@ fn perform(
       match result {
         Ok(()) => tracing::info!("Opened app."),
         Err(err) => {
-          tracing::warn!("Cannot open notification's app: {err:#}")
+          tracing::warn!("Cannot open notification's app: {err:#}");
         }
       }
     }),
