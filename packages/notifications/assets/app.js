@@ -369,19 +369,86 @@
     document.body.setAttribute("data-bar", window.innerWidth < 760 ? "compact" : "full");
   }
 
-  function draw() {
+  /**
+   * Renders the page. The list keeps its scroll position across renders;
+   * with `noScroll` the selection is not scrolled into view (the caller
+   * manages the scroll itself).
+   */
+  function draw(noScroll) {
     applyTheme();
     renderBar();
     var entries = navEntries();
     ensureSelection(entries);
     var idx = selected(entries);
     var mode = layout();
+    var old = $("list"), top = old ? old.scrollTop : 0, left = old ? old.scrollLeft : 0;
+    var sameMode = document.body.getAttribute("data-layout") === mode;
     document.body.setAttribute("data-layout", mode);
     if (mode === "accordion") { renderAccordion(entries, idx); }
     else if (mode === "columns") { renderColumns(entries, idx); }
     else { renderSidebar(entries, idx); }
     var list = $("list"), sel = list && list.querySelector(".sel");
-    if (sel && sel.scrollIntoView) { sel.scrollIntoView({ block: "nearest", inline: "nearest" }); }
+    if (list && sameMode) { list.scrollTop = top; list.scrollLeft = left; }
+    if (!noScroll && sel && sel.scrollIntoView) { sel.scrollIntoView({ block: "nearest", inline: "nearest" }); }
+  }
+
+  var MOTION_MS = 220;
+  var reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  /**
+   * Selects `key` with an animated expand: the clicked tile stays where it
+   * is on screen, tiles whose height changes grow or shrink smoothly, and
+   * the new content fades in.
+   */
+  function selectAnimated(key) {
+    var list = $("list");
+    if (reduceMotion || layout() !== "accordion" || !list) { selKey = key; draw(); return; }
+    var before = {};
+    Array.prototype.forEach.call(list.querySelectorAll(".acc"), function (el, i) {
+      before[el.getAttribute("data-key") || "i" + i] = el.getBoundingClientRect().height;
+    });
+    var anchorOf = function () { return list.querySelector('[data-key="' + CSS.escape(key) + '"]'); };
+    var a = anchorOf(), anchorTop = a ? a.getBoundingClientRect().top : 0;
+    selKey = key;
+    draw(true);
+    list = $("list");
+    var tiles = list.querySelectorAll(".acc");
+    // Start every changed tile at its old height, then let it ease to
+    // the new one.
+    Array.prototype.forEach.call(tiles, function (el, i) {
+      var from = before[el.getAttribute("data-key") || "i" + i];
+      var to = el.getBoundingClientRect().height;
+      if (from === undefined || Math.abs(from - to) < 1) { return; }
+      el.style.height = from + "px";
+      el.style.overflow = "hidden";
+      el.getBoundingClientRect();
+      el.style.transition = "height " + MOTION_MS + "ms cubic-bezier(.2,.8,.2,1), background .12s";
+      el.style.height = to + "px";
+      var done = function () {
+        el.style.height = ""; el.style.overflow = ""; el.style.transition = "";
+        el.removeEventListener("transitionend", done);
+      };
+      el.addEventListener("transitionend", done);
+      setTimeout(done, MOTION_MS + 80);
+    });
+    var sel = list.querySelector(".acc.sel");
+    if (sel) { sel.classList.add("reveal"); }
+    // Hold the clicked tile still while the tiles above it resize.
+    var end = performance.now() + MOTION_MS + 60;
+    (function pin() {
+      var el = anchorOf();
+      if (el) { list.scrollTop += el.getBoundingClientRect().top - anchorTop; }
+      if (performance.now() < end) { requestAnimationFrame(pin); }
+      else if (el) { ensureVisible(list, el); }
+    })();
+  }
+
+  /** Scrolls `list` smoothly just enough to show `el` whole. */
+  function ensureVisible(list, el) {
+    var r = el.getBoundingClientRect(), l = list.getBoundingClientRect(), delta = 0;
+    if (r.bottom > l.bottom) { delta = Math.min(r.bottom - l.bottom + 8, r.top - l.top - 8); }
+    else if (r.top < l.top) { delta = r.top - l.top - 8; }
+    if (Math.abs(delta) > 1) { list.scrollBy({ top: delta, behavior: "smooth" }); }
   }
 
   // ---- Actions ------------------------------------------------------
@@ -497,7 +564,7 @@
     if (act) { if (act.getAttribute("data-act") === "open") { openCurrent(); } else { dismissCurrent(); } return; }
     if (t.closest("[data-low]")) { lowOpen = !lowOpen; draw(); return; }
     var keyed = t.closest("[data-key]");
-    if (keyed) { selKey = keyed.getAttribute("data-key"); draw(); }
+    if (keyed && keyed.getAttribute("data-key") !== selKey) { selectAnimated(keyed.getAttribute("data-key")); }
   });
 
   main.addEventListener("dblclick", function (ev) {
