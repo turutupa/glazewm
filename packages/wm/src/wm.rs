@@ -33,7 +33,8 @@ use crate::{
       cycle_scratchpad, dock_scratchpad, hide_unfocused_scratchpads,
       release_scratchpad, remember_scratchpad_placement,
       reorder_scratchpad, reset_scratchpad, resize_scratchpad,
-      scratchpad_native_frame, send_to_scratchpad, toggle_scratchpad,
+      resize_scratchpad_by, scratchpad_native_frame, send_to_scratchpad,
+      toggle_scratchpad,
     },
     window::{
       end_invalid_zooms, end_zoom, follow_workspace_switches,
@@ -609,14 +610,28 @@ impl WindowManager {
       InvokeCommand::Resize(args) => {
         match subject_container.as_window_container() {
           Ok(window) => {
-            resize_window(
+            // A floating scratchpad keeps its dock and remembers its
+            // size there, like with `resize-scratchpad`.
+            let is_scratchpad = resize_scratchpad_by(
               &window,
-              args.width.clone(),
-              args.height.clone(),
+              args.width.as_ref(),
+              args.height.as_ref(),
               state,
+              config,
             )?;
 
-            remember_scratchpad_placement(&window, state)
+            if is_scratchpad {
+              Ok(())
+            } else {
+              resize_window(
+                &window,
+                args.width.clone(),
+                args.height.clone(),
+                state,
+              )?;
+
+              remember_scratchpad_placement(&window, state)
+            }
           }
           _ => Ok(()),
         }

@@ -500,6 +500,76 @@ pub fn resize_scratchpad(
   remember_scratchpad_placement(window, state)
 }
 
+/// Resizes a floating scratchpad by the deltas of a `resize` command,
+/// like `resize-scratchpad` does: it stays docked (or a panel, or at its
+/// configured position) and the new size is remembered there.
+///
+/// Each delta grows the scratchpad along its axis if positive and
+/// shrinks it if negative, by its absolute amount (relative to the
+/// workspace's size along that axis). A zero delta changes nothing.
+///
+/// Returns `false`, without changing anything, if the window isn't a
+/// floating scratchpad, so that it's resized like any other window.
+pub fn resize_scratchpad_by(
+  window: &WindowContainer,
+  width_delta: Option<&LengthValue>,
+  height_delta: Option<&LengthValue>,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<bool> {
+  if state.scratchpads.by_window_id(window.id()).is_none()
+    || !matches!(window.state(), WindowState::Floating(_))
+  {
+    return Ok(false);
+  }
+
+  let actual_frame = scratchpad_native_frame(window);
+
+  for (delta, axis) in [
+    (width_delta, ResizeAxis::Width),
+    (height_delta, ResizeAxis::Height),
+  ] {
+    let Some((change, step)) = delta.and_then(size_change_for_delta)
+    else {
+      continue;
+    };
+
+    resize_scratchpad(
+      window,
+      change,
+      axis,
+      &step,
+      actual_frame.as_ref(),
+      state,
+      config,
+    )?;
+  }
+
+  Ok(true)
+}
+
+/// Gets whether a `resize` delta grows or shrinks, and by how much.
+///
+/// Returns `None` for a zero delta.
+fn size_change_for_delta(
+  delta: &LengthValue,
+) -> Option<(SizeChange, LengthValue)> {
+  let change = if delta.amount > 0.0 {
+    SizeChange::Grow
+  } else if delta.amount < 0.0 {
+    SizeChange::Shrink
+  } else {
+    return None;
+  };
+
+  let step = LengthValue {
+    amount: delta.amount.abs(),
+    unit: delta.unit.clone(),
+  };
+
+  Some((change, step))
+}
+
 /// Asks for the next platform sync to animate a scratchpad window's
 /// resize, if `animations.scratchpad_resize` is enabled.
 fn queue_resize_animation(
@@ -753,7 +823,7 @@ mod tests {
   use super::{
     dock_scratchpad, is_free_edge_resize, is_refused_shrink,
     remember_scratchpad_drag, remember_scratchpad_placement,
-    resize_scratchpad, scratchpad_placement,
+    resize_scratchpad, resize_scratchpad_by, scratchpad_placement,
   };
   use crate::{
     models::{Monitor, NonTilingWindow, WindowContainer, Workspace},
@@ -1043,6 +1113,73 @@ mod tests {
           .along(ResizeAxis::Width)
       )
     );
+  }
+
+  #[test]
+  fn resize_command_keeps_a_dock_and_uses_its_sign() {
+    let mut setup = Setup::new(None);
+    let left = Rect::from_xy(
+      setup.area.left,
+      setup.area.top,
+      400,
+      setup.area.height(),
+    );
+    setup.place(left);
+    let dock = Dock::docked(ScratchpadPosition::Left);
+    setup.state.scratchpads.set_dock(setup.key.clone(), dock);
+
+    let delta =
+      |value: &str| value.parse::<LengthValue>().expect("length");
+
+    // Grows by `+5%`; the height delta can't change a left dock.
+    let handled = resize_scratchpad_by(
+      &setup.window,
+      Some(&delta("+5%")),
+      Some(&delta("+5%")),
+      &mut setup.state,
+      &setup.config,
+    )
+    .expect("resize succeeds");
+
+    assert!(handled);
+    let grown = setup.window.floating_placement();
+    assert_eq!(grown.width(), 400 + setup.width_step());
+    assert_eq!(grown.height(), setup.area.height());
+    assert_eq!(grown.left, setup.area.left);
+    assert_eq!(setup.state.scratchpads.dock(&setup.key), Some(dock));
+
+    // Shrinks by `-5%`, back to where it was; zero changes nothing.
+    resize_scratchpad_by(
+      &setup.window,
+      Some(&delta("-5%")),
+      Some(&delta("0%")),
+      &mut setup.state,
+      &setup.config,
+    )
+    .expect("resize succeeds");
+
+    assert_eq!(setup.window.floating_placement().width(), 400);
+    assert_eq!(setup.state.scratchpads.dock(&setup.key), Some(dock));
+  }
+
+  #[test]
+  fn resize_command_leaves_other_windows_to_the_normal_resize() {
+    let mut setup = Setup::new(None);
+    let rect = Rect::from_xy(400, 300, 600, 400);
+    setup.place(rect.clone());
+    setup.state.scratchpads.remove(setup.window.id());
+
+    let handled = resize_scratchpad_by(
+      &setup.window,
+      Some(&"+5%".parse::<LengthValue>().expect("length")),
+      None,
+      &mut setup.state,
+      &setup.config,
+    )
+    .expect("resize succeeds");
+
+    assert!(!handled);
+    assert_eq!(setup.window.floating_placement(), rect);
   }
 
   #[test]
