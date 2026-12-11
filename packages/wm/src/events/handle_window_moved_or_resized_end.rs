@@ -7,7 +7,7 @@ use wm_platform::{LengthValue, NativeWindow, Point, Rect};
 use crate::{
   commands::{
     container::{move_container_within_tree, wrap_in_split_container},
-    scratchpad::remember_scratchpad_placement,
+    scratchpad::remember_scratchpad_drag,
     window::{set_window_size, update_window_state},
   },
   drag_preview::{
@@ -125,6 +125,8 @@ pub fn handle_window_moved_or_resized_end(
       }
 
       if active_drag.is_from_floating {
+        let placement_before = window.floating_placement();
+
         update_floating_window_position(
           window,
           window.native_properties().frame,
@@ -133,8 +135,14 @@ pub fn handle_window_moved_or_resized_end(
         )?;
         window.set_active_drag(None);
 
-        // A scratchpad keeps the placement it was dragged to.
-        remember_scratchpad_placement(&window.clone().into(), state)?;
+        // A scratchpad keeps the placement it was dragged to, or stays at
+        // its edge if only its free edge was dragged.
+        remember_scratchpad_drag(
+          &window.clone().into(),
+          &placement_before,
+          state,
+          config,
+        )?;
       } else {
         // Window is a temporary floating window that should be
         // reverted back to tiling.

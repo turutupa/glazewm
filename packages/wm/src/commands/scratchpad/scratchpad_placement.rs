@@ -502,6 +502,121 @@ fn queue_resize_animation(
   }
 }
 
+/// Differences (in pixels) between a scratchpad's edges before and after
+/// a drag that are this small still count as the edge not moving (the
+/// window's frame can differ from its placement by a few pixels).
+const DRAG_EDGE_TOLERANCE_PX: i32 = 4;
+
+/// Whether dragging a scratchpad at `edge` from `before` to `after` only
+/// moved its free edge (the one opposite `edge`), i.e. it was resized
+/// along its thickness and stays against its edge, at its length.
+fn is_free_edge_resize(
+  edge: ScratchpadPosition,
+  before: &Rect,
+  after: &Rect,
+) -> bool {
+  let same = |a: i32, b: i32| (a - b).abs() <= DRAG_EDGE_TOLERANCE_PX;
+
+  let (pinned, free, length) = match edge {
+    ScratchpadPosition::Left => (
+      same(before.left, after.left),
+      same(before.right, after.right),
+      same(before.top, after.top) && same(before.bottom, after.bottom),
+    ),
+    ScratchpadPosition::Right => (
+      same(before.right, after.right),
+      same(before.left, after.left),
+      same(before.top, after.top) && same(before.bottom, after.bottom),
+    ),
+    ScratchpadPosition::Top => (
+      same(before.top, after.top),
+      same(before.bottom, after.bottom),
+      same(before.left, after.left) && same(before.right, after.right),
+    ),
+    ScratchpadPosition::Bottom => (
+      same(before.bottom, after.bottom),
+      same(before.top, after.top),
+      same(before.left, after.left) && same(before.right, after.right),
+    ),
+    ScratchpadPosition::Center => return false,
+  };
+
+  pinned && length && !free
+}
+
+/// Records where the user dragged a shown scratchpad window (moved or
+/// resized with the mouse), given its placement `before` the drag.
+///
+/// A scratchpad docked to an edge, as a panel there, or at its
+/// configured edge, that was only resized along its free edge stays
+/// there: its new thickness is remembered for that edge like with
+/// `resize-scratchpad` (shared by the dock and panel at that edge), and
+/// it's put back flush in place. Any other drag places it freely (see
+/// `remember_scratchpad_placement`).
+///
+/// Does nothing for windows that aren't floating scratchpads.
+pub fn remember_scratchpad_drag(
+  window: &WindowContainer,
+  before: &Rect,
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  let Some(entry) = state.scratchpads.by_window_id(window.id()).cloned()
+  else {
+    return Ok(());
+  };
+
+  if !matches!(window.state(), WindowState::Floating(_)) {
+    return Ok(());
+  }
+
+  let key = entry.placement_key();
+  let dock = state.scratchpads.dock(&key);
+  let configured =
+    unmoved_configured_position(&entry, &state.scratchpads, config);
+  let anchor = resize_anchor(dock, configured);
+  let after = window.floating_placement();
+
+  let edge = anchor
+    .position()
+    .filter(|edge| is_free_edge_resize(*edge, before, &after));
+
+  let Some(edge) = edge else {
+    return remember_scratchpad_placement(window, state);
+  };
+
+  let workspace = window.workspace().context("No workspace.")?;
+  let area = workspace.max_workspace_rect()?;
+  let inner = inner_area(
+    &scratchpad_margin(&entry, config),
+    &area,
+    scratchpad_scale_factor(&workspace, config),
+  );
+
+  info!("Scratchpad resized at its edge ({anchor:?}): {window}");
+
+  if let Some(size) = ResizedSize::from_rect(&after, &inner, anchor) {
+    state.scratchpads.remember_size(key, edge, size);
+  }
+
+  // Put back flush at its edge (or as its panel), at the new thickness.
+  let placement = match dock {
+    Some(dock) => placement_for_dock(
+      dock,
+      &entry,
+      &workspace,
+      &state.scratchpads,
+      config,
+    )?,
+    None => {
+      placement_at(edge, &entry, &workspace, &state.scratchpads, config)?
+    }
+  };
+
+  set_scratchpad_placement(window, placement, state);
+  Ok(())
+}
+
 /// Records the current placement of a shown scratchpad window, after the
 /// user moved or resized it (by dragging or with a command). This also
 /// undocks it.
@@ -626,8 +741,9 @@ mod tests {
   };
 
   use super::{
-    dock_scratchpad, is_refused_shrink, remember_scratchpad_placement,
-    resize_scratchpad,
+    dock_scratchpad, is_free_edge_resize, is_refused_shrink,
+    remember_scratchpad_drag, remember_scratchpad_placement,
+    resize_scratchpad, scratchpad_placement,
   };
   use crate::{
     models::{Monitor, NonTilingWindow, WindowContainer, Workspace},
@@ -1057,6 +1173,194 @@ mod tests {
         );
       }
     }
+  }
+
+  /// Drags the window (with the mouse) from where it is to `after`.
+  fn drag(setup: &mut Setup, after: Rect) {
+    let before = setup.window.floating_placement();
+    setup.place(after);
+    remember_scratchpad_drag(
+      &setup.window,
+      &before,
+      &mut setup.state,
+      &setup.config,
+    )
+    .expect("drag recorded");
+  }
+
+  /// Gets where the scratchpad is shown the next time it's toggled on.
+  fn placement_when_shown(setup: &Setup) -> Rect {
+    let entry = setup
+      .state
+      .scratchpads
+      .by_window_id(setup.window.id())
+      .cloned()
+      .expect("entry");
+    let workspace = setup.window.workspace().expect("workspace");
+
+    scratchpad_placement(
+      &entry,
+      &setup.window,
+      &workspace,
+      &setup.state,
+      &setup.config,
+    )
+    .expect("placement")
+  }
+
+  #[test]
+  fn only_moving_the_free_edge_is_a_resize_at_the_edge() {
+    use ScratchpadPosition::{Bottom, Center, Left, Right, Top};
+
+    let side = Rect::from_ltrb(0, 0, 300, 800);
+    let bar = Rect::from_ltrb(0, 500, 1000, 800);
+
+    assert!(is_free_edge_resize(
+      Left,
+      &side,
+      &Rect::from_ltrb(0, 0, 450, 800)
+    ));
+    assert!(is_free_edge_resize(
+      Right,
+      &Rect::from_ltrb(700, 0, 1000, 800),
+      &Rect::from_ltrb(600, 0, 1000, 800)
+    ));
+    assert!(is_free_edge_resize(
+      Bottom,
+      &bar,
+      &Rect::from_ltrb(0, 400, 1000, 800)
+    ));
+    assert!(is_free_edge_resize(
+      Top,
+      &Rect::from_ltrb(0, 0, 1000, 300),
+      &Rect::from_ltrb(0, 0, 1000, 250)
+    ));
+
+    // A few pixels of difference at the pinned edge still count.
+    assert!(is_free_edge_resize(
+      Left,
+      &side,
+      &Rect::from_ltrb(2, 1, 450, 799)
+    ));
+
+    // Moved, resized at the pinned edge, along its length, or not at all.
+    assert!(!is_free_edge_resize(
+      Left,
+      &side,
+      &Rect::from_ltrb(100, 0, 400, 800)
+    ));
+    assert!(!is_free_edge_resize(
+      Right,
+      &side,
+      &Rect::from_ltrb(0, 0, 450, 800)
+    ));
+    assert!(!is_free_edge_resize(
+      Left,
+      &side,
+      &Rect::from_ltrb(0, 100, 450, 800)
+    ));
+    assert!(!is_free_edge_resize(Left, &side, &side));
+    assert!(!is_free_edge_resize(
+      Center,
+      &side,
+      &Rect::from_ltrb(0, 0, 450, 800)
+    ));
+  }
+
+  /// Owner's bug report: resizing a left dock with the mouse undocked it,
+  /// so pushing left again docked it at the default width instead of
+  /// making a panel, and it came back with gaps when toggled.
+  #[test]
+  fn mouse_resized_dock_stays_docked_and_its_panel_keeps_the_width() {
+    let mut setup = Setup::new(None);
+    setup.place(Rect::from_xy(400, 300, 600, 400));
+
+    push(&mut setup, &[Direction::Left]);
+    let docked = setup.window.floating_placement();
+
+    // Wider, by dragging its right edge.
+    let wider = Rect::from_ltrb(
+      docked.left,
+      docked.top,
+      docked.right + 150,
+      docked.bottom,
+    );
+    drag(&mut setup, wider.clone());
+
+    assert_eq!(
+      setup.state.scratchpads.dock(&setup.key),
+      Some(Dock::docked(ScratchpadPosition::Left))
+    );
+    assert_eq!(setup.window.floating_placement(), wider);
+
+    // Pushed left again: a full-height panel at that width.
+    push(&mut setup, &[Direction::Left]);
+    let panel = setup.window.floating_placement();
+    assert_eq!(
+      setup.state.scratchpads.dock(&setup.key),
+      Some(Dock::panel(ScratchpadPosition::Left))
+    );
+    assert_eq!(panel.width(), wider.width());
+    assert_eq!(
+      (panel.top, panel.bottom),
+      (setup.area.top, setup.area.bottom)
+    );
+
+    // Toggled off and on, it's still that panel.
+    assert_eq!(placement_when_shown(&setup), panel);
+  }
+
+  #[test]
+  fn mouse_resized_panel_stays_a_panel() {
+    let mut setup = Setup::new(None);
+    setup.place(Rect::from_xy(400, 300, 600, 400));
+    push(&mut setup, &[Direction::Right, Direction::Right]);
+    let panel = setup.window.floating_placement();
+
+    // Narrower, by dragging its left edge.
+    let narrower = Rect::from_ltrb(
+      panel.left + 100,
+      panel.top,
+      panel.right,
+      panel.bottom,
+    );
+    drag(&mut setup, narrower.clone());
+
+    assert_eq!(
+      setup.state.scratchpads.dock(&setup.key),
+      Some(Dock::panel(ScratchpadPosition::Right))
+    );
+    assert_eq!(setup.window.floating_placement(), narrower);
+    assert_eq!(placement_when_shown(&setup), narrower);
+
+    // Stepping back docks it at that width too.
+    push(&mut setup, &[Direction::Left]);
+    assert_eq!(
+      setup.window.floating_placement().width(),
+      narrower.width()
+    );
+  }
+
+  #[test]
+  fn dragging_a_dock_away_frees_it() {
+    let mut setup = Setup::new(None);
+    setup.place(Rect::from_xy(400, 300, 600, 400));
+    push(&mut setup, &[Direction::Left]);
+    let docked = setup.window.floating_placement();
+
+    let moved = Rect::from_xy(
+      docked.left + 200,
+      docked.top,
+      docked.width(),
+      docked.height(),
+    );
+    drag(&mut setup, moved.clone());
+
+    assert_eq!(setup.state.scratchpads.dock(&setup.key), None);
+    assert_eq!(
+      setup.state.scratchpads.placement(&setup.key),
+      RelativePlacement::from_rect(&moved, &setup.area)
+    );
   }
 
   #[test]
