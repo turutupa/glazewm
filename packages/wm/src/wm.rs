@@ -13,8 +13,8 @@ use wm_common::{
 #[cfg(target_os = "windows")]
 use wm_platform::NativeWindowWindowsExt;
 use wm_platform::{
-  Dispatcher, LengthValue, NativeWindow, PlatformEvent, RectDelta,
-  WindowEvent,
+  Dispatcher, LengthUnit, LengthValue, NativeWindow, PlatformEvent,
+  RectDelta, WindowEvent,
 };
 
 use crate::{
@@ -33,15 +33,14 @@ use crate::{
       cycle_scratchpad, dock_scratchpad, hide_unfocused_scratchpads,
       release_scratchpad, remember_scratchpad_placement,
       reorder_scratchpad, reset_scratchpad, resize_scratchpad,
-      resize_scratchpad_by, scratchpad_native_frame, send_to_scratchpad,
-      toggle_scratchpad,
+      scratchpad_native_frame, send_to_scratchpad, toggle_scratchpad,
     },
     window::{
       end_invalid_zooms, end_zoom, follow_workspace_switches,
       ignore_window, is_sticky, move_window_in_direction,
-      move_window_to_workspace, resize_window, set_sticky,
-      set_window_position, set_window_size, update_window_state,
-      zoom_window, WindowPositionTarget,
+      move_window_to_workspace, resize_window_by, resize_window_toward,
+      set_sticky, set_window_position, set_window_size,
+      update_window_state, zoom_window, WindowPositionTarget,
     },
     workspace::{
       focus_workspace, move_workspace_in_direction,
@@ -609,30 +608,30 @@ impl WindowManager {
       }
       InvokeCommand::Resize(args) => {
         match subject_container.as_window_container() {
-          Ok(window) => {
-            // A floating scratchpad keeps its dock and remembers its
-            // size there, like with `resize-scratchpad`.
-            let is_scratchpad = resize_scratchpad_by(
-              &window,
-              args.width.as_ref(),
-              args.height.as_ref(),
-              state,
-              config,
-            )?;
-
-            if is_scratchpad {
-              Ok(())
-            } else {
-              resize_window(
-                &window,
-                args.width.clone(),
-                args.height.clone(),
-                state,
-              )?;
-
-              remember_scratchpad_placement(&window, state)
-            }
-          }
+          // A floating scratchpad keeps its dock and remembers its size
+          // there, like with `resize-scratchpad`.
+          Ok(window) => resize_window_by(
+            &window,
+            args.width.clone(),
+            args.height.clone(),
+            state,
+            config,
+          ),
+          _ => Ok(()),
+        }
+      }
+      InvokeCommand::ResizeToward { direction, step } => {
+        match subject_container.as_window_container() {
+          Ok(window) => resize_window_toward(
+            &window,
+            direction,
+            &step.clone().unwrap_or(LengthValue {
+              amount: 0.02,
+              unit: LengthUnit::Percentage,
+            }),
+            state,
+            config,
+          ),
           _ => Ok(()),
         }
       }

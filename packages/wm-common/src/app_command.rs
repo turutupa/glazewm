@@ -173,6 +173,24 @@ pub enum InvokeCommand {
   },
   Position(InvokePositionCommand),
   Resize(InvokeResizeCommand),
+  /// Resizes the focused window by moving its free edge in a direction:
+  /// a window against the left (or top) changes on its right (or
+  /// bottom), one against the right (or bottom) on its left (or top), so
+  /// that edge moves the way the direction points. In the middle, it
+  /// changes on both sides: right and up grow it, left and down shrink
+  /// it. Tiling windows are placed by their neighbours, scratchpads by
+  /// where they're docked.
+  ResizeToward {
+    /// The direction to move the edge in.
+    #[clap(long)]
+    direction: Direction,
+
+    /// How far to move it, as a percentage of the workspace's size along
+    /// that axis or a pixel amount (e.g. `2%` or `20px`). Must be larger
+    /// than zero. Defaults to `2%`.
+    #[clap(long, value_parser = parse_resize_step)]
+    step: Option<LengthValue>,
+  },
   UpdateWorkspaceConfig {
     #[clap(long, allow_hyphen_values = true)]
     workspace: Option<String>,
@@ -830,6 +848,38 @@ mod tests {
         }
         other => panic!("expected resize-scratchpad, got {other:?}"),
       }
+    }
+  }
+
+  #[test]
+  fn parses_resize_toward_command() {
+    assert!(matches!(
+      parse("resize-toward --direction left"),
+      InvokeCommand::ResizeToward {
+        direction: wm_platform::Direction::Left,
+        step: None,
+      }
+    ));
+    assert!(matches!(
+      parse("resize-toward --direction down --step 20px"),
+      InvokeCommand::ResizeToward {
+        direction: wm_platform::Direction::Down,
+        step: Some(step),
+      } if step == length("20px")
+    ));
+
+    for command in [
+      "resize-toward",
+      "resize-toward --direction sideways",
+      "resize-toward --direction up --step 0%",
+    ] {
+      assert!(
+        InvokeCommand::try_parse_from(
+          std::iter::once("").chain(command.split_whitespace())
+        )
+        .is_err(),
+        "{command}"
+      );
     }
   }
 

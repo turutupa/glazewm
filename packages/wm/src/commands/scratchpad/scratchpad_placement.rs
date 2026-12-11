@@ -234,6 +234,31 @@ fn unmoved_configured_position(
     .then_some(scratchpad_config.position)
 }
 
+/// Gets where a floating scratchpad is for resizing (see
+/// `ResizeAnchor`): docked, a panel, at its configured position, or
+/// placed freely.
+///
+/// Returns `None` if the window isn't a floating scratchpad.
+pub fn scratchpad_resize_anchor(
+  window: &WindowContainer,
+  state: &WmState,
+  config: &UserConfig,
+) -> Option<ResizeAnchor> {
+  let entry = state.scratchpads.by_window_id(window.id())?;
+
+  if !matches!(window.state(), WindowState::Floating(_)) {
+    return None;
+  }
+
+  let configured =
+    unmoved_configured_position(entry, &state.scratchpads, config);
+
+  Some(resize_anchor(
+    state.scratchpads.dock(&entry.placement_key()),
+    configured,
+  ))
+}
+
 /// Gets the real native frame of a scratchpad window, for
 /// `resize_scratchpad`.
 ///

@@ -52,7 +52,7 @@ Everything below is off by default or only runs when you use its command, so an 
 | **Drag preview**: the other windows make room live while you drag a tiling window, like browser tabs | `general.drag_preview` | - |
 | **Monitor restore**: workspaces go back to their monitor when it's reconnected | automatic | based on [#1284](https://github.com/glzr-io/glazewm/pull/1284) by @durdn |
 | **Cursor jump per focus change**: e.g. follow window focus but not workspace switches; remember the cursor's place in each window | `general.cursor_jump.on_window_focus`, `on_workspace_focus`, `on_monitor_focus`, `remember_position`, `wm-set-cursor-jump`, `wm-set-focus-follows-cursor` | - |
-| **Edge-aware floating resize**: `resize` keeps a floating window against the workspace edge it touches and changes it on the far side; one away from the edges changes on both sides, around its center. Scratchpads keep their dock, panel or center | `resize --width\|--height` | - |
+| **Edge-aware resize**: `resize-toward` moves a window's free edge the way the key points (a window on the right grows to the left); `resize` keeps a floating window against the workspace edge it touches, or resizes it around its center. Scratchpads keep their dock, panel or center | `resize-toward --direction <dir> [--step]`, `resize --width\|--height` | - |
 | **Focus or launch**: focus an app's window, or start it if it isn't running | `focus-or-launch --process <name> [--workspace <name>] <launch command>` | - |
 | Smaller fixes: windows uncloaked when the WM exits, IPC socket no longer inherited by launched apps, `GLAZEWM_IPC_PORT`, Zebar opt-in in the installer | - | [#1480](https://github.com/glzr-io/glazewm/pull/1480) |
 
@@ -628,6 +628,16 @@ window_behavior:
 On Windows, zoomed and fullscreen windows are shown like maximized windows: without a border and with square corners, whatever `window_effects` sets.
 
 `resize --width` and `resize --height` on a floating window pick the side that moves, per axis, from where the window is in its workspace (inside the outer gaps): against the left edge (or past it), it changes on the right; against the right edge, on the left; otherwise on both sides, around its center. The same goes for the top and bottom. Growing around the center stops at the workspace's edges and continues on the other side. Tiling windows are unchanged: they already share the change with their neighbours on both sides. Floating scratchpads resize like `resize-scratchpad` instead, so they stay docked (see Scratchpads).
+
+`resize-toward --direction <left|right|up|down> [--step <length>]` resizes the focused window by moving its free edge that way, by `--step` (default `2%`):
+
+| Where the window is | `left` | `right` | `up` | `down` |
+|---|---|---|---|---|
+| against the left (horizontally) or top (vertically) | shrinks | grows | shrinks | grows |
+| against the right or bottom | grows | shrinks | grows | shrinks |
+| in the middle | shrinks | grows | grows | shrinks |
+
+So the edge you see moving always goes the way the key points: a window on the right of the screen grows when you press left. In the middle, both edges move (around its center): the right (or top) edge follows the key and the other one mirrors it. Where a window is comes from its neighbours when tiled (the first one in its row is against the left, the last one against the right), from the edge it's docked to or configured at for a scratchpad (centered or freely placed ones are in the middle), and from the workspace edges it touches for other floating windows. A tiling window without neighbours along that axis isn't resized. Bind it to arrow keys, e.g. `resize-toward --direction left` on `alt+control+h`.
 
 To have a workspace's only window fill the screen, while two or more windows tile as usual, set each side of `gaps.single_window_outer_gap` (`top`, `right`, `bottom`, `left`) to `"0px"`.
 

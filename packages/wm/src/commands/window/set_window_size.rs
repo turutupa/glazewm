@@ -2,6 +2,7 @@ use anyhow::Context;
 use wm_common::WindowState;
 use wm_platform::{LengthValue, Rect};
 
+use super::{axis_position, AxisPosition};
 use crate::{
   commands::container::resize_tiling_container,
   models::{NonTilingWindow, TilingWindow, WindowContainer},
@@ -166,10 +167,6 @@ fn set_floating_window_size(
   Ok(())
 }
 
-/// Differences this small (in pixels) between a window's edge and the
-/// workspace's edge still count as the window being against that edge.
-const EDGE_TOLERANCE_PX: i32 = 2;
-
 /// Gets where a floating window starts along an axis once its length
 /// there changes to `new_length`.
 ///
@@ -187,13 +184,10 @@ fn anchored_start(
   area_start: i32,
   area_end: i32,
 ) -> i32 {
-  let at_start = start <= area_start + EDGE_TOLERANCE_PX;
-  let at_end = end >= area_end - EDGE_TOLERANCE_PX;
-
-  match (at_start, at_end) {
-    (true, false) => start,
-    (false, true) => end - new_length,
-    _ => {
+  match axis_position(start, end, area_start, area_end) {
+    AxisPosition::Start => start,
+    AxisPosition::End => end - new_length,
+    AxisPosition::Middle => {
       let center = start + (end - start) / 2;
       let new_start = center - new_length / 2;
       let new_end = new_start + new_length;
