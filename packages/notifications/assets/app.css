@@ -146,6 +146,7 @@ body[data-layout="accordion"] #expand,body[data-layout="columns"] #expand{displa
 /* Single items inside an open conversation: hover tint plus their own
    Open and Dismiss buttons. */
 .acc .it.one{position:relative;border-radius:8px;margin:0 4px;transition:background .12s}
+.acc.sel .it.one{cursor:pointer}
 .acc.sel .it.one:hover{background:color-mix(in srgb,var(--tx) 5%,transparent)}
 .iacts{position:absolute;top:6px;right:6px;display:flex;gap:2px;opacity:0;transition:opacity .12s;background:var(--surf);border-radius:8px;padding:2px;box-shadow:0 2px 8px rgba(0,0,0,.25)}
 .acc.sel .it.one:hover .iacts{opacity:1}
