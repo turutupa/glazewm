@@ -45,13 +45,14 @@ Everything below is off by default or only runs when you use its command, so an 
 |---|---|---|
 | **Accordion layout**: windows stacked on top of each other, with the ones behind peeking out | `set-tiling-layout accordion\|tiles\|horizontal\|vertical`, `toggle-tiling-layout`, `gaps.accordion_padding`, `tiling_layout` per workspace | [#1480](https://github.com/glzr-io/glazewm/pull/1480) |
 | **Window animations**: moves, fullscreen, accordion focus, workspace switches, focus fade and glow | `animations` section, each one opt-in | [#1480](https://github.com/glzr-io/glazewm/pull/1480) |
-| **Scratchpads**: hide windows and bring them back with a key, named ones that launch their app, docked to an edge or centered | `scratchpads`, `send-to-scratchpad`, `toggle-scratchpad`, `cycle-scratchpad`, `reorder-scratchpad`, `reset-scratchpad`, `resize-scratchpad --grow\|--shrink` | [#1481](https://github.com/glzr-io/glazewm/pull/1481) |
+| **Scratchpads**: hide windows and bring them back with a key, named ones that launch their app, docked to an edge or centered | `scratchpads`, `send-to-scratchpad`, `toggle-scratchpad`, `cycle-scratchpad`, `reorder-scratchpad`, `reset-scratchpad`, `resize-scratchpad --grow\|--shrink [--width\|--height]` | [#1481](https://github.com/glzr-io/glazewm/pull/1481) |
 | **Sticky windows**: floating windows that follow you across workspaces | `toggle-sticky`, `set-sticky`, `unset-sticky` | [#1481](https://github.com/glzr-io/glazewm/pull/1481) |
 | **Scratchpad animations**: slide in when shown, panels slide in and out like drawers, grow and shrink smoothly | `animations.scratchpad`, `animations.scratchpad_slide`, `animations.scratchpad_resize` | - |
 | **Grab and move**: hold a modifier and drag a window from anywhere; right-drag resizes | `general.grab_and_move` | based on [#1407](https://github.com/glzr-io/glazewm/pull/1407) by @KhangHLe |
 | **Drag preview**: the other windows make room live while you drag a tiling window, like browser tabs | `general.drag_preview` | - |
 | **Monitor restore**: workspaces go back to their monitor when it's reconnected | automatic | based on [#1284](https://github.com/glzr-io/glazewm/pull/1284) by @durdn |
 | **Cursor jump per focus change**: e.g. follow window focus but not workspace switches; remember the cursor's place in each window | `general.cursor_jump.on_window_focus`, `on_workspace_focus`, `on_monitor_focus`, `remember_position`, `wm-set-cursor-jump`, `wm-set-focus-follows-cursor` | - |
+| **Edge-aware floating resize**: `resize` keeps a floating window against the workspace edge it touches and changes it on the far side; one away from the edges changes on both sides, around its center | `resize --width\|--height` | - |
 | **Focus or launch**: focus an app's window, or start it if it isn't running | `focus-or-launch --process <name> [--workspace <name>] <launch command>` | - |
 | Smaller fixes: windows uncloaked when the WM exits, IPC socket no longer inherited by launched apps, `GLAZEWM_IPC_PORT`, Zebar opt-in in the installer | - | [#1480](https://github.com/glzr-io/glazewm/pull/1480) |
 
@@ -448,6 +449,8 @@ Window rules don't run for scratchpad windows, so a rule that moves every termin
 - docked to, or configured at, the left or right edge: only the width changes, and it stays against its edge;
 - docked to, or configured at, the top or bottom edge: only the height changes, and it stays against its edge.
 
+Add `--width` or `--height` to change only that axis, e.g. `resize-scratchpad --shrink --width` makes a centered reading window narrower while keeping its height and its center. Along an axis its position doesn't resize (e.g. `--height` on a left or right dock), nothing changes. Only the axis you resized is remembered, so the other one keeps its configured or default size.
+
 It never gets larger than the workspace minus its `margin`, nor smaller than 10% of the workspace or 100 px (scaled with the DPI when `scale_with_dpi` is on), whichever is larger. It resizes from its real size: if the app won't get any smaller (e.g. a terminal with a minimum width), shrinking it again puts it back against its edge at the size the app keeps instead of shrinking further. Resizing doesn't undock it. A panel resizes like its dock, by its free edge only (e.g. the right edge of a left panel), and shares one size with the dock at that edge, so stepping back keeps the new width. At an edge (or its configured position), the new size belongs to that position: it's used whenever the scratchpad is there again, after hiding it, on other monitors (as a share of the workspace) and when you dock it back there after trying another edge; other edges keep their own size (configured or default). A freely placed scratchpad keeps the new size as part of its placement. Like other remembered placements, the sizes are forgotten by `reset-scratchpad` and `wm-reload-config`, and with `remember_placement: false` they only last until the scratchpad is hidden.
 
 **Workspace switches.** By default, a shown scratchpad stays on its workspace when you switch away, like any floating window, and is hidden along with it. With `on_workspace_switch: 'follow'`, it moves along to the workspace its monitor switches to and keeps its placement. Switching workspace moves focus away from it, so a scratchpad that also has `hide_on_focus_loss` is hidden instead.
@@ -623,6 +626,8 @@ window_behavior:
 ```
 
 On Windows, zoomed and fullscreen windows are shown like maximized windows: without a border and with square corners, whatever `window_effects` sets.
+
+`resize --width` and `resize --height` on a floating window pick the side that moves, per axis, from where the window is in its workspace (inside the outer gaps): against the left edge (or past it), it changes on the right; against the right edge, on the left; otherwise on both sides, around its center. The same goes for the top and bottom. Growing around the center stops at the workspace's edges and continues on the other side. Tiling windows are unchanged: they already share the change with their neighbours on both sides.
 
 To have a workspace's only window fill the screen, while two or more windows tile as usual, set each side of `gaps.single_window_outer_gap` (`top`, `right`, `bottom`, `left`) to `"0px"`.
 

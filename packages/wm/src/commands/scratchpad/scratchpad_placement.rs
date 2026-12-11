@@ -8,8 +8,9 @@ use crate::{
   scratchpads::{
     dock_action, inner_area, panel_rect, resize_anchor,
     resized_scratchpad_rect, scratchpad_rect, Dock, DockAction,
-    PlacementKey, RelativePlacement, ResizeAnchor, ResizedSize,
-    ScratchpadEntry, ScratchpadFrame, Scratchpads, SizeChange,
+    PlacementKey, RelativePlacement, ResizeAnchor, ResizeAxis,
+    ResizedSize, ScratchpadEntry, ScratchpadFrame, Scratchpads,
+    SizeChange,
   },
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
@@ -393,10 +394,14 @@ fn is_refused_shrink(
 /// really is (see `is_refused_shrink`). Otherwise, and without it, the
 /// window is taken to be where it was placed.
 ///
+/// `axis` limits the resize to the width or the height (see
+/// `ResizeAxis`).
+///
 /// Does nothing (but log) if the window isn't a floating scratchpad.
 pub fn resize_scratchpad(
   window: &WindowContainer,
   change: SizeChange,
+  axis: ResizeAxis,
   step: &LengthValue,
   actual_frame: Option<&Rect>,
   state: &mut WmState,
@@ -450,6 +455,7 @@ pub fn resize_scratchpad(
     &frame,
     anchor,
     change,
+    axis,
     step,
     &margin,
     &area,
@@ -468,7 +474,9 @@ pub fn resize_scratchpad(
     return Ok(());
   }
 
-  info!("Resizing scratchpad ({change:?} at {anchor:?}): {window}");
+  info!(
+    "Resizing scratchpad ({change:?} {axis:?} at {anchor:?}): {window}"
+  );
   queue_resize_animation(window, state, config);
 
   // At a position, the size goes with that position, so that it stays
@@ -478,7 +486,9 @@ pub fn resize_scratchpad(
   if let Some(position) = anchor.position() {
     let inner = inner_area(&margin, &area, scale_factor);
 
-    if let Some(size) = ResizedSize::from_rect(&resized, &inner, anchor) {
+    if let Some(size) = ResizedSize::from_rect(&resized, &inner, anchor)
+      .map(|size| size.along(axis))
+    {
       state.scratchpads.remember_size(key, position, size);
     }
 
@@ -748,8 +758,8 @@ mod tests {
   use crate::{
     models::{Monitor, NonTilingWindow, WindowContainer, Workspace},
     scratchpads::{
-      Dock, PlacementKey, RelativePlacement, ResizeAnchor, ResizedSize,
-      ScratchpadEntry, SizeChange,
+      Dock, PlacementKey, RelativePlacement, ResizeAnchor, ResizeAxis,
+      ResizedSize, ScratchpadEntry, SizeChange,
     },
     traits::{CommonGetters, WindowGetters},
     user_config::UserConfig,
@@ -814,9 +824,21 @@ mod tests {
 
     /// Resizes the window by 5%, with the given real frame.
     fn resize(&mut self, change: SizeChange, actual_frame: Option<&Rect>) {
+      self.resize_along(change, ResizeAxis::Both, actual_frame);
+    }
+
+    /// Resizes the window by 5% along the given axes, with the given
+    /// real frame.
+    fn resize_along(
+      &mut self,
+      change: SizeChange,
+      axis: ResizeAxis,
+      actual_frame: Option<&Rect>,
+    ) {
       resize_scratchpad(
         &self.window,
         change,
+        axis,
         &"5%".parse::<LengthValue>().expect("valid length"),
         actual_frame,
         &mut self.state,
@@ -993,6 +1015,52 @@ mod tests {
       .scratchpads
       .resized_size(&setup.key, ScratchpadPosition::Center)
       .is_some());
+  }
+
+  #[test]
+  fn width_only_resize_keeps_height_and_center() {
+    let mut setup = Setup::new(Some("notes"));
+    let rect = Rect::from_xy(400, 300, 600, 400);
+    setup.place(rect.clone());
+
+    setup.resize_along(SizeChange::Shrink, ResizeAxis::Width, None);
+
+    let shrunk = setup.window.floating_placement();
+    assert_eq!(shrunk.width(), 600 - setup.width_step());
+    assert_eq!(shrunk.height(), 400);
+    assert_eq!(shrunk.center_point().x, setup.area.center_point().x);
+
+    // Only the width is remembered, so the height keeps following the
+    // config.
+    assert_eq!(
+      setup
+        .state
+        .scratchpads
+        .resized_size(&setup.key, ScratchpadPosition::Center),
+      Some(
+        setup
+          .expected_size(&shrunk, ScratchpadPosition::Center)
+          .along(ResizeAxis::Width)
+      )
+    );
+  }
+
+  #[test]
+  fn height_only_resize_leaves_a_side_sidebar_alone() {
+    let mut setup = Setup::new(Some("term"));
+    let sidebar = setup.right_sidebar(400);
+    setup.place(sidebar.clone());
+
+    setup.resize_along(SizeChange::Grow, ResizeAxis::Height, None);
+
+    assert_eq!(setup.window.floating_placement(), sidebar);
+    assert_eq!(
+      setup
+        .state
+        .scratchpads
+        .resized_size(&setup.key, ScratchpadPosition::Right),
+      None
+    );
   }
 
   #[test]

@@ -187,6 +187,18 @@ impl ResizedSize {
     }
   }
 
+  /// Keeps only the axes that `axis` resizes, so that a width-only or
+  /// height-only resize doesn't pin the other axis's size.
+  #[must_use]
+  pub fn along(self, axis: ResizeAxis) -> Self {
+    let (keeps_width, keeps_height) = axis.limit((true, true));
+
+    Self {
+      width: self.width.filter(|_| keeps_width),
+      height: self.height.filter(|_| keeps_height),
+    }
+  }
+
   /// Gets the width in pixels within an area of the given width, if the
   /// width was resized.
   #[must_use]
@@ -296,6 +308,44 @@ impl From<&InvokeResizeScratchpadCommand> for SizeChange {
   }
 }
 
+/// Which axes `resize-scratchpad` is limited to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResizeAxis {
+  /// Every axis the scratchpad's anchor allows (see
+  /// `ResizeAnchor::axes`).
+  Both,
+
+  /// Only the width.
+  Width,
+
+  /// Only the height.
+  Height,
+}
+
+impl ResizeAxis {
+  /// Gets which of the given `(width, height)` axes this keeps.
+  #[must_use]
+  pub fn limit(self, (width, height): (bool, bool)) -> (bool, bool) {
+    match self {
+      Self::Both => (width, height),
+      Self::Width => (width, false),
+      Self::Height => (false, height),
+    }
+  }
+}
+
+impl From<&InvokeResizeScratchpadCommand> for ResizeAxis {
+  fn from(command: &InvokeResizeScratchpadCommand) -> Self {
+    if command.width {
+      Self::Width
+    } else if command.height {
+      Self::Height
+    } else {
+      Self::Both
+    }
+  }
+}
+
 /// Smallest size of a scratchpad resized with `resize-scratchpad`, as a
 /// fraction of the workspace's size along each axis.
 pub const MIN_RESIZED_FRACTION: f32 = 0.1;
@@ -358,9 +408,9 @@ impl ScratchpadFrame {
 ///
 /// `area` is the workspace (inside its outer gaps), and `margin` the
 /// scratchpad's margin. Along each axis that changes (see
-/// `ResizeAnchor::axes`), the size changes by `step` (a percentage of
-/// the workspace's size along that axis, or pixels, at least 1 pixel)
-/// and is clamped:
+/// `ResizeAnchor::axes`, limited by `axis`), the size changes by `step`
+/// (a percentage of the workspace's size along that axis, or pixels, at
+/// least 1 pixel) and is clamped:
 ///
 /// - never larger than the workspace minus the margins;
 /// - never smaller than `MIN_RESIZED_FRACTION` of the workspace, nor than
@@ -379,17 +429,19 @@ impl ScratchpadFrame {
 /// `panel_rect`. A free one keeps its real center, moved only as far as
 /// needed to stay inside the margins.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn resized_scratchpad_rect(
   frame: &ScratchpadFrame,
   anchor: ResizeAnchor,
   change: SizeChange,
+  axis: ResizeAxis,
   step: &LengthValue,
   margin: &LengthValue,
   area: &Rect,
   scale_factor: Option<f32>,
 ) -> Rect {
   let inner = inner_area(margin, area, scale_factor);
-  let (resizes_width, resizes_height) = anchor.axes();
+  let (resizes_width, resizes_height) = axis.limit(anchor.axes());
 
   let resize_axis = |placed: i32, actual: i32, total: i32, max: i32| {
     let step = step.to_px(total, scale_factor).max(1);
@@ -1260,9 +1312,9 @@ mod tests {
   use super::{
     dock_action, dock_position, inner_area, panel_rect, resize_anchor,
     resized_scratchpad_rect, scratchpad_rect, Dock, DockAction,
-    PlacementKey, RelativePlacement, ResizeAnchor, ResizedSize,
-    ScratchpadEntry, ScratchpadFrame, Scratchpads, SizeChange, StashStep,
-    LAUNCH_TIMEOUT,
+    PlacementKey, RelativePlacement, ResizeAnchor, ResizeAxis,
+    ResizedSize, ScratchpadEntry, ScratchpadFrame, Scratchpads,
+    SizeChange, StashStep, LAUNCH_TIMEOUT,
   };
   use crate::models::NonTilingWindow;
 
@@ -2000,6 +2052,7 @@ mod tests {
       &ScratchpadFrame::at(current.clone()),
       anchor,
       change,
+      ResizeAxis::Both,
       &length("5%"),
       &length("0px"),
       &AREA,
@@ -2123,6 +2176,7 @@ mod tests {
       &ScratchpadFrame::at(current),
       ResizeAnchor::At(Right),
       SizeChange::Grow,
+      ResizeAxis::Both,
       &length("5%"),
       &margin,
       &AREA,
@@ -2145,6 +2199,7 @@ mod tests {
       &ScratchpadFrame::at(Rect::from_xy(30, 30, 940, 740)),
       center,
       SizeChange::Grow,
+      ResizeAxis::Both,
       &length("5%"),
       &length("20px"),
       &AREA,
@@ -2188,6 +2243,7 @@ mod tests {
       &ScratchpadFrame::at(Rect::from_xy(0, 0, 320, 2000)),
       ResizeAnchor::At(ScratchpadPosition::Left),
       SizeChange::Shrink,
+      ResizeAxis::Both,
       &length("5%"),
       &length("0px"),
       &area,
@@ -2207,6 +2263,7 @@ mod tests {
       &ScratchpadFrame::at(current),
       center,
       SizeChange::Grow,
+      ResizeAxis::Both,
       &length("40px"),
       &length("0px"),
       &AREA,
@@ -2220,6 +2277,7 @@ mod tests {
       &ScratchpadFrame::at(Rect::from_xy(0, 0, 230, 800)),
       left,
       SizeChange::Shrink,
+      ResizeAxis::Both,
       &length("50px"),
       &length("0px"),
       &AREA,
@@ -2234,6 +2292,7 @@ mod tests {
       &ScratchpadFrame::at(default_rect(ScratchpadPosition::Center)),
       ResizeAnchor::Free,
       SizeChange::Grow,
+      ResizeAxis::Both,
       &length("10%"),
       &length("0px"),
       &AREA,
@@ -2422,6 +2481,7 @@ mod tests {
       &refused_right_sidebar(),
       right,
       SizeChange::Shrink,
+      ResizeAxis::Both,
       &length("5%"),
       &length("0px"),
       &AREA,
@@ -2439,6 +2499,7 @@ mod tests {
       &refused_right_sidebar(),
       ResizeAnchor::At(ScratchpadPosition::Right),
       SizeChange::Grow,
+      ResizeAxis::Both,
       &length("5%"),
       &length("0px"),
       &AREA,
@@ -2459,6 +2520,7 @@ mod tests {
       &frame,
       ResizeAnchor::At(ScratchpadPosition::Right),
       SizeChange::Shrink,
+      ResizeAxis::Both,
       &length("5%"),
       &length("0px"),
       &AREA,
@@ -2480,6 +2542,7 @@ mod tests {
       &frame,
       ResizeAnchor::Free,
       SizeChange::Grow,
+      ResizeAxis::Both,
       &length("5%"),
       &length("0px"),
       &AREA,
@@ -2495,6 +2558,7 @@ mod tests {
       &ScratchpadFrame::at(Rect::from_xy(0, 0, 400, 300)),
       ResizeAnchor::Free,
       SizeChange::Grow,
+      ResizeAxis::Both,
       &length("5%"),
       &length("20px"),
       &AREA,
@@ -2647,6 +2711,7 @@ mod tests {
         &ScratchpadFrame::at(placed),
         ResizeAnchor::Panel(edge),
         change,
+        ResizeAxis::Both,
         &length("5%"),
         &length("0px"),
         &AREA,

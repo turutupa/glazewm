@@ -903,6 +903,7 @@ impl WindowManager {
           resize_scratchpad(
             &window,
             args.into(),
+            args.into(),
             &args.step_or_default(),
             actual_frame.as_ref(),
             state,

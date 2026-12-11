@@ -140,14 +140,114 @@ fn set_floating_window_size(
     MIN_FLOATING_HEIGHT,
   );
 
-  window.set_floating_placement(Rect::from_xy(
-    window.floating_placement().x(),
-    window.floating_placement().y(),
-    new_width,
-    new_height,
-  ));
+  let placement = window.floating_placement();
+  let area = window.workspace().context("No workspace.")?.to_rect()?;
 
+  let x = anchored_start(
+    placement.left,
+    placement.right,
+    new_width,
+    area.left,
+    area.right,
+  );
+
+  let y = anchored_start(
+    placement.top,
+    placement.bottom,
+    new_height,
+    area.top,
+    area.bottom,
+  );
+
+  window
+    .set_floating_placement(Rect::from_xy(x, y, new_width, new_height));
   state.pending_sync.queue_container_to_redraw(window.clone());
 
   Ok(())
+}
+
+/// Differences this small (in pixels) between a window's edge and the
+/// workspace's edge still count as the window being against that edge.
+const EDGE_TOLERANCE_PX: i32 = 2;
+
+/// Gets where a floating window starts along an axis once its length
+/// there changes to `new_length`.
+///
+/// `start..end` is where the window is now, and `area_start..area_end`
+/// the workspace (inside its outer gaps). A window against one edge of
+/// the workspace (or past it) stays against that edge, so it changes on
+/// the opposite side; otherwise it changes on both sides around its
+/// center. Growing around the center never pushes it past an edge of
+/// the workspace that it was inside of: it grows on the other side
+/// instead.
+fn anchored_start(
+  start: i32,
+  end: i32,
+  new_length: i32,
+  area_start: i32,
+  area_end: i32,
+) -> i32 {
+  let at_start = start <= area_start + EDGE_TOLERANCE_PX;
+  let at_end = end >= area_end - EDGE_TOLERANCE_PX;
+
+  match (at_start, at_end) {
+    (true, false) => start,
+    (false, true) => end - new_length,
+    _ => {
+      let center = start + (end - start) / 2;
+      let new_start = center - new_length / 2;
+      let new_end = new_start + new_length;
+
+      if new_length > area_end - area_start {
+        new_start
+      } else if new_start < area_start && start >= area_start {
+        area_start
+      } else if new_end > area_end && end <= area_end {
+        area_end - new_length
+      } else {
+        new_start
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::anchored_start;
+
+  // Workspace spans 0..1000 along the axis in all tests.
+
+  #[test]
+  fn window_against_start_edge_changes_on_far_side() {
+    assert_eq!(anchored_start(0, 400, 300, 0, 1000), 0);
+    assert_eq!(anchored_start(1, 400, 500, 0, 1000), 1);
+  }
+
+  #[test]
+  fn window_against_end_edge_changes_on_near_side() {
+    assert_eq!(anchored_start(600, 1000, 300, 0, 1000), 700);
+    assert_eq!(anchored_start(600, 999, 500, 0, 1000), 499);
+  }
+
+  #[test]
+  fn window_in_the_middle_changes_around_its_center() {
+    assert_eq!(anchored_start(300, 700, 200, 0, 1000), 400);
+    assert_eq!(anchored_start(300, 700, 600, 0, 1000), 200);
+  }
+
+  #[test]
+  fn growing_around_center_stops_at_workspace_edges() {
+    assert_eq!(anchored_start(50, 450, 600, 0, 1000), 0);
+    assert_eq!(anchored_start(550, 950, 600, 0, 1000), 400);
+  }
+
+  #[test]
+  fn window_spanning_workspace_changes_around_its_center() {
+    assert_eq!(anchored_start(0, 1000, 800, 0, 1000), 100);
+  }
+
+  #[test]
+  fn window_larger_than_workspace_keeps_its_center() {
+    assert_eq!(anchored_start(100, 500, 1200, 0, 1000), -300);
+  }
 }

@@ -275,6 +275,7 @@ pub enum InvokeCommand {
   /// freely placed one changes both width and height around its center;
   /// one at the left or right edge changes only its width, and one at
   /// the top or bottom edge only its height, staying against its edge.
+  /// `--width` or `--height` limits it to that axis.
   ResizeScratchpad(InvokeResizeScratchpadCommand),
   /// Makes the window sticky: it stays on screen when its monitor
   /// switches to another workspace. Tiling windows are made floating.
@@ -625,7 +626,9 @@ pub struct InvokeScratchpadStep {
 }
 
 /// Arguments of `resize-scratchpad`: exactly one of `--grow` and
-/// `--shrink`, and optionally the `--step` to resize by.
+/// `--shrink`, optionally one of `--width` and `--height`, and
+/// optionally the `--step` to resize by.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Args, Clone, Debug, PartialEq, Serialize)]
 pub struct InvokeResizeScratchpadCommand {
   /// Makes the scratchpad larger.
@@ -639,6 +642,16 @@ pub struct InvokeResizeScratchpadCommand {
   /// Makes the scratchpad smaller.
   #[clap(long, required_unless_present = "grow")]
   pub shrink: bool,
+
+  /// Changes only the width. A scratchpad at the top or bottom edge
+  /// then doesn't change.
+  #[clap(long, conflicts_with = "height")]
+  pub width: bool,
+
+  /// Changes only the height. A scratchpad at the left or right edge
+  /// then doesn't change.
+  #[clap(long)]
+  pub height: bool,
 
   /// How much to resize by along each axis that changes, as a percentage
   /// of the workspace's size along that axis or a pixel amount (e.g.
@@ -801,12 +814,31 @@ mod tests {
         other => panic!("expected resize-scratchpad, got {other:?}"),
       }
     }
+
+    for (command, width, height) in [
+      ("resize-scratchpad --grow", false, false),
+      ("resize-scratchpad --grow --width", true, false),
+      ("resize-scratchpad --height --shrink", false, true),
+    ] {
+      match parse(command) {
+        InvokeCommand::ResizeScratchpad(args) => {
+          assert_eq!(
+            (args.width, args.height),
+            (width, height),
+            "{command}"
+          );
+        }
+        other => panic!("expected resize-scratchpad, got {other:?}"),
+      }
+    }
   }
 
   #[test]
   fn resize_scratchpad_needs_exactly_one_change_and_valid_step() {
     for command in [
       "resize-scratchpad",
+      "resize-scratchpad --width",
+      "resize-scratchpad --grow --width --height",
       "resize-scratchpad --step 5%",
       "resize-scratchpad --grow --shrink",
       "resize-scratchpad --grow --step",
