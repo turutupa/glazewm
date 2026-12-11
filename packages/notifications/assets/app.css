@@ -132,6 +132,7 @@ body[data-layout="accordion"] #expand,body[data-layout="columns"] #expand{displa
 .acc .ah .nm{font-weight:600}
 .acc .it{padding:6px 10px 8px 52px;font-size:14px;white-space:pre-wrap;word-break:break-word}
 .acc .it .tm{display:block;font-size:12px}
+.acc .it .who{font-weight:600;color:var(--tx);font-size:13.5px}
 .acc.reveal>:not(.ah){animation:reveal .26s ease-out both}
 @keyframes reveal{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
 @media (prefers-reduced-motion:reduce){.acc.reveal>*{animation:none}}

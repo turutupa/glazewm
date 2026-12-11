@@ -292,9 +292,25 @@
   function itemList(g, shownTitle) {
     var items = g.items.slice().reverse();
     return items.map(function (it) {
-      return '<div class="it">' + (items.length > 1 ? '<span class="tm">' + esc(when(it.time_ms)) + "</span>" : "") +
-        rich(itemText(g, it, shownTitle)) + "</div>";
+      var text = itemText(g, it, shownTitle), m = senderOf(g, it, text);
+      var head = m.who
+        ? '<span class="tm"><b class="who">' + esc(m.who) + "</b>" + (items.length > 1 ? " · " + esc(when(it.time_ms)) : "") + "</span>"
+        : (items.length > 1 ? '<span class="tm">' + esc(when(it.time_ms)) + "</span>" : "");
+      return '<div class="it">' + head + rich(m.text) + "</div>";
     }).join("");
+  }
+
+  /**
+   * Splits the sender off a Slack message. Channels and group chats put
+   * it in front of the text ("Name: text"); a direct message comes from
+   * the person the conversation is with. Returns `{ who, text }`, with no
+   * `who` when the sender isn't known or the group has a single person.
+   */
+  function senderOf(g, it, text) {
+    if (g.source !== "slack") { return { who: "", text: text }; }
+    var m = /^([^:\n]{1,60}):[ \t]+/.exec(text);
+    if (m && /\S/.test(text.slice(m[0].length))) { return { who: m[1].trim(), text: text.slice(m[0].length) }; }
+    return { who: "", text: text };
   }
 
   function renderAccordion(entries, idx) {
