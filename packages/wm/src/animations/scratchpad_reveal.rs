@@ -95,30 +95,6 @@ pub fn drawer_hidden_frame(shown: &Rect, side: SlideSide) -> Rect {
   )
 }
 
-/// Gets where a hidden drawer still at its old size (`width` x
-/// `height`) waits for its slide to start: against the outer edge of its
-/// start frame `from`, on the side facing away from the monitor.
-///
-/// It's resized to the size of `from` only once it's uncloaked, since
-/// some apps (e.g. Chromium-based ones) miss a size change made while
-/// they're cloaked and keep hit testing at their old size. Parked here,
-/// neither size of it reaches further onto the monitor than `from`.
-#[must_use]
-pub fn drawer_parking_frame(
-  from: &Rect,
-  width: i32,
-  height: i32,
-  side: SlideSide,
-) -> Rect {
-  let (x, y) = match side {
-    SlideSide::Left => (from.x() + from.width() - width, from.y()),
-    SlideSide::Right | SlideSide::Bottom => (from.x(), from.y()),
-    SlideSide::Top => (from.x(), from.y() + from.height() - height),
-  };
-
-  Rect::from_xy(x, y, width, height)
-}
-
 /// Gets where a drawer sliding in to `target` starts.
 ///
 /// A drawer still sliding out (or slid out and left there) is at
@@ -173,34 +149,9 @@ mod tests {
   use wm_platform::Rect;
 
   use super::{
-    drawer_hidden_frame, drawer_parking_frame, drawer_side, drawer_start,
-    ScratchpadReveal,
+    drawer_hidden_frame, drawer_side, drawer_start, ScratchpadReveal,
   };
   use crate::animations::SlideSide;
-
-  #[test]
-  fn parked_drawer_reaches_no_further_onto_its_monitor_than_its_start() {
-    // A left panel's start frame, just off a monitor starting at x = 0.
-    let from = Rect::from_xy(-1842, 0, 1842, 2412);
-
-    // Wider than the panel: its right edge stays where the panel's is.
-    let parked = drawer_parking_frame(&from, 1879, 2322, SlideSide::Left);
-    assert_eq!(parked, Rect::from_xy(-1879, 0, 1879, 2322));
-
-    let right = Rect::from_xy(3840, 0, 900, 2400);
-    let parked =
-      drawer_parking_frame(&right, 1200, 2000, SlideSide::Right);
-    assert_eq!(parked.x(), 3840);
-
-    let top = Rect::from_xy(0, -600, 3840, 600);
-    let parked = drawer_parking_frame(&top, 3000, 900, SlideSide::Top);
-    assert_eq!(parked.y() + parked.height(), 0);
-
-    let bottom = Rect::from_xy(0, 2400, 3840, 600);
-    let parked =
-      drawer_parking_frame(&bottom, 3000, 900, SlideSide::Bottom);
-    assert_eq!(parked.y(), 2400);
-  }
 
   #[test]
   fn slides_in_from_the_edge_of_the_position() {
