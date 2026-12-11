@@ -143,6 +143,16 @@ body[data-layout="accordion"] #expand,body[data-layout="columns"] #expand{displa
 .who{font-weight:650;font-size:14px;color:hsl(var(--h,40) 60% var(--name-l))}
 .mt{font-size:12px;color:var(--mu)}
 .mb{line-height:1.5}
+/* Single items inside an open conversation: hover tint plus their own
+   Open and Dismiss buttons. */
+.acc .it.one{position:relative;border-radius:8px;margin:0 4px;transition:background .12s}
+.acc.sel .it.one:hover{background:color-mix(in srgb,var(--tx) 5%,transparent)}
+.iacts{position:absolute;top:6px;right:6px;display:flex;gap:2px;opacity:0;transition:opacity .12s;background:var(--surf);border-radius:8px;padding:2px;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+.acc.sel .it.one:hover .iacts{opacity:1}
+.acc:not(.sel) .iacts{display:none}
+.ib{background:none;border:0;border-radius:6px;width:26px;height:26px;display:grid;place-items:center;cursor:pointer;color:var(--mu)}
+.ib:hover{background:color-mix(in srgb,var(--tx) 10%,transparent);color:var(--tx)}
+.ib svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 .men{color:var(--ac);background:var(--acbg);border-radius:4px;padding:0 3px}
 .lnk{color:var(--ac);text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--ac) 40%,transparent);text-underline-offset:2px;word-break:break-all}
 .acc.reveal>:not(.ah){animation:reveal .26s ease-out both}

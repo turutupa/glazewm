@@ -291,11 +291,18 @@
    *  item, since the row already shows it. */
   function itemList(g, shownTitle) {
     var items = g.items.slice().reverse(), prev = null;
+    // With several items, each gets its own Open and Dismiss on hover.
+    var acts = function (it) {
+      return items.length < 2 ? "" : '<span class="iacts"><button class="ib" data-iopen="' + it.id + '" title="Open this one">' +
+        '<svg viewBox="0 0 16 16"><path d="M6 3H3v10h10v-3M9 3h4v4M13 3L7 9"/></svg></button>' +
+        '<button class="ib" data-dismiss="' + it.id + '" title="Dismiss this one"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></span>';
+    };
     return items.map(function (it) {
       var text = itemText(g, it, shownTitle), m = senderOf(g, it, text);
+      var cls = "it" + (items.length > 1 ? " one" : "");
       if (!m.who) {
         prev = null;
-        return '<div class="it">' + (items.length > 1 ? '<span class="tm">' + esc(when(it.time_ms)) + "</span>" : "") + richer(m.text) + "</div>";
+        return '<div class="' + cls + '">' + acts(it) + (items.length > 1 ? '<span class="tm">' + esc(when(it.time_ms)) + "</span>" : "") + richer(m.text) + "</div>";
       }
       // Messages in a row from one person share one header, like a chat.
       var same = prev === m.who;
@@ -303,7 +310,7 @@
       var head = same ? "" : '<div class="mh">' + avatar(m.who).replace('class="av', 'class="av xs') +
         '<b class="who" style="--h:' + (hash(m.who) % 360) + '">' + esc(m.who) + "</b>" +
         '<span class="mt">' + esc(when(it.time_ms)) + "</span></div>";
-      return '<div class="it chat' + (same ? " cont" : "") + '">' + head + '<div class="mb">' + richer(m.text) + "</div></div>";
+      return '<div class="' + cls + " chat" + (same ? " cont" : "") + '">' + acts(it) + head + '<div class="mb">' + richer(m.text) + "</div></div>";
     }).join("");
   }
 
@@ -634,7 +641,9 @@
   main.addEventListener("click", function (ev) {
     var t = ev.target;
     var dismiss = t.closest("[data-dismiss]");
-    if (dismiss) { dismissIds([Number(dismiss.getAttribute("data-dismiss"))], dismiss.closest(".msg,.card,.ci")); return; }
+    if (dismiss) { dismissIds([Number(dismiss.getAttribute("data-dismiss"))], dismiss.closest(".msg,.card,.ci,.it")); return; }
+    var iopen = t.closest("[data-iopen]");
+    if (iopen) { var id = Number(iopen.getAttribute("data-iopen")); post({ type: "open", id: id, clear: [id] }); return; }
     var clr = t.closest("[data-clear]");
     if (clr) { clearSection(clr.getAttribute("data-clear")); return; }
     var pin = t.closest("[data-pin]");
