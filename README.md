@@ -456,8 +456,9 @@ It never gets larger than the workspace minus its `margin`, nor smaller than 10%
 
 - it's closed;
 - it's made tiling (e.g. with `toggle-tiling`);
-- it's maximized, made fullscreen (e.g. with `toggle-fullscreen`), or the app goes fullscreen itself (e.g. a browser via F11);
 - you move it to another workspace (e.g. with `move --workspace 2`).
+
+A scratchpad that's maximized or made fullscreen (e.g. with `toggle-fullscreen`, or a browser via F11) stays a scratchpad: `toggle-scratchpad` still hides it, and it goes back to floating when it's restored.
 
 Moves the WM does itself (showing the scratchpad on the focused workspace, or following a workspace switch) don't count. A named scratchpad that's removed from the config is shown and becomes a normal window on `wm-reload-config`.
 

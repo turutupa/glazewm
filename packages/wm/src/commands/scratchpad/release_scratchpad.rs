@@ -12,10 +12,10 @@ use crate::{
 
 /// Turns a shown scratchpad window back into a normal window.
 ///
-/// Called when the user places the window themselves: by tiling,
-/// maximizing or fullscreening it, or by moving it to another workspace.
-/// A window placed like that would otherwise still be hidden by
-/// `toggle-scratchpad` or on focus loss, and seem to disappear.
+/// Called when the user places the window themselves: by tiling it, or
+/// by moving it to another workspace. A window placed like that would
+/// otherwise still be hidden by `toggle-scratchpad` or on focus loss, and
+/// seem to disappear.
 ///
 /// The window is no longer kept on top of other windows (unless it's
 /// sticky), and it isn't
@@ -41,7 +41,7 @@ pub fn release_scratchpad(
 
   // Scratchpads are shown on top of other windows. A normal window gets
   // the configured default instead, also for the state it goes back to
-  // (e.g. when it's restored from fullscreen).
+  // (e.g. when it's toggled out of tiling).
   if let Some(window) = state
     .container_by_id(window_id)
     .and_then(|container| container.as_window_container().ok())
