@@ -22,8 +22,8 @@ use wm_platform::{WindowId, WindowZOrder};
 
 #[cfg(target_os = "windows")]
 use crate::animations::{
-  drawer_start, focus_animation, move_animation_steps, slide_start_frame,
-  AnimationKind, FocusAnimation,
+  drawer_parking_frame, drawer_start, focus_animation,
+  move_animation_steps, slide_start_frame, AnimationKind, FocusAnimation,
 };
 use crate::{
   animations::{
@@ -891,33 +891,57 @@ fn reposition_window(
             config,
           );
 
-          window.native().set_window_pos(
-            z_order,
-            move_start.as_ref().map_or(&rect, |start| &start.from),
-            swp_flags,
-          )?;
+          // A cloaked drawer that changes size is resized only once it's
+          // uncloaked (see `drawer_parking_frame`).
+          let parked = move_start.as_ref().and_then(|start| {
+            drawer_parked_frame(window, start, move_hint, config)
+          });
+
+          match &parked {
+            Some(parked) => window.native().set_window_pos(
+              z_order,
+              parked,
+              swp_flags | SWP_NOSIZE,
+            )?,
+            None => window.native().set_window_pos(
+              z_order,
+              move_start.as_ref().map_or(&rect, |start| &start.from),
+              swp_flags,
+            )?,
+          }
 
           if let Some(move_start) = move_start {
             let move_config = move_start.config;
 
-            // A window that waits before moving (e.g. a staggered slide)
-            // stays hidden until it starts.
-            stays_cloaked = !move_start.delay.is_zero()
-              && config.value.general.hide_method == HideMethod::Cloak;
+            // A window that waits before moving (e.g. a staggered slide),
+            // or a parked drawer, stays hidden until it starts.
+            stays_cloaked = parked.is_some()
+              || (!move_start.delay.is_zero()
+                && config.value.general.hide_method == HideMethod::Cloak);
+
+            let mut steps = move_animation_steps(
+              window.native().clone(),
+              move_start.from.clone(),
+              rect.clone(),
+              move_start.animate_size,
+              move_start.delay,
+              stays_cloaked,
+            );
+
+            if parked.is_some() {
+              steps.on_start = Some(resize_after_uncloak(
+                window.native().clone(),
+                move_start.from,
+                steps.on_start.take(),
+              ));
+            }
 
             animations.start(
               window.native().id(),
               AnimationKind::Move,
               Duration::from_millis(u64::from(move_config.duration_ms)),
               move_config.easing,
-              move_animation_steps(
-                window.native().clone(),
-                move_start.from,
-                rect.clone(),
-                move_start.animate_size,
-                move_start.delay,
-                stays_cloaked,
-              ),
+              steps,
             );
           } else if window.has_pending_dpi_adjustment() {
             // When there's a mismatch between the DPI of the monitor and
@@ -1248,6 +1272,74 @@ fn reveal_start(
     animate_size: false,
     config: config.value.animations.scratchpad.clone(),
     delay: Duration::ZERO,
+  })
+}
+
+/// Gets where a cloaked drawer waits at its current size before sliding
+/// in, if it's being revealed at a different size (see
+/// `drawer_parking_frame`). `None` for any other move, and for a drawer
+/// that keeps its size (e.g. one turning around mid-slide, which is the
+/// only time a revealed drawer is still visible).
+#[cfg(target_os = "windows")]
+fn drawer_parked_frame(
+  window: &WindowContainer,
+  move_start: &MoveAnimationStart,
+  move_hint: MoveHint,
+  config: &UserConfig,
+) -> Option<Rect> {
+  let MoveHint::Reveal(reveal) = move_hint else {
+    return None;
+  };
+
+  // Only a cloaked window can wait unseen and be uncloaked on start.
+  if !reveal.is_drawer
+    || config.value.general.hide_method != HideMethod::Cloak
+  {
+    return None;
+  }
+
+  // Same coordinate space as `move_start.from`.
+  let current = window.native().frame_with_shadows().ok()?;
+  let from = &move_start.from;
+
+  (current.width() != from.width() || current.height() != from.height())
+    .then(|| {
+      drawer_parking_frame(
+        from,
+        current.width(),
+        current.height(),
+        reveal.side,
+      )
+    })
+}
+
+/// Wraps a move animation's `on_start` (which uncloaks the window) so
+/// that the window is then resized to its start frame `from`, while it's
+/// visible.
+#[cfg(target_os = "windows")]
+fn resize_after_uncloak(
+  native: wm_platform::NativeWindow,
+  from: Rect,
+  uncloak: Option<crate::animations::FinishFn>,
+) -> crate::animations::FinishFn {
+  use wm_platform::{SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER};
+
+  let mut uncloak = uncloak;
+
+  Box::new(move || {
+    if let Some(uncloak) = uncloak.as_mut() {
+      uncloak();
+    }
+
+    // Unlike animation frames, this lets the app see the size change
+    // coming (no `SWP_NOSENDCHANGING`), like a user resize does.
+    if let Err(err) = native.set_window_pos(
+      &WindowZOrder::Normal,
+      &from,
+      SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+    ) {
+      tracing::warn!("Failed to resize drawer after uncloaking: {err}");
+    }
   })
 }
 
