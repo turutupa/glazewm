@@ -132,7 +132,19 @@ body[data-layout="accordion"] #expand,body[data-layout="columns"] #expand{displa
 .acc .ah .nm{font-weight:600}
 .acc .it{padding:6px 10px 8px 52px;font-size:14px;white-space:pre-wrap;word-break:break-word}
 .acc .it .tm{display:block;font-size:12px}
-.acc .it .who{font-weight:600;color:var(--tx);font-size:13.5px}
+/* Chat messages: a header with a small avatar, the sender in their own
+   colour and the time; text below, slightly softer than the names. */
+:root{--name-l:74%}
+[data-theme="win-light"],[data-theme="sol-light"]{--name-l:36%}
+.acc .it.chat{padding-top:10px;color:color-mix(in srgb,var(--tx) 88%,var(--mu))}
+.acc .it.chat.cont{padding-top:0}
+.mh{display:flex;align-items:center;gap:8px;margin:0 0 2px -30px}
+.av.xs{width:22px;height:22px;font-size:10px;flex:none}
+.who{font-weight:650;font-size:14px;color:hsl(var(--h,40) 60% var(--name-l))}
+.mt{font-size:12px;color:var(--mu)}
+.mb{line-height:1.5}
+.men{color:var(--ac);background:var(--acbg);border-radius:4px;padding:0 3px}
+.lnk{color:var(--ac);text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--ac) 40%,transparent);text-underline-offset:2px;word-break:break-all}
 .acc.reveal>:not(.ah){animation:reveal .26s ease-out both}
 @keyframes reveal{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
 @media (prefers-reduced-motion:reduce){.acc.reveal>*{animation:none}}

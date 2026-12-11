@@ -290,14 +290,28 @@
   /** Items of a group, newest first. The time is left out for a single
    *  item, since the row already shows it. */
   function itemList(g, shownTitle) {
-    var items = g.items.slice().reverse();
+    var items = g.items.slice().reverse(), prev = null;
     return items.map(function (it) {
       var text = itemText(g, it, shownTitle), m = senderOf(g, it, text);
-      var head = m.who
-        ? '<span class="tm"><b class="who">' + esc(m.who) + "</b>" + (items.length > 1 ? " · " + esc(when(it.time_ms)) : "") + "</span>"
-        : (items.length > 1 ? '<span class="tm">' + esc(when(it.time_ms)) + "</span>" : "");
-      return '<div class="it">' + head + rich(m.text) + "</div>";
+      if (!m.who) {
+        prev = null;
+        return '<div class="it">' + (items.length > 1 ? '<span class="tm">' + esc(when(it.time_ms)) + "</span>" : "") + richer(m.text) + "</div>";
+      }
+      // Messages in a row from one person share one header, like a chat.
+      var same = prev === m.who;
+      prev = m.who;
+      var head = same ? "" : '<div class="mh">' + avatar(m.who).replace('class="av', 'class="av xs') +
+        '<b class="who" style="--h:' + (hash(m.who) % 360) + '">' + esc(m.who) + "</b>" +
+        '<span class="mt">' + esc(when(it.time_ms)) + "</span></div>";
+      return '<div class="it chat' + (same ? " cont" : "") + '">' + head + '<div class="mb">' + richer(m.text) + "</div></div>";
     }).join("");
+  }
+
+  /** `rich`, plus highlighted @mentions and links. */
+  function richer(s) {
+    return rich(s)
+      .replace(/(^|[\s(])(@[\w.\-]+(?: [A-Z][\w\-]+)?)/g, '$1<span class="men">$2</span>')
+      .replace(/(^|[\s(])((?:https?:\/\/)?[\w-]+(?:\.[\w-]+)+\.(?:com|net|org|io|ai|dev)(?:\/[^\s<]*)?)/g, '$1<span class="lnk">$2</span>');
   }
 
   /**
