@@ -905,19 +905,32 @@ fn reposition_window(
             stays_cloaked = !move_start.delay.is_zero()
               && config.value.general.hide_method == HideMethod::Cloak;
 
+            let mut steps = move_animation_steps(
+              window.native().clone(),
+              move_start.from,
+              rect.clone(),
+              move_start.animate_size,
+              move_start.delay,
+              stays_cloaked,
+            );
+
+            // A revealed scratchpad starts off its monitor while cloaked,
+            // where some apps (e.g. Chrome) lay out their frame without
+            // resize borders. Moving it in doesn't make them lay it out
+            // again, so its frame is recalculated once it's in place.
+            if matches!(move_hint, MoveHint::Reveal(_)) {
+              steps.finish = recalculate_frame_after(
+                window.native().clone(),
+                steps.finish,
+              );
+            }
+
             animations.start(
               window.native().id(),
               AnimationKind::Move,
               Duration::from_millis(u64::from(move_config.duration_ms)),
               move_config.easing,
-              move_animation_steps(
-                window.native().clone(),
-                move_start.from,
-                rect.clone(),
-                move_start.animate_size,
-                move_start.delay,
-                stays_cloaked,
-              ),
+              steps,
             );
           } else if window.has_pending_dpi_adjustment() {
             // When there's a mismatch between the DPI of the monitor and
@@ -974,6 +987,40 @@ fn zoom_frame_delta(window: &WindowContainer) -> RectDelta {
     frame_borders.right.clone(),
     frame_borders.bottom.clone(),
   )
+}
+
+/// Wraps a move animation's `finish` so that the window's frame is then
+/// recalculated (`SWP_FRAMECHANGED`), without moving or resizing it.
+#[cfg(target_os = "windows")]
+fn recalculate_frame_after(
+  native: wm_platform::NativeWindow,
+  mut finish: crate::animations::FinishFn,
+) -> crate::animations::FinishFn {
+  use wm_platform::{
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER,
+  };
+
+  Box::new(move || {
+    finish();
+
+    // Async, so that an unresponsive app can't block the animation thread.
+    let flags = SWP_FRAMECHANGED
+      | SWP_ASYNCWINDOWPOS
+      | SWP_NOMOVE
+      | SWP_NOSIZE
+      | SWP_NOZORDER
+      | SWP_NOACTIVATE;
+
+    // The rect is ignored, since the window is neither moved nor resized.
+    let rect = Rect::from_xy(0, 0, 0, 0);
+
+    if let Err(err) =
+      native.set_window_pos(&WindowZOrder::Normal, &rect, flags)
+    {
+      tracing::warn!("Failed to recalculate window frame: {err}");
+    }
+  })
 }
 
 /// How a window being repositioned should move, beyond the default.
