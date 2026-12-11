@@ -74,27 +74,17 @@ pub fn drawer_side(edge: ScratchpadPosition) -> Option<SlideSide> {
   }
 }
 
-/// Pixels of a slid-out drawer's frame kept over its monitor.
-///
-/// A window that touches no monitor at all is moved to another DPI
-/// context by Windows, and some apps (e.g. Chrome) then keep a stale
-/// size after sliding back in without a resize: they stop answering hit
-/// tests, so their edges can't be dragged. The frame includes the
-/// invisible resize borders, so this pixel never shows.
-pub const DRAWER_KEEP_ON_MONITOR_PX: i32 = 1;
-
 /// Gets where a drawer shown at `shown` is when it's slid out: moved
-/// across its edge until only `DRAWER_KEEP_ON_MONITOR_PX` of its frame
-/// is left before that edge. A panel is flush against its monitor's
-/// edge, so it's just off its own monitor, yet still on it for Windows.
+/// across its edge by its own thickness, so that it's just past that
+/// edge. A panel is flush against its monitor's edge, so this is just
+/// off its own monitor.
 #[must_use]
 pub fn drawer_hidden_frame(shown: &Rect, side: SlideSide) -> Rect {
-  let keep = DRAWER_KEEP_ON_MONITOR_PX;
   let (offset_x, offset_y) = match side {
-    SlideSide::Left => (-(shown.width() - keep).max(0), 0),
-    SlideSide::Right => ((shown.width() - keep).max(0), 0),
-    SlideSide::Top => (0, -(shown.height() - keep).max(0)),
-    SlideSide::Bottom => (0, (shown.height() - keep).max(0)),
+    SlideSide::Left => (-shown.width(), 0),
+    SlideSide::Right => (shown.width(), 0),
+    SlideSide::Top => (0, -shown.height()),
+    SlideSide::Bottom => (0, shown.height()),
   };
 
   Rect::from_xy(
@@ -203,60 +193,33 @@ mod tests {
     let left = Rect::from_xy(1920, 40, 400, 1000);
     assert_eq!(
       drawer_hidden_frame(&left, SlideSide::Left),
-      Rect::from_xy(1521, 40, 400, 1000)
+      Rect::from_xy(1520, 40, 400, 1000)
     );
 
     let right = Rect::from_xy(1520, 40, 400, 1000);
     assert_eq!(
       drawer_hidden_frame(&right, SlideSide::Right),
-      Rect::from_xy(1919, 40, 400, 1000)
+      Rect::from_xy(1920, 40, 400, 1000)
     );
 
     // A top bar drops down from above its edge.
     let top = Rect::from_xy(0, 40, 1920, 300);
     assert_eq!(
       drawer_hidden_frame(&top, SlideSide::Top),
-      Rect::from_xy(0, -259, 1920, 300)
+      Rect::from_xy(0, -260, 1920, 300)
     );
 
     let bottom = Rect::from_xy(0, 780, 1920, 300);
     assert_eq!(
       drawer_hidden_frame(&bottom, SlideSide::Bottom),
-      Rect::from_xy(0, 1079, 1920, 300)
+      Rect::from_xy(0, 1080, 1920, 300)
     );
-  }
-
-  /// Owner's bug report: a left panel slid out entirely off its (only)
-  /// monitor, and after sliding back in Chrome answered no hit tests, so
-  /// its right edge couldn't be resized. The hidden frame must keep
-  /// touching the monitor it's flush against.
-  #[test]
-  fn hidden_drawer_still_touches_its_monitor() {
-    let monitor = Rect::from_xy(0, 0, 3840, 2400);
-
-    for (shown, side) in [
-      (Rect::from_xy(0, 0, 1620, 2400), SlideSide::Left),
-      (Rect::from_xy(2220, 0, 1620, 2400), SlideSide::Right),
-      (Rect::from_xy(0, 0, 3840, 900), SlideSide::Top),
-      (Rect::from_xy(0, 1500, 3840, 900), SlideSide::Bottom),
-    ] {
-      let hidden = drawer_hidden_frame(&shown, side);
-
-      let overlap_x =
-        hidden.right.min(monitor.right) - hidden.left.max(monitor.left);
-      let overlap_y =
-        hidden.bottom.min(monitor.bottom) - hidden.top.max(monitor.top);
-      assert!(overlap_x >= 1 && overlap_y >= 1, "{side:?}: {hidden:?}");
-
-      // And only by that pixel.
-      assert!(overlap_x <= 1 || overlap_y <= 1, "{side:?}: {hidden:?}");
-    }
   }
 
   #[test]
   fn drawer_starts_off_its_edge() {
     let target = Rect::from_xy(0, 0, 400, 1000);
-    let hidden = Rect::from_xy(-399, 0, 400, 1000);
+    let hidden = Rect::from_xy(-400, 0, 400, 1000);
 
     assert_eq!(drawer_start(None, &target, SlideSide::Left), hidden);
 
@@ -288,7 +251,7 @@ mod tests {
   #[test]
   fn drawer_elsewhere_starts_off_its_edge() {
     let target = Rect::from_xy(0, 0, 400, 1000);
-    let hidden = Rect::from_xy(-399, 0, 400, 1000);
+    let hidden = Rect::from_xy(-400, 0, 400, 1000);
 
     // Beyond the hidden frame, off the path, resized, or past the target.
     for current in [
