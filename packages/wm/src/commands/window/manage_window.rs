@@ -297,7 +297,13 @@ fn window_state_to_create(
   // workspace, it would still not be initialized as fullscreen. The window
   // needs to be within the workspace's outer gaps by at least 1px on each
   // side.
+  //
+  // A window that still has a resizable frame isn't in fullscreen: apps
+  // drop it when they go fullscreen (e.g. a browser via F11). Apps that
+  // reopen at their last size (e.g. Chrome or Slack after a restart) can
+  // cover the whole monitor when they were last zoomed, and are tiled.
   if !native_properties.is_maximized
+    && !native_properties.is_resizable
     && native_properties
       .frame
       .inset(1)
@@ -367,4 +373,55 @@ fn insertion_target(
     focused_workspace.clone().into(),
     focused_workspace.child_count(),
   ))
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::WindowState;
+  use wm_platform::Rect;
+
+  use super::window_state_to_create;
+  use crate::{
+    models::{Monitor, NativeWindowProperties, Workspace},
+    user_config::UserConfig,
+  };
+
+  /// Gets the initial state of a window whose frame exceeds the
+  /// workspace on every side.
+  fn state_when_covering(is_resizable: bool) -> WindowState {
+    let workspace = Workspace::mock().call();
+    let monitor =
+      Monitor::mock().workspaces(vec![workspace.clone()]).call();
+    let area = workspace.max_workspace_rect().expect("workspace rect");
+
+    let properties = NativeWindowProperties::mock()
+      .frame(Rect::from_ltrb(
+        area.left - 10,
+        area.top - 10,
+        area.right + 10,
+        area.bottom + 10,
+      ))
+      .is_resizable(is_resizable)
+      .call();
+
+    window_state_to_create(
+      &properties,
+      &monitor,
+      &UserConfig::mock_from_yaml("{}"),
+    )
+    .expect("state")
+  }
+
+  #[test]
+  fn covering_window_without_resize_frame_starts_fullscreen() {
+    assert!(matches!(
+      state_when_covering(false),
+      WindowState::Fullscreen(_)
+    ));
+  }
+
+  #[test]
+  fn covering_window_with_resize_frame_starts_tiling() {
+    assert!(matches!(state_when_covering(true), WindowState::Tiling));
+  }
 }
