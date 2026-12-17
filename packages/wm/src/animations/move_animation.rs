@@ -63,7 +63,7 @@ pub fn move_animation_steps(
 
 /// Moves (and optionally resizes) the window without changing its z-order
 /// or making it repaint its frame.
-fn set_frame(
+pub(super) fn set_frame(
   native: &NativeWindow,
   rect: &Rect,
   resize: bool,

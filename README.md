@@ -520,7 +520,7 @@ window_effects:
 
 ### Config: Animations
 
-Window animations are opt-in via the `animations` option. All are off by default, and each one is switched on or off on its own with its own duration and easing. Pick the ones you like: moves can slide, windows can grow into fullscreen, accordions and workspaces can slide on switch, scratchpads can slide in, and the window that gains focus can fade in, have its border glow, or both. Changes apply on `wm-reload-config`.
+Window animations are opt-in via the `animations` option. All are off by default, and each one is switched on or off on its own with its own duration and easing. Pick the ones you like: moves can slide, windows can grow into fullscreen, accordions can slide or swap windows like cards on switch, workspaces can slide in, scratchpads can slide in, and the window that gains focus can fade in, have its border glow, or both. Changes apply on `wm-reload-config`.
 
 > Note: Animations are exclusive to Windows. The `glow` effect needs Windows 11.
 
@@ -545,12 +545,20 @@ animations:
   accordion_focus:
     enabled: true
     # Allowed values: 'fade' (fades in without moving), 'slide' (slides
-    # into place from the side it was peeking out on).
+    # into place from the side it was peeking out on), 'card' (swaps to
+    # the top like a card in a deck: pulled out on the side it was
+    # peeking out on, raised over the previous window halfway, then
+    # tucked into place).
     style: "fade"
     duration_ms: 150
+    # With 'card', the easing of tucking in. 'ease_out_back' overshoots
+    # slightly, like a card snapping into place.
     easing: "ease_out_quad"
     # Opacity that 'fade' starts from.
     fade_from: "60%"
+    # How far 'card' pulls the window out, in px or % of its length
+    # along the accordion.
+    card_pull: "20%"
 
   # Slide in the windows of a workspace when switching to it, from the
   # side of the switch. The focused window of an accordion slides in

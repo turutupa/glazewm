@@ -4,6 +4,7 @@
 //! color) frame by frame on the tokio runtime. The WM's own state is
 //! never animated: it always holds the final values.
 
+mod card_swap;
 #[cfg(target_os = "windows")]
 mod focus_animation;
 #[cfg(target_os = "windows")]
@@ -12,6 +13,7 @@ mod scratchpad_reveal;
 mod window_animations;
 mod workspace_slide;
 
+pub use card_swap::*;
 #[cfg(target_os = "windows")]
 pub use focus_animation::*;
 #[cfg(target_os = "windows")]
@@ -198,6 +200,44 @@ mod tests {
     assert_eq!(
       config.animations.accordion_focus.style,
       AccordionFocusStyle::Slide
+    );
+
+    let config: ParsedConfig = serde_yaml::from_str(
+      "animations:
+  accordion_focus:
+    style: 'card'
+    card_pull: '120px'
+",
+    )
+    .expect("config parses");
+    assert_eq!(
+      config.animations.accordion_focus.style,
+      AccordionFocusStyle::Card
+    );
+    assert_eq!(
+      config
+        .animations
+        .accordion_focus
+        .card_pull
+        .to_px(1000, None),
+      120
+    );
+
+    // Pulled out by a fifth of the window's length by default.
+    let config: ParsedConfig = serde_yaml::from_str(
+      "animations:
+  accordion_focus:
+    style: 'card'
+",
+    )
+    .expect("config parses");
+    assert_eq!(
+      config
+        .animations
+        .accordion_focus
+        .card_pull
+        .to_px(1000, None),
+      200
     );
 
     assert!(serde_yaml::from_str::<ParsedConfig>(

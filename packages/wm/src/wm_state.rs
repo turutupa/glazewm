@@ -12,7 +12,9 @@ use wm_platform::{
 use wm_platform::{NativeWindowWindowsExt, OpacityValue};
 
 use crate::{
-  animations::{ScratchpadReveal, WindowAnimations, WorkspaceSlide},
+  animations::{
+    CardSwap, ScratchpadReveal, WindowAnimations, WorkspaceSlide,
+  },
   commands::{
     container::set_focused_descendant,
     general::{platform_sync, PendingLaunch},
@@ -73,6 +75,11 @@ pub struct WmState {
   /// ID of the scratchpad window whose size to animate on the next
   /// platform sync (`animations.scratchpad_resize`).
   pub pending_scratchpad_resize: Option<Uuid>,
+
+  /// Card swap of an accordion window that is running
+  /// (`accordion_focus` with `style: card`). Its window is kept behind
+  /// the previously focused one until the swap raises it.
+  pub card_swap: Option<CardSwap>,
 
   /// IDs of tiling windows that were zoomed or unzoomed since the last
   /// platform sync, whose size change is animated
@@ -140,6 +147,7 @@ impl WmState {
       scratchpads: Scratchpads::default(),
       pending_scratchpad_reveal: None,
       pending_scratchpad_resize: None,
+      card_swap: None,
       pending_zoom_changes: Vec::new(),
       screen_filling_windows: HashSet::new(),
       recent_workspace_name: None,
