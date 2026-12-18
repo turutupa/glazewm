@@ -390,6 +390,21 @@
     if (theme === "windows") { root.style.setProperty("--sys-ac", state.system.accent); }
     else { root.style.removeProperty("--sys-ac"); }
     $("user-theme").textContent = state.userCss || "";
+    reportBackground();
+  }
+
+  var lastBackground = "";
+
+  /** Tells the backend the page's background colour, so the window
+   *  behind the page matches it during resizes and slides. */
+  function reportBackground() {
+    var m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(getComputedStyle(document.body).backgroundColor);
+    if (!m) { return; }
+    var hex = "#" + [m[1], m[2], m[3]].map(function (n) { return ("0" + Number(n).toString(16)).slice(-2); }).join("");
+    if (hex !== lastBackground) {
+      lastBackground = hex;
+      post({ type: "setBackground", color: hex });
+    }
   }
 
   function renderBar() {

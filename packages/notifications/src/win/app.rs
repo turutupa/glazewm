@@ -32,6 +32,10 @@ const PROTOCOL: &str = "glzn";
 /// Page origin; `WebView2` maps custom protocols to `http://<name>.localhost`.
 const ORIGIN: &str = "http://glzn.localhost";
 
+/// Background painted before the page reports its theme's colour (the
+/// dark themes' window colour), so the first frames aren't white.
+const INITIAL_BACKGROUND: (u8, u8, u8, u8) = (0x1f, 0x1f, 0x23, 255);
+
 /// Content security policy: only the embedded assets, no network.
 const CSP: &str = "default-src 'none'; script-src 'self'; \
   style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
@@ -110,6 +114,7 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
     .with_title("GlazeWM Notifications")
     .with_inner_size(LogicalSize::new(1000.0, 640.0))
     .with_min_inner_size(LogicalSize::new(280.0, 160.0))
+    .with_background_color(INITIAL_BACKGROUND)
     .build(&event_loop)
     .context("Cannot create window.")?;
 
@@ -195,7 +200,7 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
         UserEvent::HideFallback => window.set_minimized(true),
         UserEvent::Page(message) => {
           for action in panel.handle(message) {
-            perform(action, &webview, &panel, &feed, &proxy);
+            perform(action, &window, &webview, &panel, &feed, &proxy);
           }
         }
       },
@@ -207,6 +212,7 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
 /// Carries out an action requested by the panel state.
 fn perform(
   action: Action,
+  window: &tao::window::Window,
   webview: &WebView,
   panel: &Panel,
   feed: &Feed,
@@ -236,6 +242,12 @@ fn perform(
       }
       Feed::Demo => tracing::info!("Demo mode: dismiss ignored."),
     },
+    Action::Background([r, g, b]) => {
+      window.set_background_color(Some((r, g, b, 255)));
+      if let Err(err) = webview.set_background_color((r, g, b, 255)) {
+        tracing::warn!("Cannot set WebView background: {err}");
+      }
+    }
     Action::Hide => {
       let proxy = proxy.clone();
       system::hide_via_glazewm(move || {
@@ -273,6 +285,7 @@ fn build_webview(
     .with_url(format!("{ORIGIN}/index.html"))
     .with_navigation_handler(|url| url.starts_with(ORIGIN))
     .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+    .with_background_color(INITIAL_BACKGROUND)
     .with_devtools(cfg!(debug_assertions))
     .with_ipc_handler(move |request: Request<String>| {
       match PageMessage::parse(request.body()) {

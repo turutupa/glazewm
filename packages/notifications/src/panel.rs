@@ -31,6 +31,22 @@ pub enum Action {
   Dismiss(Vec<u32>),
   /// Hide the panel.
   Hide,
+  /// Paint the window and `WebView` behind the page in this colour, so
+  /// a resize or slide never shows white or stale pixels.
+  Background([u8; 3]),
+}
+
+/// Parses a `#rrggbb` colour.
+///
+/// Returns `None` for any other form.
+pub fn parse_hex_color(text: &str) -> Option<[u8; 3]> {
+  let hex = text.trim().strip_prefix('#')?;
+  if hex.len() != 6 || !hex.is_ascii() {
+    return None;
+  }
+
+  let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+  Some([channel(0)?, channel(2)?, channel(4)?])
 }
 
 /// The panel's state.
@@ -154,6 +170,10 @@ impl Panel {
         vec![Action::Dismiss(known)]
       }
       PageMessage::Hide => vec![Action::Hide],
+      PageMessage::SetBackground { color } => parse_hex_color(&color)
+        .map(Action::Background)
+        .into_iter()
+        .collect(),
       PageMessage::SetView { view } => {
         self.settings.view = view;
         self.save();
@@ -243,6 +263,32 @@ impl Panel {
 mod tests {
   use super::*;
   use crate::settings::ViewMode;
+
+  #[test]
+  fn parses_hex_colors() {
+    assert_eq!(parse_hex_color("#141617"), Some([0x14, 0x16, 0x17]));
+    assert_eq!(parse_hex_color(" #FBF1C7 "), Some([0xfb, 0xf1, 0xc7]));
+    assert_eq!(parse_hex_color("141617"), None);
+    assert_eq!(parse_hex_color("#1416"), None);
+    assert_eq!(parse_hex_color("#14161g"), None);
+    assert_eq!(parse_hex_color("#1é1617"), None);
+  }
+
+  #[test]
+  fn background_message_becomes_an_action() {
+    let mut panel = panel();
+    assert_eq!(
+      panel.handle(PageMessage::SetBackground {
+        color: "#282828".to_string()
+      }),
+      vec![Action::Background([0x28, 0x28, 0x28])]
+    );
+    assert!(panel
+      .handle(PageMessage::SetBackground {
+        color: "red".to_string()
+      })
+      .is_empty());
+  }
 
   fn panel() -> Panel {
     let mut panel =

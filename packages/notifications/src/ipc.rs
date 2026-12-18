@@ -51,6 +51,12 @@ pub enum PageMessage {
     /// Section keys, top first.
     order: Vec<String>,
   },
+  /// The page's background colour changed (theme switch); the window
+  /// paints it behind the page.
+  SetBackground {
+    /// Colour as `#rrggbb`.
+    color: String,
+  },
 }
 
 impl PageMessage {
