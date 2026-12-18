@@ -5,6 +5,7 @@ use std::{
   collections::HashMap,
   path::PathBuf,
   sync::{mpsc::Sender, Arc, Mutex},
+  time::Duration,
 };
 
 use anyhow::Context;
@@ -21,11 +22,12 @@ use wry::{
 
 use super::{
   listener::{self, Command, ListenerEvent},
-  slack_window, system,
+  outlook, slack_window, system,
 };
 use crate::{
   images,
   ipc::{PageMessage, SystemColors},
+  mail::ThreadState,
   panel::{Action, Panel},
   settings::{app_dir, names_from_display, Settings},
   slack_read::SlackView,
@@ -87,12 +89,19 @@ enum UserEvent {
   HideFallback,
   /// A conversation was read in the Slack window.
   SlackRead(SlackView),
+  /// A mail's whole conversation was read (or not) from Outlook.
+  MailThread(u32, ThreadState),
 }
 
 /// Where notifications come from.
 enum Feed {
   /// The system's notifications.
-  Live(Sender<Command>),
+  Live {
+    /// The notification listener.
+    listener: Sender<Command>,
+    /// The classic Outlook reader, if its thread started.
+    outlook: Option<outlook::OutlookReader>,
+  },
   /// Fake data (`--demo`).
   Demo,
 }
@@ -147,16 +156,22 @@ fn start_feed(
   }
 
   let listener_proxy = proxy.clone();
-  let feed = Feed::Live(listener::spawn(move |event| {
+  let listener = listener::spawn(move |event| {
     let _ = listener_proxy.send_event(UserEvent::Listener(event));
-  }));
+  });
 
   let slack_proxy = proxy.clone();
   slack_window::spawn(move |view| {
     let _ = slack_proxy.send_event(UserEvent::SlackRead(view));
   });
 
-  feed
+  // Idle until full mails are turned on and a mail is shown.
+  let outlook_proxy = proxy.clone();
+  let outlook = outlook::spawn(move |id, state| {
+    let _ = outlook_proxy.send_event(UserEvent::MailThread(id, state));
+  });
+
+  Feed::Live { listener, outlook }
 }
 
 /// Runs the viewer until its window is closed.
@@ -246,16 +261,37 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
             perform(action, &window, &webview, &panel, &feed, &proxy);
           }
         }
+        UserEvent::MailThread(id, state) => {
+          for action in panel.set_thread(id, state) {
+            perform(action, &window, &webview, &panel, &feed, &proxy);
+          }
+        }
         UserEvent::Page(message) => {
           for action in panel.handle(message) {
             perform(action, &window, &webview, &panel, &feed, &proxy);
           }
         }
       },
+      // Lets go of Outlook before the process ends, so an Outlook the
+      // reader started exits now rather than minutes later.
+      Event::LoopDestroyed => {
+        if let Feed::Live {
+          outlook: Some(outlook),
+          ..
+        } = &feed
+        {
+          if !outlook.stop(OUTLOOK_STOP_WAIT) {
+            tracing::warn!("The Outlook reader did not stop in time.");
+          }
+        }
+      }
       _ => {}
     }
   })
 }
+
+/// Longest wait for the Outlook reader to let go of Outlook on exit.
+const OUTLOOK_STOP_WAIT: Duration = Duration::from_secs(3);
 
 /// Logs an event, without notification text, conversation names or
 /// image bytes.
@@ -271,6 +307,10 @@ fn log_event(event: &Event<UserEvent>) {
     }
     Event::UserEvent(UserEvent::SlackRead(_)) => {
       tracing::info!("Event: conversation read in Slack.");
+    }
+    // `ThreadState`'s `Debug` form leaves names and text out.
+    Event::UserEvent(UserEvent::MailThread(id, state)) => {
+      tracing::info!("Event: mail thread {id}: {state:?}.");
     }
     Event::UserEvent(UserEvent::Listener(ListenerEvent::AppIcon {
       ..
@@ -325,11 +365,41 @@ fn perform(
       }
     }),
     Action::Dismiss(ids) => match feed {
-      Feed::Live(sender) => {
-        let _ = sender.send(Command::Dismiss(ids));
+      Feed::Live { listener, .. } => {
+        let _ = listener.send(Command::Dismiss(ids));
       }
       Feed::Demo => tracing::info!("Demo mode: dismiss ignored."),
     },
+    Action::LoadMail(query) => {
+      let id = query.id;
+      let failed = match feed {
+        Feed::Live {
+          outlook: Some(outlook),
+          ..
+        } => !outlook.load(query),
+        Feed::Live { outlook: None, .. } => true,
+        Feed::Demo => {
+          let state = crate::demo::thread(&query);
+          let _ = proxy.send_event(UserEvent::MailThread(id, state));
+          false
+        }
+      };
+      if failed {
+        let state = ThreadState::Failed {
+          reason: "The Outlook reader is not running.".to_string(),
+        };
+        let _ = proxy.send_event(UserEvent::MailThread(id, state));
+      }
+    }
+    Action::ReleaseMail => {
+      if let Feed::Live {
+        outlook: Some(outlook),
+        ..
+      } = feed
+      {
+        outlook.release();
+      }
+    }
     Action::Background([r, g, b]) => {
       window.set_background_color(Some((r, g, b, 255)));
       if let Err(err) = webview.set_background_color((r, g, b, 255)) {

@@ -50,6 +50,9 @@ pub struct Settings {
   /// Whether a Slack conversation's notifications are dismissed once
   /// it has been open in the Slack window for a moment.
   pub clear_read_in_slack: bool,
+  /// Whether Outlook mails are shown in full, with their whole
+  /// conversation, read from classic Outlook (off by default).
+  pub outlook_full_mail: bool,
   /// Names the user goes by, highlighted when a message mentions them.
   pub my_names: Vec<String>,
 }
@@ -66,6 +69,7 @@ impl Default for Settings {
       clear_on_open: true,
       slack_photos: false,
       clear_read_in_slack: true,
+      outlook_full_mail: false,
       my_names: Vec::new(),
     }
   }
@@ -214,6 +218,7 @@ mod tests {
       clear_on_open: false,
       slack_photos: true,
       clear_read_in_slack: false,
+      outlook_full_mail: true,
       my_names: vec!["Sam".to_string()],
     };
     let text = toml::to_string(&settings).expect("encode");

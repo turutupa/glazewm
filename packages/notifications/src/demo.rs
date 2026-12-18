@@ -1,6 +1,10 @@
 //! Fake notifications for `--demo` mode. Nothing here is real data.
 
-use crate::{classify::SLACK_AUMID, model::RawNotification};
+use crate::{
+  classify::SLACK_AUMID,
+  mail::{MailMessage, MailQuery, ThreadState},
+  model::RawNotification,
+};
 
 /// Builds a fake notification.
 fn fake(
@@ -201,6 +205,54 @@ pub fn notifications(now_ms: i64) -> Vec<RawNotification> {
       now_ms,
     ),
   ]
+}
+
+/// Returns a made-up conversation for a demo mail: three earlier
+/// messages (one from the user) and the toast's own, newest, with a long
+/// body and quoted history.
+#[must_use]
+pub fn thread(query: &MailQuery) -> ThreadState {
+  let hour = 60 * 60 * 1000;
+  let at = |hours_before: i64| query.time_ms - hours_before * hour;
+  let history = "\n\n________________________________\n\
+                 From: Priya Novak\nSent: Monday\nSubject: Offsite dates\n\n\
+                 Earlier text of the conversation.";
+  let long = "Here is the full plan, which a toast could never show.\n\n\
+              1. Travel on the Monday morning; the venue opens at ten.\n\
+              2. Two working days with the whole team, one for planning \
+              and one for demos.\n\
+              3. A shared dinner on the Tuesday evening.\n\n\
+              Let me know by Friday if any of this does not work for you, \
+              so I can book the rooms in time.\n\nThanks,";
+
+  ThreadState::Ready {
+    messages: vec![
+      MailMessage::new(
+        "Priya Novak".to_string(),
+        false,
+        at(30),
+        "Which week works for the offsite? March or April?",
+      ),
+      MailMessage::new(
+        "Sam Lee".to_string(),
+        true,
+        at(26),
+        &format!("March works for me.{history}"),
+      ),
+      MailMessage::new(
+        "Bo Sample".to_string(),
+        false,
+        at(5),
+        &format!("Same here, the second week if possible.{history}"),
+      ),
+      MailMessage::new(
+        query.sender.clone(),
+        false,
+        query.time_ms,
+        &format!("{long}\n{}{history}", query.sender),
+      ),
+    ],
+  }
 }
 
 #[cfg(test)]

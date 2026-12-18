@@ -272,5 +272,28 @@ img.tile{object-fit:contain;background:transparent}
 .status.dot{width:8px;height:8px;border-radius:50%;background:var(--mu);opacity:.45;flex:none;margin-left:auto}
 .status.warn{color:var(--me);margin-left:auto}
 
+/* Full mails read from classic Outlook: one card per message, newest
+   first, full text, quoted history folded away. */
+.mail{position:relative;background:var(--surf);border-radius:10px;padding:12px 16px;margin-bottom:10px;cursor:auto}
+.mail .mb{color:color-mix(in srgb,var(--tx) 85%,var(--mu));font-size:14px;margin-top:6px}
+.mail .mh .av.xs{width:24px;height:24px}
+.mail.mine{background:color-mix(in srgb,var(--ac) 9%,var(--surf))}
+.mail.me::before{content:"";position:absolute;left:2px;top:10px;bottom:10px;width:3px;border-radius:2px;background:var(--me)}
+.quoted{margin-top:8px}
+.quoted summary{cursor:pointer;color:var(--mu);font-size:12px;width:max-content;list-style:none;border-radius:6px;padding:2px 6px;margin-left:-6px}
+.quoted summary::before{content:"\25B8  "}
+.quoted[open] summary::before{content:"\25BE  "}
+.quoted summary:hover{background:color-mix(in srgb,var(--tx) 6%,transparent)}
+.quoted .mb{font-size:13px;color:var(--mu);border-left:3px solid var(--sb);padding-left:10px;margin-top:4px}
+.tnote{color:var(--mu);font-size:13px;padding:2px 0 10px}
+.tnote.failed{color:var(--me)}
+.tnote.loading::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ac);margin-right:8px;vertical-align:1px;animation:pulse 1s ease-in-out infinite alternate}
+@keyframes pulse{from{opacity:.25}to{opacity:1}}
+.linkbtn{background:none;border:0;padding:0;color:var(--ac);font:inherit;cursor:pointer}
+.linkbtn:hover{text-decoration:underline}
+.acc .note{padding:0 14px 6px 52px}
+.acc .mails{padding:2px 10px 4px;white-space:normal}
+.acc .mails .mail{background:color-mix(in srgb,var(--tx) 4%,transparent)}
+.acc .mails .mail.mine{background:color-mix(in srgb,var(--ac) 10%,transparent)}
 #toast{position:fixed;left:50%;bottom:44px;transform:translate(-50%,8px);background:var(--surf2);color:var(--tx);padding:6px 14px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .15s,transform .15s}
 #toast.show{opacity:1;transform:translate(-50%,0)}

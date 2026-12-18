@@ -1,8 +1,13 @@
 //! Messages between the page and the backend.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::{settings::ViewMode, themes::ThemeInfo, view::GroupView};
+use crate::{
+  mail::ThreadState, settings::ViewMode, themes::ThemeInfo,
+  view::GroupView,
+};
 
 /// A message posted by the page with `window.ipc.postMessage`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -38,6 +43,16 @@ pub enum PageMessage {
   SetClearReadInSlack {
     /// Whether to clear them.
     on: bool,
+  },
+  /// Turn full Outlook mails (read from classic Outlook) on or off.
+  SetOutlookFullMail {
+    /// Whether to read them.
+    on: bool,
+  },
+  /// Read the whole conversation of an Outlook mail notification.
+  LoadThread {
+    /// Notification ID.
+    id: u32,
   },
   /// Save the names the user goes by, highlighted when mentioned.
   SetMyNames {
@@ -147,6 +162,11 @@ pub struct PageState<'a> {
   pub slack_photos: bool,
   /// Whether conversations read in Slack are cleared.
   pub clear_read_in_slack: bool,
+  /// Whether Outlook mails are read in full from classic Outlook.
+  pub outlook_full_mail: bool,
+  /// Whole conversations read for Outlook mail notifications, by
+  /// notification ID.
+  pub threads: BTreeMap<u32, &'a ThreadState>,
   /// Names the user goes by, highlighted when mentioned.
   pub my_names: &'a [String],
 }
@@ -188,6 +208,11 @@ mod tests {
         section: "slack".to_string()
       }
     );
+    assert_eq!(
+      PageMessage::parse(r#"{"type":"loadThread","id":7}"#)
+        .expect("thread"),
+      PageMessage::LoadThread { id: 7 }
+    );
     assert!(PageMessage::parse(r#"{"type":"format","disk":"C"}"#).is_err());
   }
 
@@ -207,11 +232,14 @@ mod tests {
       collapsed: &[],
       slack_photos: false,
       clear_read_in_slack: true,
+      outlook_full_mail: false,
+      threads: BTreeMap::from([(7, &ThreadState::Loading)]),
       my_names: &[],
     };
     let script = state.to_script().expect("script");
     assert!(script.starts_with("window.glzn && window.glzn.update({"));
     assert!(script.contains("\"view\":\"grouped\""));
+    assert!(script.contains("\"threads\":{\"7\":{\"state\":\"loading\"}}"));
     assert!(script.ends_with(");"));
   }
 }

@@ -7,8 +7,12 @@ use url::Url;
 
 use crate::{
   badges::BadgeTracker,
-  classify::{launch_uri, slack_user, slack_user_uri, source_of, Source},
+  classify::{
+    is_outlook_reminder, launch_uri, outlook_sender, slack_user,
+    slack_user_uri, source_of, Source,
+  },
   ipc::{PageMessage, PageState, SystemColors},
+  mail::{MailQuery, ThreadState},
   model::RawNotification,
   settings::Settings,
   slack_read::{read_notifications, SlackView},
@@ -38,7 +42,15 @@ pub enum Action {
   /// Paint the window and `WebView` behind the page in this colour, so
   /// a resize or slide never shows white or stale pixels.
   Background([u8; 3]),
+  /// Read a mail's whole conversation from the mail app; the answer
+  /// comes back through `Panel::set_thread`.
+  LoadMail(MailQuery),
+  /// Let the mail app go (full mails were turned off).
+  ReleaseMail,
 }
+
+/// Most conversations kept in memory.
+const MAX_THREADS: usize = 12;
 
 /// Returns a link from a message if it is a plain web link
 /// (`http`/`https` with a host), the only kind the page may open.
@@ -78,6 +90,9 @@ pub struct Panel {
   /// AUMIDs of the apps whose icon was read, in the order read; the
   /// index is the icon's ID.
   app_icons: Vec<String>,
+  /// Whole conversations of Outlook mail notifications, by notification
+  /// ID, least recently asked for first; kept in memory only.
+  threads: Vec<(u32, ThreadState)>,
 }
 
 impl Panel {
@@ -115,7 +130,70 @@ impl Panel {
       groups: Vec::new(),
       default_names: Vec::new(),
       app_icons: Vec::new(),
+      threads: Vec::new(),
     }
+  }
+
+  /// Asks for the whole conversation of an Outlook mail notification,
+  /// when full mails are on. A conversation already read or being read
+  /// is not asked for again; a missing or failed one is.
+  fn load_thread(&mut self, id: u32) -> Vec<Action> {
+    if !self.settings.outlook_full_mail {
+      return Vec::new();
+    }
+
+    let Some(notification) = self.notifications.iter().find(|n| {
+      n.id == id
+        && source_of(&n.aumid) == Source::Outlook
+        && !is_outlook_reminder(n)
+    }) else {
+      return Vec::new();
+    };
+
+    let known = self.threads.iter().any(|(known, state)| {
+      *known == id
+        && matches!(
+          state,
+          ThreadState::Loading | ThreadState::Ready { .. }
+        )
+    });
+    if known {
+      return Vec::new();
+    }
+
+    let query = MailQuery {
+      id,
+      sender: outlook_sender(notification).unwrap_or_default().to_string(),
+      subject: notification.text(1).unwrap_or_default().to_string(),
+      time_ms: notification.created_ms,
+    };
+    self.put_thread(id, ThreadState::Loading);
+    vec![Action::LoadMail(query), Action::Render]
+  }
+
+  /// Records what was read of a mail's conversation.
+  ///
+  /// Answers for notifications no longer asked about (gone, or full
+  /// mails turned off) are dropped.
+  pub fn set_thread(
+    &mut self,
+    id: u32,
+    state: ThreadState,
+  ) -> Vec<Action> {
+    let asked = self.threads.iter().any(|(known, _)| *known == id);
+    if !asked {
+      return Vec::new();
+    }
+    self.put_thread(id, state);
+    vec![Action::Render]
+  }
+
+  /// Stores a conversation as the most recent, keeping `MAX_THREADS`.
+  fn put_thread(&mut self, id: u32, state: ThreadState) {
+    self.threads.retain(|(known, _)| *known != id);
+    self.threads.push((id, state));
+    let extra = self.threads.len().saturating_sub(MAX_THREADS);
+    self.threads.drain(..extra);
   }
 
   /// Records that an app's icon was read.
@@ -138,6 +216,7 @@ impl Panel {
   ) {
     let ids: Vec<u32> = notifications.iter().map(|n| n.id).collect();
     self.badges.observe(&ids);
+    self.threads.retain(|(id, _)| ids.contains(id));
     self.notifications = notifications;
     self.regroup();
   }
@@ -272,6 +351,17 @@ impl Panel {
         self.save();
         vec![Action::Render]
       }
+      PageMessage::SetOutlookFullMail { on } => {
+        self.settings.outlook_full_mail = on;
+        self.save();
+        if on {
+          vec![Action::Render]
+        } else {
+          self.threads.clear();
+          vec![Action::ReleaseMail, Action::Render]
+        }
+      }
+      PageMessage::LoadThread { id } => self.load_thread(id),
       PageMessage::SetMyNames { names } => {
         self.settings.set_my_names(names);
         self.save();
@@ -367,6 +457,12 @@ impl Panel {
       collapsed: &self.settings.collapsed,
       slack_photos: self.settings.slack_photos,
       clear_read_in_slack: self.settings.clear_read_in_slack,
+      outlook_full_mail: self.settings.outlook_full_mail,
+      threads: self
+        .threads
+        .iter()
+        .map(|(id, state)| (*id, state))
+        .collect(),
       my_names: self.my_names(),
     }
     .to_script()
@@ -494,6 +590,83 @@ mod tests {
       }),
       []
     );
+  }
+
+  #[test]
+  fn full_mails_are_opt_in_and_cached() {
+    let mut panel = panel();
+    assert_eq!(
+      panel.handle(PageMessage::LoadThread { id: 14 }),
+      [],
+      "off"
+    );
+
+    panel.handle(PageMessage::SetOutlookFullMail { on: true });
+    assert!(panel.settings().outlook_full_mail);
+    match &panel.handle(PageMessage::LoadThread { id: 14 })[..] {
+      [Action::LoadMail(query), Action::Render] => {
+        assert_eq!(query.id, 14);
+        assert_eq!(query.sender, "Tom Reyes");
+        assert_eq!(query.subject, "RE: Offsite dates");
+      }
+      other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(
+      panel.handle(PageMessage::LoadThread { id: 14 }),
+      [],
+      "loading"
+    );
+    assert_eq!(
+      panel.handle(PageMessage::LoadThread { id: 15 }),
+      [],
+      "reminder"
+    );
+    assert_eq!(
+      panel.handle(PageMessage::LoadThread { id: 1 }),
+      [],
+      "Slack"
+    );
+
+    assert_eq!(
+      panel.set_thread(14, ThreadState::Missing),
+      [Action::Render]
+    );
+    assert_eq!(panel.set_thread(8, ThreadState::Missing), [], "not asked");
+    let script = panel.render_script().expect("script");
+    assert!(script.contains("\"14\":{\"state\":\"missing\"}"));
+    assert!(!script.contains("\"8\":"));
+    assert_eq!(
+      panel.handle(PageMessage::LoadThread { id: 14 }).len(),
+      2,
+      "retry"
+    );
+
+    assert_eq!(
+      panel.handle(PageMessage::SetOutlookFullMail { on: false }),
+      [Action::ReleaseMail, Action::Render]
+    );
+    assert_eq!(
+      panel.set_thread(14, ThreadState::Missing),
+      [],
+      "dropped when off"
+    );
+  }
+
+  #[test]
+  fn threads_are_bounded_and_follow_notifications() {
+    let mut panel = panel();
+    for id in 0..u32::try_from(MAX_THREADS + 5).expect("small") {
+      panel.put_thread(id, ThreadState::Missing);
+    }
+    assert_eq!(panel.threads.len(), MAX_THREADS);
+    assert_eq!(
+      panel.threads.first().map(|(id, _)| *id),
+      Some(5),
+      "oldest go"
+    );
+
+    panel.set_notifications(Vec::new());
+    assert!(panel.threads.is_empty(), "gone with their notifications");
   }
 
   #[test]

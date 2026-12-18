@@ -59,6 +59,18 @@ app uses the generic one.
   join link, so Open shows the meeting in Outlook). The new Outlook marks
   reminders in the toast (`notificationType=EventReminder`); the classic
   one is told by its texts.
+- **Full emails from Outlook** (menu, saved as `outlook_full_mail`; off by
+  default): toasts hold only the first ~255 characters of a mail, and
+  Windows keeps at most 20 toasts per app, so a long mail is cut and a
+  conversation shows only the mails that raised a toast. With this on, an
+  open mail conversation is read from **classic Outlook** on this PC
+  (its automation interface, no account or token): every mail in the
+  conversation, the user's own replies included (marked *You*), in full,
+  newest first, with each one's quoted history folded under *Quoted text*.
+  The mail is found by the toast's subject, sender and time in the inbox
+  and the folders under it; if Outlook has not synced it yet, it is looked
+  for again for a minute. Needs classic Outlook installed with the same
+  mailbox; works alongside the new Outlook.
 - **Your names** (menu, saved as `my_names`): mentions of them are
   highlighted, marked on the message and shown as `@` on the conversation.
 
@@ -192,12 +204,22 @@ skipped (logged).
   make, allowed by its content security policy for Slack's image hosts
   only. Everything else is blocked; navigation away from the page and new
   windows are refused, and links open in the default browser.
+- Full emails from Outlook: only when turned on, and only for the
+  conversation on screen. Classic Outlook runs in the background (without
+  a window) while they are in use and is let go after 10 idle minutes,
+  when they are turned off and when the app closes, so an Outlook the app
+  started exits again. While it runs, classic Outlook
+  may show its own new-mail alerts; turn those off in its options (Mail >
+  Message arrival) if they double the new Outlook's. Mail text is kept in
+  memory only (the last 12 conversations, and only while their
+  notifications exist) and never logged.
 
 ## Limits
 
 - Only the messages that raised a notification are known: not the rest of
   the conversation, nor (except Slack, from its window title) whether it
-  was read in the app.
+  was read in the app. Outlook mail is the exception when full emails are
+  on.
 - Reply boxes and action buttons are not shown: they cannot be used from
   outside the app.
 - `Windows.SystemToast.*` apps cannot be opened.

@@ -397,6 +397,80 @@
 
   function openLabel(g) { return "Open in " + g.app; }
 
+  // Full mails (opt-in): the whole conversation of an Outlook mail, read
+  // from classic Outlook by the backend. `askedThreads` holds the
+  // notification IDs already asked about; `openQuotes` the quoted
+  // histories the user unfolded, so a re-render keeps them open.
+  var askedThreads = {}, openQuotes = {};
+
+  /** Whether full mails apply to group `g`. */
+  function fullMail(g) { return !!state.outlookFullMail && g.source === "outlook" && g.sub === "Mail"; }
+
+  /** The conversation of mail group `g` (asked for the first time it is
+   *  shown), or null when full mails do not apply. */
+  function mailThread(g) {
+    if (!fullMail(g)) { return null; }
+    var id = newestItem(g).id, t = (state.threads || {})[id];
+    if (!t && !askedThreads[id]) {
+      askedThreads[id] = true;
+      post({ type: "loadThread", id: id });
+    }
+    return t || { state: "loading" };
+  }
+
+  /** Asks again for a conversation Outlook did not have or could not
+   *  read. */
+  function retryThread(id) {
+    askedThreads[id] = true;
+    post({ type: "loadThread", id: id });
+  }
+
+  var THREAD_NOTES = {
+    loading: "Loading the whole conversation from Outlook…",
+    missing: "This mail is not in classic Outlook yet; it may still be syncing."
+  };
+
+  /** Note under a mail conversation's header: how many messages and from
+   *  whom, once read. */
+  function threadNote(t) {
+    if (!t || t.state !== "ready" || t.messages.length < 2) { return ""; }
+    var people = [];
+    t.messages.slice().reverse().forEach(function (m) {
+      var who = m.fromMe ? "you" : m.sender;
+      if (people.indexOf(who) === -1) { people.push(who); }
+    });
+    return t.messages.length + " messages from " + people.join(", ");
+  }
+
+  /**
+   * Renders a mail conversation read from Outlook, newest first: one card
+   * per message with its sender, time and full text, and its quoted
+   * history folded away. While it loads, or when Outlook does not have
+   * it, a note sits above the toasts' own cards (`fallback`).
+   */
+  function threadHtml(g, t, fallback) {
+    if (t.state !== "ready" || !t.messages.length) {
+      var text = THREAD_NOTES[t.state] || t.reason || "Outlook cannot be read.";
+      var retry = t.state === "missing" || t.state === "failed"
+        ? ' <button class="linkbtn" data-retry-thread="' + newestItem(g).id + '">Try again</button>' : "";
+      return '<div class="tnote ' + esc(t.state) + '">' + esc(text) + retry + "</div>" + fallback;
+    }
+    var p = GlznPlugins.for(g), ctx = fmtCtx(), key = newestItem(g).id;
+    var count = t.messages.length;
+    return t.messages.slice().reverse().map(function (m, i) {
+      var qkey = key + ":" + (count - 1 - i);
+      var who = m.fromMe ? "You" : m.sender;
+      var quoted = m.quoted
+        ? '<details class="quoted" data-quote="' + esc(qkey) + '"' + (openQuotes[qkey] ? " open" : "") + "><summary>Quoted text</summary>" +
+          '<div class="mb">' + p.format(m.quoted, ctx) + "</div></details>"
+        : "";
+      return '<div class="mail' + (m.fromMe ? " mine" : "") + (GlznPlugins.mentionsMe(m.body, ctx.me) ? " me" : "") + '">' +
+        '<div class="mh solo">' + avatar(m.sender, personImage(g, m.sender), "xs") + '<b class="sender">' + esc(who) + "</b>" +
+        '<span class="mt">' + esc(when(m.timeMs)) + "</span></div>" +
+        '<div class="mb">' + p.format(m.body, ctx) + "</div>" + quoted + "</div>";
+    }).join("");
+  }
+
   function renderSidebar(entries, idx) {
     var cur = entries[idx];
     var side = "";
@@ -405,20 +479,28 @@
     } else {
       side = withSections(visibleGroups(), function (g) { return sidebarRow(g, cur && cur.g.key === g.key); });
     }
-    var stage = '<div class="empty">No notifications</div>';
+    var stage = '<div class="empty">No notifications</div>', stageKey = "";
     if (cur) {
-      var g = cur.g, p = GlznPlugins.for(g), note = p.note ? p.note(g) : "";
+      var g = cur.g, p = GlznPlugins.for(g), thread = mailThread(g);
+      var note = threadNote(thread) || (p.note ? p.note(g) : "");
+      stageKey = cur.key;
       // Chats read oldest to newest, like the app; cards newest first.
       var items = p.chat ? g.items : g.items.slice().reverse();
+      var cards = messagesHtml(g, items, { hlId: cur.it ? cur.it.id : -1, shownTitle: "" });
       stage = '<div class="hd">' + groupIcon(g) + "<h2>" + esc(g.title) + meMark(g) + '</h2><button class="btn" data-act="dismiss">Dismiss</button>' +
         '<button class="btn pri" data-act="open">' + esc(openLabel(g)) + "</button></div>" +
         (note ? '<div class="note">' + esc(note) + "</div>" : "") +
         '<div class="body ' + (p.chat ? "chatlog" : "cards") + '" id="stage-body">' +
-        messagesHtml(g, items, { hlId: cur.it ? cur.it.id : -1, shownTitle: "" }) + "</div>";
+        (thread ? threadHtml(g, thread, cards) : cards) + "</div>";
     }
+    // A re-render of the same conversation (a new notification, a thread
+    // read) keeps the reader's place in it.
+    var old = $("stage-body"), keep = old && main.getAttribute("data-stage") === stageKey ? old.scrollTop : null;
     main.innerHTML = '<nav class="side" id="list">' + side + '</nav><section class="stage">' + stage + "</section>";
+    main.setAttribute("data-stage", stageKey);
     var body = $("stage-body"), hl = body && body.querySelector(".hl");
-    if (hl) { body.scrollTop = Math.max(0, hl.offsetTop - body.offsetTop - 40); }
+    if (keep !== null && body) { body.scrollTop = keep; }
+    else if (hl) { body.scrollTop = Math.max(0, hl.offsetTop - body.offsetTop - 40); }
     else if (body && p && p.chat) { body.scrollTop = body.scrollHeight; }
   }
 
@@ -454,8 +536,11 @@
         var open = cur && cur.g.key === g.key, title = rowTitle(g);
         // Collapsed: a preview of the newest message; open or "expand
         // all": every item.
+        // An open mail shows its whole conversation when full mails
+        // are on.
+        var thread = open ? mailThread(g) : null, note = threadNote(thread);
         var content = open || state.expandAll
-          ? itemList(g, title)
+          ? (thread ? (note ? '<div class="note">' + esc(note) + "</div>" : "") + '<div class="mails">' + threadHtml(g, thread, itemList(g, title)) + "</div>" : itemList(g, title))
           : '<div class="it pv2">' + previewHtml(g, newestItem(g), title) + "</div>";
         return '<div class="acc' + (open ? " sel" : "") + (g.low ? " low" : "") + '" data-key="g' + esc(g.key) + '"><div class="ah">' + groupIcon(g) +
           '<div class="nm">' + esc(title) + meMark(g) + '</div><div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>" +
@@ -523,6 +608,7 @@
     }).join("");
     $("opt-photos").checked = !!state.slackPhotos;
     $("opt-slackread").checked = !!state.clearReadInSlack;
+    $("opt-outlook").checked = !!state.outlookFullMail;
     var names = $("opt-names");
     if (document.activeElement !== names) { names.value = (state.myNames || []).join(", "); }
     // Routine status is a quiet dot with a tooltip; a problem is spelled
@@ -776,6 +862,12 @@
     state.clearReadInSlack = ev.target.checked;
     post({ type: "setClearReadInSlack", on: state.clearReadInSlack });
   });
+  $("opt-outlook").addEventListener("change", function (ev) {
+    state.outlookFullMail = ev.target.checked;
+    askedThreads = {};
+    post({ type: "setOutlookFullMail", on: state.outlookFullMail });
+    draw();
+  });
   /** Saves the names typed in the menu (comma separated). */
   function saveNames() {
     var names = $("opt-names").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
@@ -862,6 +954,10 @@
     if (copy) { copyItem(Number(copy.getAttribute("data-copy"))); return; }
     var msg = t.closest("[data-msg]");
     if (msg) { post({ type: "messageSender", id: Number(msg.getAttribute("data-msg")) }); return; }
+    var retry = t.closest("[data-retry-thread]");
+    if (retry) { retryThread(Number(retry.getAttribute("data-retry-thread"))); return; }
+    // A full mail is for reading: clicks in it neither open nor select.
+    if (t.closest(".acc.sel .mail, .stage .mail")) { return; }
     // Don't open a message when the click ends a text selection.
     if (window.getSelection && String(window.getSelection()).length) { return; }
     // A message inside the open conversation opens on click; in a closed
@@ -881,7 +977,15 @@
     if (keyed && keyed.getAttribute("data-key") !== selKey) { selectAnimated(keyed.getAttribute("data-key")); }
   });
 
+  // Remembers unfolded quoted text across re-renders (`toggle` does not
+  // bubble, so it is caught on the way down).
+  main.addEventListener("toggle", function (ev) {
+    var key = ev.target.getAttribute && ev.target.getAttribute("data-quote");
+    if (key) { if (ev.target.open) { openQuotes[key] = true; } else { delete openQuotes[key]; } }
+  }, true);
+
   main.addEventListener("dblclick", function (ev) {
+    if (ev.target.closest(".mail")) { return; }
     if (ev.target.closest("[data-key]")) { openCurrent(); }
   });
 
