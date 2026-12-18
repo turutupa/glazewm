@@ -85,8 +85,11 @@ impl CardSwap {
     }
   }
 
-  /// Gets the thumbnails to draw at eased `progress` (`0.0` to `1.0`, and
-  /// beyond `1.0` for overshooting easings), from the bottom up.
+  /// Gets the thumbnails to draw at eased `progress` (`0.0` to `1.0`),
+  /// from the bottom up.
+  ///
+  /// Progress past `1.0` draws the end: an overshooting window would be
+  /// cut off at the edge of the overlay, and uncover what's under it.
   #[must_use]
   pub fn layers(&self, progress: f32) -> Vec<ThumbnailLayer> {
     self
@@ -120,7 +123,7 @@ impl CardSwap {
       window.start.clone()
     };
 
-    interpolate_rect(&start, &window.target, progress)
+    interpolate_rect(&start, &window.target, progress.min(1.0))
   }
 
   /// Gets the screen rect that the swap draws in: everywhere the windows
@@ -327,6 +330,16 @@ mod tests {
       .collect::<Vec<_>>();
 
     assert!(lefts.windows(2).all(|pair| pair[0] > pair[1]), "{lefts:?}");
+  }
+
+  #[test]
+  fn nothing_is_drawn_past_its_target() {
+    for swap in [deal(true), deal(false)] {
+      for window in swap.windows() {
+        let id = window.window_id.0;
+        assert_eq!(rect_of(&swap, id, 1.1).as_ref(), Some(&window.target));
+      }
+    }
   }
 
   #[test]

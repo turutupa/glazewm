@@ -475,7 +475,14 @@ fn begin_card_swap(
     pending.window_id,
     AnimationKind::CardSwap,
     pending.duration,
-    config.value.animations.accordion_focus.easing,
+    // An overshooting card would be cut off at the accordion's edge, and
+    // show what's under it where it pulled away from the other edge.
+    config
+      .value
+      .animations
+      .accordion_focus
+      .easing
+      .without_overshoot(),
     card_swap_steps(Arc::clone(&overlay), pending.swap),
   );
 

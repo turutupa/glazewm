@@ -54,6 +54,18 @@ impl AnimationEasing {
       }
     }
   }
+
+  /// Gets the closest easing that never goes past `1.0`.
+  ///
+  /// For animations that can't overshoot, such as a card swap, whose
+  /// windows would be cut off at the edge of what it draws in.
+  #[must_use]
+  pub fn without_overshoot(self) -> Self {
+    match self {
+      Self::EaseOutBack => Self::EaseOutCubic,
+      other => other,
+    }
+  }
 }
 
 #[cfg(test)]
@@ -110,6 +122,12 @@ mod tests {
       } else {
         assert!(max <= 1.0 + 1e-6, "{easing:?} should not overshoot");
       }
+
+      let max = samples
+        .clone()
+        .map(|t| easing.without_overshoot().apply(t))
+        .fold(f32::MIN, f32::max);
+      assert!(max <= 1.0 + 1e-6, "{easing:?} without overshoot");
     }
   }
 }

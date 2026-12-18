@@ -550,7 +550,8 @@ animations:
     # side it was peeking out on, kept within the accordion).
     style: "fade"
     duration_ms: 150
-    # 'ease_out_back' overshoots slightly, like a card snapping into place.
+    # 'card' never overshoots, so it's cut off nowhere: there
+    # 'ease_out_back' acts like 'ease_out_cubic'.
     easing: "ease_out_quad"
     # Opacity that 'fade' starts from.
     fade_from: "60%"
