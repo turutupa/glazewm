@@ -5,11 +5,11 @@ use wm_common::{
   try_warn, ActiveDrag, ActiveDragOperation, DisplayState,
   FloatingStateConfig, FullscreenStateConfig, HideMethod, WindowState,
 };
+#[cfg(target_os = "windows")]
+use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "macos")]
 use wm_platform::{LengthValue, MouseButton, RectDelta};
 use wm_platform::{NativeWindow, Point, Rect};
-#[cfg(target_os = "windows")]
-use wm_platform::{NativeWindowWindowsExt, RectDelta};
 
 use crate::{
   animations::AnimationKind,
@@ -68,7 +68,16 @@ pub fn handle_window_moved_or_resized(
       let is_maximized = try_warn!(window.native().is_maximized());
 
       if window.native_properties().is_maximized == is_maximized {
-        try_warn!(update_animated_frame(window, is_maximized, state));
+        // The cached frame still follows the animation, since its last
+        // event is ignored like the others. Otherwise, a later duplicate
+        // event for the final position would be mistaken for a real
+        // move, and readers of the cached frame would see a stale one.
+        let frame_position = try_warn!(window.native().frame());
+
+        window.update_native_properties(|properties| {
+          properties.frame = frame_position;
+        });
+
         return Ok(());
       }
 
@@ -659,86 +668,6 @@ fn update_drag_state(
   Ok(())
 }
 
-/// Updates the cached frame of a window from an event caused by its own
-/// move animation.
-///
-/// The cache has to follow the animation: when the animation's last event
-/// arrives, it's ignored like the others, so it's the only chance to
-/// cache where the window ended up. Otherwise, a later duplicate event
-/// for that position would be mistaken for a real move, and anything
-/// reading the cached frame would see where the window was before.
-///
-/// # Platform-specific
-///
-/// - Windows: in-between frames are cached from the window's outer frame
-///   and its cached shadow borders, which saves a query of the frame on
-///   every frame of the animation. The window's actual frame is read once
-///   the window reaches the animation's target, and for every event after
-///   the animation ended.
-fn update_animated_frame(
-  window: &WindowContainer,
-  // LINT: `is_maximized` and `state` are only used on Windows.
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-  is_maximized: bool,
-  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-  state: &WmState,
-) -> anyhow::Result<()> {
-  #[cfg(target_os = "windows")]
-  let estimate = {
-    let native = window.native();
-
-    estimated_animation_frame(
-      &native.frame_with_shadows()?,
-      state
-        .animations
-        .target(native.id(), AnimationKind::Move)
-        .as_ref(),
-      &window.native_properties().shadow_borders,
-      is_maximized,
-    )
-  };
-
-  #[cfg(not(target_os = "windows"))]
-  let estimate = None;
-
-  let frame = match estimate {
-    Some(frame) => frame,
-    None => window.native().frame()?,
-  };
-
-  window.update_native_properties(|properties| {
-    properties.frame = frame;
-  });
-
-  Ok(())
-}
-
-/// Estimates a window's frame during its move animation from its outer
-/// frame (including shadow borders), without querying the frame itself.
-///
-/// `target` is the outer frame that the running animation moves the
-/// window to, or `None` once the animation has ended.
-///
-/// Returns `None` if the actual frame should be read instead: once the
-/// animation has ended or the window has reached its target (so that the
-/// cached frame ends up exact), or if the window is maximized (its cached
-/// shadow borders are from when it was last not maximized).
-#[cfg(target_os = "windows")]
-fn estimated_animation_frame(
-  outer_frame: &Rect,
-  target: Option<&Rect>,
-  shadow_borders: &RectDelta,
-  is_maximized: bool,
-) -> Option<Rect> {
-  let target = target?;
-
-  if is_maximized || outer_frame == target {
-    return None;
-  }
-
-  Some(outer_frame.apply_delta(&shadow_borders.inverse(), None))
-}
-
 /// Gets whether the window is in the corner of the monitor.
 fn is_in_corner(window_frame: &Rect, monitor_rect: &Rect) -> bool {
   // Visible portion of the window used when positioning windows in the
@@ -789,79 +718,5 @@ mod tests {
     let frame = Rect::from_xy(100, 100, 800, 600);
 
     assert!(!is_in_corner(&frame, &monitor));
-  }
-
-  #[cfg(target_os = "windows")]
-  mod animation_frames {
-    use wm_platform::{LengthValue, Rect, RectDelta};
-
-    use super::super::estimated_animation_frame;
-
-    /// Shadow borders as on Windows 11: none at the top.
-    fn shadow_borders() -> RectDelta {
-      RectDelta::new(
-        LengthValue::from_px(7),
-        LengthValue::from_px(0),
-        LengthValue::from_px(7),
-        LengthValue::from_px(7),
-      )
-    }
-
-    #[test]
-    fn in_between_frame_is_outer_frame_without_shadows() {
-      let outer = Rect::from_ltrb(93, 100, 907, 707);
-      let target = Rect::from_ltrb(493, 100, 1307, 707);
-
-      assert_eq!(
-        estimated_animation_frame(
-          &outer,
-          Some(&target),
-          &shadow_borders(),
-          false
-        ),
-        Some(Rect::from_ltrb(100, 100, 900, 700))
-      );
-    }
-
-    #[test]
-    fn frame_at_target_is_read() {
-      let target = Rect::from_ltrb(493, 100, 1307, 707);
-
-      assert_eq!(
-        estimated_animation_frame(
-          &target,
-          Some(&target),
-          &shadow_borders(),
-          false
-        ),
-        None
-      );
-    }
-
-    #[test]
-    fn frame_after_animation_ended_is_read() {
-      let outer = Rect::from_ltrb(93, 100, 907, 707);
-
-      assert_eq!(
-        estimated_animation_frame(&outer, None, &shadow_borders(), false),
-        None
-      );
-    }
-
-    #[test]
-    fn maximized_frame_is_read() {
-      let outer = Rect::from_ltrb(93, 100, 907, 707);
-      let target = Rect::from_ltrb(493, 100, 1307, 707);
-
-      assert_eq!(
-        estimated_animation_frame(
-          &outer,
-          Some(&target),
-          &shadow_borders(),
-          true
-        ),
-        None
-      );
-    }
   }
 }
