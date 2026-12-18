@@ -5,7 +5,9 @@ use wm_platform::{
   Color, NativeWindow, NativeWindowWindowsExt, OpacityValue, WS_EX_LAYERED,
 };
 
-use super::{interpolate_color, interpolate_f32, AnimationSteps};
+use super::{
+  interpolate_color, interpolate_f32, AnimationSteps, LastSent,
+};
 
 /// Border color that the `glow` effect fades towards when the focused
 /// window has no border color configured. Close to the default Windows 11
@@ -67,16 +69,18 @@ pub fn focus_animation(
   let frame_fade = fade.clone();
   let frame_glow = glow.clone();
   let native = native.clone();
+  let mut fade_sent = LastSent::new();
+  let mut glow_sent = LastSent::new();
 
   let steps = AnimationSteps {
     frame: Box::new(move |eased| {
-      let fade_res = frame_fade
-        .as_ref()
-        .map_or(Ok(()), |fade| fade.draw(&frame_native, eased));
+      let fade_res = frame_fade.as_ref().map_or(Ok(()), |fade| {
+        fade.draw(&frame_native, eased, &mut fade_sent)
+      });
 
-      let glow_res = frame_glow
-        .as_ref()
-        .map_or(Ok(()), |glow| glow.draw(&frame_native, eased));
+      let glow_res = frame_glow.as_ref().map_or(Ok(()), |glow| {
+        glow.draw(&frame_native, eased, &mut glow_sent)
+      });
 
       // A single effect can fail without the window being gone (e.g.
       // border colors are unsupported on Windows 10), in which case the
@@ -163,13 +167,23 @@ impl FadeEffect {
     })
   }
 
-  /// Draws the frame for the eased progress.
-  fn draw(&self, native: &NativeWindow, eased: f32) -> anyhow::Result<()> {
-    let opacity =
-      interpolate_f32(self.from, self.to, eased).clamp(self.from, self.to);
+  /// Draws the frame for the eased progress, unless the window already has
+  /// its alpha (as last sent in `sent`).
+  fn draw(
+    &self,
+    native: &NativeWindow,
+    eased: f32,
+    sent: &mut LastSent<u8>,
+  ) -> anyhow::Result<()> {
+    let opacity = OpacityValue(
+      interpolate_f32(self.from, self.to, eased).clamp(self.from, self.to),
+    );
 
-    native.set_transparency(&OpacityValue(opacity))?;
-    Ok(())
+    // The window only takes the opacity as an alpha byte.
+    sent.send(opacity.to_alpha(), |_| {
+      native.set_transparency(&opacity)?;
+      Ok(())
+    })
   }
 
   /// Sets the window's final opacity.
@@ -207,13 +221,21 @@ impl GlowEffect {
     }
   }
 
-  /// Draws the frame for the eased progress.
-  fn draw(&self, native: &NativeWindow, eased: f32) -> anyhow::Result<()> {
+  /// Draws the frame for the eased progress, unless the border already has
+  /// its color (as last sent in `sent`, by channel).
+  fn draw(
+    &self,
+    native: &NativeWindow,
+    eased: f32,
+    sent: &mut LastSent<[u8; 4]>,
+  ) -> anyhow::Result<()> {
     let to = self.to.as_ref().unwrap_or(&NEUTRAL_BORDER);
     let color = interpolate_color(&self.from, to, eased);
 
-    native.set_border_color(Some(&color))?;
-    Ok(())
+    sent.send([color.r, color.g, color.b, color.a], |_| {
+      native.set_border_color(Some(&color))?;
+      Ok(())
+    })
   }
 
   /// Sets the window's final border color.

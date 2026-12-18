@@ -178,6 +178,22 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn shadow_borders(&self) -> crate::Result<RectDelta>;
 
+  /// Same as [`NativeWindowWindowsExt::shadow_borders`], but uses the
+  /// given frame (as returned by [`NativeWindow::frame`]) instead of
+  /// reading it again.
+  ///
+  /// Saves a query of the window's frame when the caller just read it.
+  /// `frame` must be current, or the returned borders are off by however
+  /// much the window has moved since.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn shadow_borders_from_frame(
+    &self,
+    frame: &Rect,
+  ) -> crate::Result<RectDelta>;
+
   /// Gets the delta between the window's frame and its client area. This
   /// is the visible part of the window's non-client area (e.g. its title
   /// bar and resize borders).
@@ -186,6 +202,22 @@ pub trait NativeWindowWindowsExt {
   ///
   /// This method is only available on Windows.
   fn frame_borders(&self) -> crate::Result<RectDelta>;
+
+  /// Same as [`NativeWindowWindowsExt::frame_borders`], but uses the given
+  /// frame (as returned by [`NativeWindow::frame`]) instead of reading it
+  /// again.
+  ///
+  /// Saves a query of the window's frame when the caller just read it.
+  /// `frame` must be current, or the returned borders are off by however
+  /// much the window has moved since.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn frame_borders_from_frame(
+    &self,
+    frame: &Rect,
+  ) -> crate::Result<RectDelta>;
 
   /// Whether the window has an owner window.
   ///
@@ -384,8 +416,22 @@ impl NativeWindowWindowsExt for NativeWindow {
     self.inner.shadow_borders()
   }
 
+  fn shadow_borders_from_frame(
+    &self,
+    frame: &Rect,
+  ) -> crate::Result<RectDelta> {
+    self.inner.shadow_borders_from_frame(frame)
+  }
+
   fn frame_borders(&self) -> crate::Result<RectDelta> {
     self.inner.frame_borders()
+  }
+
+  fn frame_borders_from_frame(
+    &self,
+    frame: &Rect,
+  ) -> crate::Result<RectDelta> {
+    self.inner.frame_borders_from_frame(frame)
   }
 
   fn has_owner_window(&self) -> bool {

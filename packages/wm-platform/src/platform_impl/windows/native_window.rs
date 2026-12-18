@@ -359,8 +359,15 @@ impl NativeWindow {
   // TODO: Return tuple of (left, top, right, bottom) instead of
   // `RectDelta`.
   pub(crate) fn shadow_borders(&self) -> crate::Result<RectDelta> {
+    self.shadow_borders_from_frame(&self.frame()?)
+  }
+
+  /// Implements [`NativeWindowWindowsExt::shadow_borders_from_frame`].
+  pub(crate) fn shadow_borders_from_frame(
+    &self,
+    frame_pos: &Rect,
+  ) -> crate::Result<RectDelta> {
     let border_pos = self.frame_with_shadows()?;
-    let frame_pos = self.frame()?;
 
     Ok(RectDelta::new(
       LengthValue::from_px(frame_pos.left - border_pos.left),
@@ -372,8 +379,14 @@ impl NativeWindow {
 
   /// Implements [`NativeWindowWindowsExt::frame_borders`].
   pub(crate) fn frame_borders(&self) -> crate::Result<RectDelta> {
-    let frame_pos = self.frame()?;
+    self.frame_borders_from_frame(&self.frame()?)
+  }
 
+  /// Implements [`NativeWindowWindowsExt::frame_borders_from_frame`].
+  pub(crate) fn frame_borders_from_frame(
+    &self,
+    frame_pos: &Rect,
+  ) -> crate::Result<RectDelta> {
     let mut client_rect = RECT::default();
     // SAFETY: `client_rect` is a valid, writable `RECT` for the call.
     unsafe { GetClientRect(self.hwnd(), &raw mut client_rect) }?;

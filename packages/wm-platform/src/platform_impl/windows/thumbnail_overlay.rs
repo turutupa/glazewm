@@ -48,9 +48,22 @@ pub(crate) struct ThumbnailOverlay {
   /// if it could be registered.
   background: Option<isize>,
 
-  /// Registered thumbnails as (source window handle, thumbnail handle),
-  /// from the bottom up.
-  thumbnails: Vec<(isize, isize)>,
+  /// Registered thumbnails, from the bottom up.
+  thumbnails: Vec<Thumbnail>,
+}
+
+/// A thumbnail registered on the overlay.
+struct Thumbnail {
+  /// Handle of the window that the thumbnail shows.
+  source: isize,
+
+  /// Handle of the thumbnail.
+  handle: isize,
+
+  /// Screen rect that the thumbnail was last drawn at, or `None` if it
+  /// hasn't been drawn yet. DWM keeps a thumbnail's properties until they
+  /// are updated, so drawing it at the same rect again is skipped.
+  drawn: Option<Rect>,
 }
 
 impl ThumbnailOverlay {
@@ -95,7 +108,7 @@ impl ThumbnailOverlay {
     let thumbnail =
       unsafe { DwmRegisterThumbnail(HWND(self.handle), desktop.hwnd()) }?;
 
-    let properties = self.properties(&desktop_rect);
+    let properties = thumbnail_properties(&self.bounds, &desktop_rect);
 
     // SAFETY: `properties` outlives the call, which only reads it.
     if let Err(err) = unsafe {
@@ -107,27 +120,6 @@ impl ThumbnailOverlay {
     }
 
     Ok(thumbnail)
-  }
-
-  /// Gets the thumbnail properties that draw a thumbnail at `rect`, in
-  /// screen coordinates.
-  fn properties(&self, rect: &Rect) -> DWM_THUMBNAIL_PROPERTIES {
-    DWM_THUMBNAIL_PROPERTIES {
-      dwFlags: DWM_TNP_RECTDESTINATION
-        | DWM_TNP_VISIBLE
-        | DWM_TNP_OPACITY
-        | DWM_TNP_SOURCECLIENTAREAONLY,
-      rcDestination: RECT {
-        left: rect.left - self.bounds.left,
-        top: rect.top - self.bounds.top,
-        right: rect.right - self.bounds.left,
-        bottom: rect.bottom - self.bounds.top,
-      },
-      rcSource: RECT::default(),
-      opacity: 255,
-      fVisible: BOOL::from(true),
-      fSourceClientAreaOnly: BOOL::from(false),
-    }
   }
 
   /// Implements [`crate::ThumbnailOverlay::draw`].
@@ -145,7 +137,7 @@ impl ThumbnailOverlay {
     if self
       .thumbnails
       .iter()
-      .map(|(source, _)| *source)
+      .map(|thumbnail| thumbnail.source)
       .ne(sources.iter().copied())
     {
       self.unregister_all();
@@ -153,20 +145,36 @@ impl ThumbnailOverlay {
       for source in sources {
         // SAFETY: Both handles are windows; an invalid one makes the call
         // fail, which is returned as an error.
-        let thumbnail = unsafe {
+        let handle = unsafe {
           DwmRegisterThumbnail(HWND(self.handle), HWND(source))
         }?;
-        self.thumbnails.push((source, thumbnail));
+
+        self.thumbnails.push(Thumbnail {
+          source,
+          handle,
+          drawn: None,
+        });
       }
     }
 
-    for (layer, (_, thumbnail)) in layers.iter().zip(&self.thumbnails) {
-      let properties = self.properties(&layer.rect);
+    let bounds = &self.bounds;
+
+    for (layer, thumbnail) in layers.iter().zip(&mut self.thumbnails) {
+      if thumbnail.drawn.as_ref() == Some(&layer.rect) {
+        continue;
+      }
+
+      let properties = thumbnail_properties(bounds, &layer.rect);
 
       // SAFETY: `properties` outlives the call, which only reads it.
       unsafe {
-        DwmUpdateThumbnailProperties(*thumbnail, &raw const properties)
+        DwmUpdateThumbnailProperties(
+          thumbnail.handle,
+          &raw const properties,
+        )
       }?;
+
+      thumbnail.drawn = Some(layer.rect.clone());
     }
 
     Ok(())
@@ -225,13 +233,38 @@ impl ThumbnailOverlay {
 
   /// Unregisters all thumbnails.
   fn unregister_all(&mut self) {
-    for (_, thumbnail) in self.thumbnails.drain(..) {
+    for thumbnail in self.thumbnails.drain(..) {
       // SAFETY: Each thumbnail handle is unregistered once, as it is
       // drained from the list.
-      if let Err(err) = unsafe { DwmUnregisterThumbnail(thumbnail) } {
+      if let Err(err) = unsafe { DwmUnregisterThumbnail(thumbnail.handle) }
+      {
         tracing::warn!("Failed to unregister thumbnail: {err}");
       }
     }
+  }
+}
+
+/// Gets the thumbnail properties that draw a thumbnail at `rect`, in
+/// screen coordinates, on an overlay that covers `bounds`.
+fn thumbnail_properties(
+  bounds: &Rect,
+  rect: &Rect,
+) -> DWM_THUMBNAIL_PROPERTIES {
+  DWM_THUMBNAIL_PROPERTIES {
+    dwFlags: DWM_TNP_RECTDESTINATION
+      | DWM_TNP_VISIBLE
+      | DWM_TNP_OPACITY
+      | DWM_TNP_SOURCECLIENTAREAONLY,
+    rcDestination: RECT {
+      left: rect.left - bounds.left,
+      top: rect.top - bounds.top,
+      right: rect.right - bounds.left,
+      bottom: rect.bottom - bounds.top,
+    },
+    rcSource: RECT::default(),
+    opacity: 255,
+    fVisible: BOOL::from(true),
+    fSourceClientAreaOnly: BOOL::from(false),
   }
 }
 

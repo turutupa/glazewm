@@ -6,7 +6,7 @@ use wm_platform::{
   SWP_NOZORDER,
 };
 
-use super::{interpolate_rect, AnimationSteps, FinishFn};
+use super::{interpolate_rect, AnimationSteps, FinishFn, LastSent};
 
 /// Builds the steps of an animation that moves a window from `from` to
 /// `to`.
@@ -42,10 +42,13 @@ pub fn move_animation_steps(
     }) as FinishFn
   });
 
+  let mut last_sent = LastSent::new();
+
   AnimationSteps {
     frame: Box::new(move |eased| {
-      let rect = interpolate_rect(&from, &frame_to, eased);
-      set_frame(&frame_native, &rect, animate_size)
+      last_sent.send(interpolate_rect(&from, &frame_to, eased), |rect| {
+        set_frame(&frame_native, rect, animate_size)
+      })
     }),
     finish: Box::new(move || {
       if let Err(err) = set_frame(&native, &to, true) {

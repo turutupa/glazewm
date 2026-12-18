@@ -41,6 +41,54 @@ pub fn handle_window_moved_or_resized(
 ) -> anyhow::Result<()> {
   let found_window = state.window_from_native(native_window);
 
+  // Whether the window's maximized state was already read while checking
+  // for an animation frame.
+  let mut read_is_maximized = None;
+
+  // Ignore events caused by the window's own move animation. Its
+  // in-between frames would otherwise be mistaken for the window being
+  // moved by the user or the app (e.g. a fullscreen window that's still
+  // growing would be restored from fullscreen). These arrive at up to the
+  // animation's frame rate for every moving window, so they're dropped
+  // before any other work. A window that got maximized or restored
+  // meanwhile wasn't moved by the animation, so the animation is stopped
+  // and the event handled.
+  if !is_interactive_start
+    && state
+      .animations
+      .is_animating(native_window.id(), AnimationKind::Move)
+  {
+    let Some(window) = &found_window else {
+      return Ok(());
+    };
+
+    let is_dragging = !state.is_paused && window.active_drag().is_some();
+
+    if !is_dragging {
+      let is_maximized = try_warn!(window.native().is_maximized());
+
+      if window.native_properties().is_maximized == is_maximized {
+        // The cached frame still follows the animation, since its last
+        // event is ignored like the others. Otherwise, a later duplicate
+        // event for the final position would be mistaken for a real
+        // move, and readers of the cached frame would see a stale one.
+        let frame_position = try_warn!(window.native().frame());
+
+        window.update_native_properties(|properties| {
+          properties.frame = frame_position;
+        });
+
+        return Ok(());
+      }
+
+      state
+        .animations
+        .cancel(window.native().id(), AnimationKind::Move);
+
+      read_is_maximized = Some(is_maximized);
+    }
+  }
+
   // A preview that outlived its drag is never reused (e.g. by a new drag
   // starting on the same window).
   clear_invalid_drag_preview(state);
@@ -84,27 +132,10 @@ pub fn handle_window_moved_or_resized(
     }
 
     let old_is_maximized = window.native_properties().is_maximized;
-    let is_maximized = try_warn!(window.native().is_maximized());
-
-    // Ignore events caused by the window's own move animation. Its
-    // in-between frames would otherwise be mistaken for the window being
-    // moved by the user or the app (e.g. a fullscreen window that's still
-    // growing would be restored from fullscreen). A window that got
-    // maximized or restored meanwhile wasn't moved by the animation, so
-    // the animation is stopped and the event handled.
-    if !is_interactive_start
-      && state
-        .animations
-        .is_animating(window.native().id(), AnimationKind::Move)
-    {
-      if old_is_maximized == is_maximized {
-        return Ok(());
-      }
-
-      state
-        .animations
-        .cancel(window.native().id(), AnimationKind::Move);
-    }
+    let is_maximized = match read_is_maximized {
+      Some(is_maximized) => is_maximized,
+      None => try_warn!(window.native().is_maximized()),
+    };
 
     // Ignore duplicate move/resize events. Window position changes can
     // trigger multiple events. For example, restoring from maximized can
@@ -123,11 +154,19 @@ pub fn handle_window_moved_or_resized(
     // If the window is not maximized, update its cached shadow and frame
     // borders. Maximized windows temporarily have 0 shadow borders and
     // can have different frame borders, in which case we should use their
-    // previous values for redraws.
+    // previous values for redraws. The frame that was just read is reused
+    // rather than read again for each.
     #[cfg(target_os = "windows")]
     {
-      let shadow_borders = try_warn!(window.native().shadow_borders());
-      let frame_borders = try_warn!(window.native().frame_borders());
+      let (shadow_borders, frame_borders) = {
+        let native = window.native();
+
+        (
+          try_warn!(native.shadow_borders_from_frame(&frame_position)),
+          try_warn!(native.frame_borders_from_frame(&frame_position)),
+        )
+      };
+
       if !is_maximized {
         window.update_native_properties(|properties| {
           properties.shadow_borders = shadow_borders;
@@ -537,7 +576,8 @@ fn update_drag_state(
 
         let cursor = state.dispatcher.cursor_position();
 
-        if !has_preview {
+        // The preview is only looked up again if it was just started.
+        let has_preview = has_preview || {
           // The window follows the cursor, so the cursor grabbed the
           // window where it is now, minus how far the window moved.
           let started = cursor
@@ -553,12 +593,16 @@ fn update_drag_state(
               start_drag_preview(tiling_window, &grab_point, state)
             });
 
-          if let Err(err) = started {
-            tracing::warn!("Failed to start drag preview: {err}");
+          match started {
+            Ok(()) => state.drag_preview_window_id() == Some(window.id()),
+            Err(err) => {
+              tracing::warn!("Failed to start drag preview: {err}");
+              false
+            }
           }
-        }
+        };
 
-        if state.drag_preview_window_id() == Some(window.id()) {
+        if has_preview {
           let cursor = cursor?;
 
           match update_drag_preview(

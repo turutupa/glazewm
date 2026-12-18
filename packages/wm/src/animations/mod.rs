@@ -76,6 +76,43 @@ fn interpolate_color(from: &Color, to: &Color, eased: f32) -> Color {
   }
 }
 
+/// Value last sent to a window by an animation's frames.
+///
+/// Slow parts of an easing (and small changes) round to the same value
+/// over several frames. Sending it again changes nothing on screen, so
+/// frames skip it.
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct LastSent<T> {
+  value: Option<T>,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl<T: PartialEq> LastSent<T> {
+  /// Creates a tracker with nothing sent yet.
+  fn new() -> Self {
+    Self { value: None }
+  }
+
+  /// Sends `value` with `send`, unless it's exactly the value last sent.
+  ///
+  /// The value is only remembered once `send` succeeds, so a failed send
+  /// is tried again on the next frame.
+  fn send<E>(
+    &mut self,
+    value: T,
+    send: impl FnOnce(&T) -> Result<(), E>,
+  ) -> Result<(), E> {
+    if self.value.as_ref() == Some(&value) {
+      return Ok(());
+    }
+
+    send(&value)?;
+    self.value = Some(value);
+    Ok(())
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use wm_common::{
@@ -84,7 +121,48 @@ mod tests {
   };
   use wm_platform::{Color, Rect};
 
-  use super::{interpolate_color, interpolate_i32, interpolate_rect};
+  use super::{
+    interpolate_color, interpolate_i32, interpolate_rect, LastSent,
+  };
+
+  #[test]
+  fn last_sent_skips_only_identical_values() {
+    let mut last = LastSent::new();
+    let mut sent = Vec::new();
+
+    for value in [1, 1, 2, 2, 2, 1] {
+      last
+        .send(value, |value| {
+          sent.push(*value);
+          Ok::<(), ()>(())
+        })
+        .expect("send");
+    }
+
+    assert_eq!(sent, vec![1, 2, 1]);
+  }
+
+  #[test]
+  fn last_sent_retries_after_failed_send() {
+    let mut last = LastSent::new();
+    let mut attempts = 0;
+
+    assert!(last
+      .send(5, |_| {
+        attempts += 1;
+        Err(())
+      })
+      .is_err());
+
+    last
+      .send(5, |_| {
+        attempts += 1;
+        Ok::<(), ()>(())
+      })
+      .expect("send");
+
+    assert_eq!(attempts, 2, "failed value isn't remembered");
+  }
 
   #[test]
   fn interpolates_rects() {

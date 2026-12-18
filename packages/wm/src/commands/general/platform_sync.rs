@@ -1169,7 +1169,7 @@ fn redraw_containers(
   #[cfg(target_os = "windows")]
   for (window, _) in &front_z_orders {
     if let Some(z_order) = z_order_of(window) {
-      tracing::info!("Updating window z-order: {window}");
+      tracing::debug!("Updating window z-order: {window}");
 
       if let Err(err) = window.native().set_z_order(&z_order) {
         tracing::warn!("Failed to set window z-order: {}", err);

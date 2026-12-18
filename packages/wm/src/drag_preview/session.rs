@@ -52,8 +52,13 @@ use crate::{
 /// State of an in-progress drag preview.
 #[derive(Debug)]
 pub struct DragPreview {
-  /// ID of the dragged window.
-  window_id: Uuid,
+  /// The dragged window.
+  ///
+  /// Kept as a handle rather than an ID so that checking the preview's
+  /// validity doesn't need a search of the whole tree. The window
+  /// changing state (e.g. to floating) replaces this container with a new
+  /// one, which leaves this handle detached.
+  window: TilingWindow,
 
   /// Exact snapshot of the touched workspaces with the window at its
   /// origin.
@@ -89,7 +94,7 @@ impl DragPreview {
   /// Gets the ID of the dragged window.
   #[must_use]
   pub fn window_id(&self) -> Uuid {
-    self.window_id
+    self.window.id()
   }
 
   /// Gets when the preview should be re-evaluated even without cursor
@@ -106,12 +111,25 @@ impl DragPreview {
   /// `clear_invalid_drag_preview`). A new drag can only start once the
   /// previous one ended (its drag state was cleared), so a preview can't
   /// carry over from one drag to the next.
+  ///
+  /// The window is in the tree if its chain of ancestors ends at the
+  /// root, which takes time proportional to the tree's depth rather than
+  /// its size. A window that is no longer tiling has been replaced by a
+  /// new container (see `update_window_state`), so this one is detached.
   #[must_use]
   pub fn is_valid(&self, state: &WmState) -> bool {
-    state
-      .container_by_id(self.window_id)
-      .and_then(|container| container.as_tiling_window().cloned())
-      .is_some_and(|window| window.active_drag().is_some())
+    self.window.active_drag().is_some()
+      && self
+        .window
+        .ancestors()
+        .last()
+        .is_some_and(|root| root.id() == state.root_container.id())
+  }
+
+  /// Gets the dragged window if the preview is still valid (see
+  /// `DragPreview::is_valid`).
+  fn valid_window(&self, state: &WmState) -> Option<TilingWindow> {
+    self.is_valid(state).then(|| self.window.clone())
   }
 
   /// Gets the workspaces touched by the preview.
@@ -125,10 +143,9 @@ impl DragPreview {
     let frozen = self
       .layouts
       .iter()
-      .map(|layout| (layout.workspace.id, layout.monitor_rect.clone()))
-      .collect::<Vec<_>>();
+      .map(|layout| (layout.workspace.id, layout.monitor_rect.clone()));
 
-    displayed_workspaces(state) == frozen
+    displayed_workspaces(state).eq(frozen)
   }
 
   /// Enables the origin zone only while the origin workspace is
@@ -145,15 +162,13 @@ impl DragPreview {
 
 /// Gets the displayed workspace IDs with their monitor's rect, in
 /// monitor order (the same order as `displayed_layouts`).
-fn displayed_workspaces(state: &WmState) -> Vec<(Uuid, Rect)> {
-  state
-    .monitors()
-    .iter()
-    .filter_map(|monitor| {
-      let workspace = monitor.displayed_workspace()?;
-      Some((workspace.id(), monitor.to_rect().ok()?))
-    })
-    .collect()
+fn displayed_workspaces(
+  state: &WmState,
+) -> impl Iterator<Item = (Uuid, Rect)> {
+  state.monitors().into_iter().filter_map(|monitor| {
+    let workspace = monitor.displayed_workspace()?;
+    Some((workspace.id(), monitor.to_rect().ok()?))
+  })
 }
 
 /// Gets the focused monitor order and the displayed workspaces. If it's
@@ -166,9 +181,7 @@ fn focus_context(state: &WmState) -> Vec<Uuid> {
   monitor_order
     .into_iter()
     .chain(
-      displayed_workspaces(state)
-        .into_iter()
-        .map(|(workspace_id, _)| workspace_id),
+      displayed_workspaces(state).map(|(workspace_id, _)| workspace_id),
     )
     .collect()
 }
@@ -731,11 +744,10 @@ fn refresh(
 
 /// Gets the dragged window of the preview, if the preview is valid.
 fn preview_window(state: &WmState) -> Option<TilingWindow> {
-  let window_id = state.drag_preview_window_id()?;
-
   state
-    .container_by_id(window_id)
-    .and_then(|container| container.as_tiling_window().cloned())
+    .drag_preview
+    .as_ref()
+    .and_then(|preview| preview.valid_window(state))
 }
 
 /// Moves the window to a preview target.
@@ -916,7 +928,7 @@ pub fn start_drag_preview(
   let snapshot = snapshot(window, grab_point, state)?;
 
   let mut preview = DragPreview {
-    window_id: window.id(),
+    window: window.clone(),
     tracker: tracker_for(&snapshot),
     checkpoint: snapshot.checkpoint,
     origin_workspace: snapshot.workspace,
@@ -1210,8 +1222,11 @@ pub fn discard_drag_preview(state: &mut WmState) -> anyhow::Result<()> {
     return Ok(());
   };
 
+  // Looked up by ID rather than using the preview's handle: a window
+  // that left tiling was replaced by a new container, and the detached
+  // handle must not be put back in the tree.
   let window = state
-    .container_by_id(preview.window_id)
+    .container_by_id(preview.window_id())
     .and_then(|container| container.as_tiling_window().cloned());
 
   if let Some(window) = &window {
@@ -1277,11 +1292,12 @@ mod tests {
   use std::time::Duration;
 
   use tokio::sync::mpsc;
-  use wm_common::ActiveDrag;
+  use wm_common::{ActiveDrag, FloatingStateConfig, WindowState};
   use wm_platform::Dispatcher;
 
   use super::*;
   use crate::{
+    commands::container::replace_container,
     models::{Monitor, NonTilingWindow, SplitContainer, TilingContainer},
     traits::TilingSizeGetters,
   };
@@ -2687,6 +2703,49 @@ mod tests {
 
     assert!(state.drag_preview.is_none());
     assert_eq!(describe(&workspace.clone().into(), &names), "H[a x b]");
+  }
+
+  /// The preview's window handle stops being valid once the window is
+  /// replaced by a non-tiling container with the same ID, even though
+  /// the replacement is still dragged.
+  #[test]
+  fn preview_of_replaced_window_is_invalid() {
+    let (mut state, workspace, [_a, x, _b]) = three_windows();
+
+    start(&x, &mut state);
+    assert_eq!(state.drag_preview_window_id(), Some(x.id()));
+
+    let floating = x.to_non_tiling(
+      WindowState::Floating(FloatingStateConfig::default()),
+      None,
+    );
+    floating.set_active_drag(x.active_drag());
+    replace_container(&floating.into(), &workspace.into(), x.index())
+      .expect("Replace should work.");
+
+    assert!(x.is_detached());
+    assert_eq!(state.drag_preview_window_id(), None);
+    assert_eq!(state.drag_preview_deadline(), None);
+  }
+
+  /// The preview stops being valid once the window's workspace is taken
+  /// out of the tree, even though the window itself is still attached to
+  /// the workspace.
+  #[test]
+  fn preview_in_detached_workspace_is_invalid() {
+    let (mut state, workspace, [_a, x, _b]) = three_windows();
+
+    start(&x, &mut state);
+    assert_eq!(state.drag_preview_window_id(), Some(x.id()));
+
+    let monitor = workspace.parent().expect("Workspace has a monitor.");
+    *workspace.borrow_parent_mut() = None;
+    monitor
+      .borrow_children_mut()
+      .retain(|child| child.id() != workspace.id());
+
+    assert!(!x.is_detached());
+    assert_eq!(state.drag_preview_window_id(), None);
   }
 
   #[test]
