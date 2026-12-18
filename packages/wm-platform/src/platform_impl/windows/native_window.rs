@@ -939,7 +939,7 @@ pub(crate) fn reset_focus(_dispatcher: &Dispatcher) -> crate::Result<()> {
 /// explorer.exe isn't running, then default to the desktop window below
 /// the wallpaper window.
 #[must_use]
-fn desktop_window() -> NativeWindow {
+pub(crate) fn desktop_window() -> NativeWindow {
   let handle = match unsafe { GetShellWindow() } {
     HWND(0) => unsafe { GetDesktopWindow() },
     handle => handle,

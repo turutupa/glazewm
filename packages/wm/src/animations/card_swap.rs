@@ -1,162 +1,232 @@
 //! Card swap of the newly focused window of an accordion
 //! (`accordion_focus` with `style: card`).
 //!
-//! The window is pulled out on the side it was peeking out on, raised
-//! above the previously focused window at the furthest point, and tucked
-//! back into place on top, like a card moved to the top of a deck.
+//! The switch is drawn on a `ThumbnailOverlay` over the accordion, with
+//! live thumbnails of its windows: the newly focused window slides in on
+//! top of the deck from the side it was peeking out on, like a card dealt
+//! onto a pile, while the other windows shift to their new places beneath
+//! it. The overlay is clipped to the accordion, so the card enters from
+//! its edge and nothing is drawn outside of it.
+//!
+//! The windows stay where they are under the overlay until the swap ends,
+//! and are then put in their final place, so their thumbnails don't show
+//! them repainting at a new size mid-swap.
 
-use std::time::{Duration, Instant};
-
-use uuid::Uuid;
-use wm_common::AnimationEasing;
-#[cfg(target_os = "windows")]
-use wm_platform::{
-  NativeWindow, NativeWindowWindowsExt, Rect, WindowZOrder,
+use std::{
+  sync::{Arc, Mutex},
+  time::Duration,
 };
 
-#[cfg(target_os = "windows")]
-use super::{set_frame, AnimationSteps};
+use wm_platform::{
+  NativeWindow, Rect, ThumbnailLayer, ThumbnailOverlay, WindowId,
+};
 
-/// Progress at which the card is furthest out, and is raised above the
-/// window it was behind.
-pub const CARD_SWAP_RAISE_AT: f32 = 0.45;
+use super::{interpolate_rect, move_animation::set_frame, AnimationSteps};
 
-/// A running card swap, whose window is held behind the previously
-/// focused window until it's raised.
+/// A window drawn by a card swap.
+#[derive(Clone, Debug)]
+pub struct CardSwapWindow {
+  /// ID of the window.
+  pub window_id: WindowId,
+
+  /// Outer frame that the window is drawn at when the swap starts.
+  pub start: Rect,
+
+  /// Outer frame that the window ends at.
+  pub target: Rect,
+}
+
+/// The windows of a card swap and how they move.
 #[derive(Clone, Debug)]
 pub struct CardSwap {
-  /// ID of the window being swapped to the top.
-  pub window_id: Uuid,
+  /// The newly focused window, which slides in on top.
+  pub card: CardSwapWindow,
 
-  /// ID of the window that it stays behind until it's raised.
-  pub behind_id: Uuid,
+  /// Every other window of the accordion.
+  pub others: Vec<CardSwapWindow>,
 
-  /// Outer frame that the swap ends at.
-  pub target: wm_platform::Rect,
+  /// Window IDs from the bottom up, in the order that the swap ends in.
+  /// The card is on top throughout.
+  pub order: Vec<WindowId>,
 
-  /// When the window is raised.
-  pub raise_at: Instant,
+  /// Where the card slides in from, as an offset `(dx, dy)` from its
+  /// target.
+  pub entry: (i32, i32),
 }
 
 impl CardSwap {
-  /// Creates a card swap that starts now and takes `duration`.
+  /// Builds a card swap whose card slides in from the side that it was
+  /// peeking out on, starting at the edge of the previously focused
+  /// window (`prev_start`).
+  ///
+  /// `is_forward` is whether the card comes after the previously focused
+  /// window in the accordion, i.e. peeks out on its right (or bottom).
   #[must_use]
-  // LINT: Card swaps are only started on Windows.
-  #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
   pub fn new(
-    window_id: Uuid,
-    behind_id: Uuid,
-    target: wm_platform::Rect,
-    duration: Duration,
+    card: CardSwapWindow,
+    others: Vec<CardSwapWindow>,
+    order: Vec<WindowId>,
+    prev_start: &Rect,
+    is_horizontal: bool,
+    is_forward: bool,
   ) -> Self {
+    let entry = match (is_horizontal, is_forward) {
+      (true, true) => ((prev_start.right - card.target.left).max(0), 0),
+      (true, false) => ((prev_start.left - card.target.right).min(0), 0),
+      (false, true) => (0, (prev_start.bottom - card.target.top).max(0)),
+      (false, false) => (0, (prev_start.top - card.target.bottom).min(0)),
+    };
+
     Self {
-      window_id,
-      behind_id,
-      target,
-      raise_at: Instant::now() + duration.mul_f32(CARD_SWAP_RAISE_AT),
+      card,
+      others,
+      order,
+      entry,
     }
   }
 
-  /// Whether the window is still to be held behind the other one.
+  /// Gets the thumbnails to draw at eased `progress` (`0.0` to `1.0`, and
+  /// beyond `1.0` for overshooting easings), from the bottom up.
   #[must_use]
-  pub fn is_holding(&self) -> bool {
-    Instant::now() < self.raise_at
+  pub fn layers(&self, progress: f32) -> Vec<ThumbnailLayer> {
+    self
+      .order
+      .iter()
+      .filter_map(|window_id| {
+        let window = self.windows().find(|w| w.window_id == *window_id)?;
+
+        Some(ThumbnailLayer {
+          window_id: *window_id,
+          rect: self.window_rect(window, progress),
+        })
+      })
+      .collect()
+  }
+
+  /// Gets where a window is drawn at eased `progress`.
+  #[must_use]
+  pub fn window_rect(
+    &self,
+    window: &CardSwapWindow,
+    progress: f32,
+  ) -> Rect {
+    let start = if window.window_id == self.card.window_id {
+      let (dx, dy) = self.entry;
+      window.target.translate_to_coordinates(
+        window.target.x() + dx,
+        window.target.y() + dy,
+      )
+    } else {
+      window.start.clone()
+    };
+
+    interpolate_rect(&start, &window.target, progress)
+  }
+
+  /// Gets the screen rect that the swap draws in: everywhere the windows
+  /// of the accordion are at its start and end. The card enters from its
+  /// edge.
+  #[must_use]
+  pub fn bounds(&self) -> Rect {
+    self
+      .windows()
+      .flat_map(|window| [&window.start, &window.target])
+      .fold(self.card.target.clone(), |bounds, rect| bounds.union(rect))
+  }
+
+  /// Iterates over the card and every other window.
+  fn windows(&self) -> impl Iterator<Item = &CardSwapWindow> {
+    std::iter::once(&self.card).chain(&self.others)
   }
 }
 
-/// Gets how far the card is from its target along the accordion, at
-/// `progress` (`0.0` to `1.0`) of the swap.
-///
-/// The card starts `start` pixels away (where it was peeking out), is
-/// pulled `pull` pixels further out on that side until
-/// `CARD_SWAP_RAISE_AT`, and is then tucked in with `tuck_easing`, which
-/// can overshoot the target (e.g. `EaseOutBack`).
-#[must_use]
-// LINT: Card swaps are only animated on Windows.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub fn card_swap_offset(
-  progress: f32,
-  start: i32,
-  pull: i32,
-  tuck_easing: AnimationEasing,
-) -> i32 {
-  // Not pulled out at all on an axis that it wasn't offset on.
-  #[allow(clippy::cast_precision_loss)]
-  let (start, out) =
-    (start as f32, (start + start.signum() * pull) as f32);
-  let progress = progress.clamp(0.0, 1.0);
+/// Overlay that a card swap is drawn on. It's removed once the swap's
+/// animation and every window's placement under it let go of it.
+pub type SharedOverlay = Arc<Mutex<ThumbnailOverlay>>;
 
-  let offset = if progress < CARD_SWAP_RAISE_AT {
-    let eased =
-      AnimationEasing::EaseOutQuad.apply(progress / CARD_SWAP_RAISE_AT);
-    start + (out - start) * eased
-  } else {
-    let eased = tuck_easing
-      .apply((progress - CARD_SWAP_RAISE_AT) / (1.0 - CARD_SWAP_RAISE_AT));
-    out * (1.0 - eased)
-  };
+/// A card swap whose overlay is on screen.
+pub struct ActiveCardSwap {
+  /// Overlay that the swap is drawn on.
+  pub overlay: SharedOverlay,
 
-  #[allow(clippy::cast_possible_truncation)]
-  let offset = offset.round() as i32;
-  offset
+  /// Native IDs of the windows under the overlay.
+  pub window_ids: Vec<WindowId>,
+
+  /// How long the swap lasts.
+  pub duration: Duration,
 }
 
-/// Builds the steps of a card swap of a window into `to`, an outer frame
-/// as passed to `SetWindowPos`.
+/// Builds the steps of a card swap, drawn on `overlay`.
 ///
-/// `(dx, dy)` points from `to` to where the window was peeking out, and
-/// `pull` is how much further out it's pulled. The animation must be
-/// started with `AnimationEasing::Linear`: the path eases itself, with
-/// `tuck_easing` for tucking in.
-///
-/// The first frame also resizes the window to the size of `to`. If the
-/// swap is cancelled, the window is placed at `to` without being raised.
-#[cfg(target_os = "windows")]
+/// The animation holds the overlay until it ends or is cancelled. It's
+/// started with the configured easing, which the frames receive.
 pub fn card_swap_steps(
-  native: NativeWindow,
-  to: Rect,
-  (dx, dy): (i32, i32),
-  pull: i32,
-  tuck_easing: AnimationEasing,
+  overlay: SharedOverlay,
+  swap: CardSwap,
 ) -> AnimationSteps {
-  let frame_native = native.clone();
-  let frame_to = to.clone();
-  let target = to.clone();
-  let mut is_sized = false;
-  let mut is_raised = false;
+  let swap = Arc::new(swap);
+  let finish_swap = Arc::clone(&swap);
+  let finish_overlay = Arc::clone(&overlay);
 
   AnimationSteps {
-    frame: Box::new(move |progress| {
-      let x = card_swap_offset(progress, dx, pull, tuck_easing);
-      let y = card_swap_offset(progress, dy, pull, tuck_easing);
-
-      let rect = Rect::from_xy(
-        frame_to.x() + x,
-        frame_to.y() + y,
-        frame_to.width(),
-        frame_to.height(),
-      );
-
-      set_frame(&frame_native, &rect, !is_sized)?;
-      is_sized = true;
-
-      if !is_raised && progress >= CARD_SWAP_RAISE_AT {
-        frame_native.set_z_order(&WindowZOrder::Normal)?;
-        is_raised = true;
-      }
-
-      Ok(())
-    }),
+    frame: Box::new(move |progress| draw_swap(&overlay, &swap, progress)),
+    // The last frame drawn is short of the end, so the windows are drawn
+    // at their targets before the overlay goes, which is right after:
+    // when the steps are dropped.
     finish: Box::new(move || {
-      if let Err(err) = set_frame(&native, &to, true) {
-        tracing::warn!("Failed to finish card swap: {err}");
+      if let Err(err) = draw_swap(&finish_overlay, &finish_swap, 1.0) {
+        tracing::warn!("Failed to draw end of card swap: {err}");
       }
     }),
-    // A swap cancelled before its end (e.g. by focus moving elsewhere)
-    // still leaves the window in place.
-    finish_on_cancel: true,
-    target: Some(target),
+    finish_on_cancel: false,
+    target: None,
     delay: Duration::ZERO,
+    on_start: None,
+  }
+}
+
+/// Draws a card swap at eased `progress` on its overlay.
+fn draw_swap(
+  overlay: &SharedOverlay,
+  swap: &CardSwap,
+  progress: f32,
+) -> anyhow::Result<()> {
+  overlay
+    .lock()
+    .map_err(|_| anyhow::anyhow!("Card swap overlay lock poisoned."))?
+    .draw(&swap.layers(progress))?;
+
+  Ok(())
+}
+
+/// Builds the steps that put a window under a card swap's overlay in its
+/// final place, once the swap ends. Run as the window's move animation,
+/// with no duration.
+///
+/// Holds the overlay until the window is placed, so the overlay can't be
+/// removed before it. Cancelled steps don't place the window: a cancelled
+/// move is always followed by the window being positioned again.
+pub fn card_swap_placement_steps(
+  native: NativeWindow,
+  target: Rect,
+  swap: &ActiveCardSwap,
+) -> AnimationSteps {
+  let overlay = Arc::clone(&swap.overlay);
+  let placed = target.clone();
+
+  AnimationSteps {
+    frame: Box::new(|_| Ok(())),
+    finish: Box::new(move || {
+      if let Err(err) = set_frame(&native, &placed, true) {
+        tracing::warn!("Failed to place window after card swap: {err}");
+      }
+
+      // Kept until the window is placed.
+      let _ = &overlay;
+    }),
+    finish_on_cancel: false,
+    target: Some(target),
+    delay: swap.duration,
     on_start: None,
   }
 }
@@ -165,110 +235,104 @@ pub fn card_swap_steps(
 mod tests {
   use super::*;
 
-  #[test]
-  fn starts_where_the_window_was_peeking_out() {
-    assert_eq!(
-      card_swap_offset(0.0, 30, 200, AnimationEasing::Linear),
-      30
-    );
-    assert_eq!(
-      card_swap_offset(0.0, -30, 200, AnimationEasing::Linear),
-      -30
-    );
+  fn window(id: isize, start: Rect, target: Rect) -> CardSwapWindow {
+    CardSwapWindow {
+      window_id: WindowId(id),
+      start,
+      target,
+    }
+  }
+
+  /// Three windows of a horizontal accordion: `1` was on top, `2` peeks
+  /// out on its right and is now focused, and `3` peeks out further right.
+  fn deal(is_forward: bool) -> CardSwap {
+    let prev_start = Rect::from_xy(0, 0, 1000, 600);
+
+    CardSwap::new(
+      window(
+        2,
+        Rect::from_xy(80, 0, 960, 600),
+        Rect::from_xy(40, 0, 1000, 600),
+      ),
+      vec![
+        window(1, prev_start.clone(), Rect::from_xy(0, 0, 960, 600)),
+        window(
+          3,
+          Rect::from_xy(120, 0, 920, 600),
+          Rect::from_xy(120, 0, 920, 600),
+        ),
+      ],
+      vec![WindowId(3), WindowId(1), WindowId(2)],
+      &prev_start,
+      true,
+      is_forward,
+    )
+  }
+
+  fn rect_of(swap: &CardSwap, id: isize, progress: f32) -> Option<Rect> {
+    swap
+      .layers(progress)
+      .into_iter()
+      .find(|layer| layer.window_id == WindowId(id))
+      .map(|layer| layer.rect)
   }
 
   #[test]
-  fn is_pulled_furthest_out_when_raised() {
-    let at_raise = card_swap_offset(
-      CARD_SWAP_RAISE_AT,
-      30,
-      200,
-      AnimationEasing::Linear,
-    );
-    assert_eq!(at_raise, 230);
+  fn card_enters_from_the_edge_of_the_previous_window() {
+    let swap = deal(true);
 
-    // Pulled out on the side it was peeking out on.
-    let at_raise = card_swap_offset(
-      CARD_SWAP_RAISE_AT,
-      -30,
-      200,
-      AnimationEasing::Linear,
-    );
-    assert_eq!(at_raise, -230);
+    let card = rect_of(&swap, 2, 0.0).expect("card is drawn");
+    assert_eq!(card.left, 1000);
+    assert_eq!(card.width(), 1000);
 
-    for step in 0..=100 {
-      #[allow(clippy::cast_precision_loss)]
-      let progress = step as f32 / 100.0;
-      let offset =
-        card_swap_offset(progress, 30, 200, AnimationEasing::Linear);
-      assert!(offset <= 230, "{offset} at {progress}");
+    let backward = deal(false);
+    let card = rect_of(&backward, 2, 0.0).expect("card is drawn");
+    assert_eq!(card.right, 0);
+  }
+
+  #[test]
+  fn others_start_where_they_are_and_everything_ends_in_place() {
+    let swap = deal(true);
+
+    for window in &swap.others {
+      let id = window.window_id.0;
+      assert_eq!(rect_of(&swap, id, 0.0).as_ref(), Some(&window.start));
+    }
+
+    for window in swap.windows() {
+      let id = window.window_id.0;
+      assert_eq!(rect_of(&swap, id, 1.0).as_ref(), Some(&window.target));
     }
   }
 
   #[test]
-  fn moves_out_then_in() {
-    let offsets = (0..=100)
+  fn card_is_on_top_throughout() {
+    let swap = deal(true);
+
+    for progress in [0.0, 0.3, 0.7, 1.0] {
+      let top = swap.layers(progress).last().map(|layer| layer.window_id);
+      assert_eq!(top, Some(WindowId(2)));
+    }
+  }
+
+  #[test]
+  fn card_slides_in_steadily() {
+    let swap = deal(true);
+    let lefts = (0..=10)
       .map(|step| {
         #[allow(clippy::cast_precision_loss)]
-        let progress = step as f32 / 100.0;
-        card_swap_offset(progress, 30, 200, AnimationEasing::Linear)
+        let progress = step as f32 / 10.0;
+        rect_of(&swap, 2, progress).expect("card is drawn").left
       })
       .collect::<Vec<_>>();
 
-    let raise_step = 45;
-    assert!(offsets[..=raise_step].windows(2).all(|w| w[0] <= w[1]));
-    assert!(offsets[raise_step..].windows(2).all(|w| w[0] >= w[1]));
+    assert!(lefts.windows(2).all(|pair| pair[0] > pair[1]), "{lefts:?}");
   }
 
   #[test]
-  fn ends_at_the_target() {
-    for easing in [AnimationEasing::Linear, AnimationEasing::EaseOutBack] {
-      assert_eq!(card_swap_offset(1.0, 30, 200, easing), 0);
-      assert_eq!(card_swap_offset(1.0, -30, 200, easing), 0);
-    }
-  }
+  fn bounds_leave_out_where_the_card_enters_from() {
+    let swap = deal(true);
 
-  #[test]
-  fn overshoots_with_an_overshooting_easing() {
-    let min = (0..=100)
-      .map(|step| {
-        #[allow(clippy::cast_precision_loss)]
-        let progress = step as f32 / 100.0;
-        card_swap_offset(progress, 30, 200, AnimationEasing::EaseOutBack)
-      })
-      .min();
-
-    assert!(min.is_some_and(|min| min < 0));
-  }
-
-  #[test]
-  fn stays_still_on_an_axis_it_was_not_offset_on() {
-    for step in 0..=10 {
-      #[allow(clippy::cast_precision_loss)]
-      let progress = step as f32 / 10.0;
-      assert_eq!(
-        card_swap_offset(progress, 0, 200, AnimationEasing::EaseOutBack),
-        0
-      );
-    }
-  }
-
-  #[test]
-  fn holds_until_it_is_raised() {
-    let swap = CardSwap::new(
-      Uuid::new_v4(),
-      Uuid::new_v4(),
-      wm_platform::Rect::from_xy(0, 0, 10, 10),
-      Duration::from_secs(60),
-    );
-    assert!(swap.is_holding());
-
-    let swap = CardSwap::new(
-      Uuid::new_v4(),
-      Uuid::new_v4(),
-      wm_platform::Rect::from_xy(0, 0, 10, 10),
-      Duration::ZERO,
-    );
-    assert!(!swap.is_holding());
+    assert_eq!(swap.bounds(), Rect::from_ltrb(0, 0, 1040, 600));
   }
 }

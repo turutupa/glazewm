@@ -23,6 +23,10 @@ pub enum AnimationKind {
 
   /// Window gaining focus.
   Focus,
+
+  /// Window being swapped to the top of its accordion, drawn on an
+  /// overlay (`accordion_focus` with `style: card`).
+  CardSwap,
 }
 
 /// Callback that draws a frame of an animation.
@@ -206,6 +210,20 @@ impl WindowAnimations {
         !animation.handle.is_finished()
           && animation.target.as_ref() == Some(target)
       })
+  }
+
+  /// Gets the frame that the window's running animation of the given kind
+  /// moves it to, if any.
+  pub fn target(
+    &self,
+    window_id: WindowId,
+    kind: AnimationKind,
+  ) -> Option<Rect> {
+    self
+      .running
+      .get(&(window_id, kind))
+      .filter(|animation| !animation.handle.is_finished())
+      .and_then(|animation| animation.target.clone())
   }
 
   /// Whether the window is running an animation of the given kind, or

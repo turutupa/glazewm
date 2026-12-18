@@ -140,11 +140,6 @@ pub struct AccordionFocusAnimationConfig {
 
   /// Opacity that the `fade` style starts from.
   pub fade_from: OpacityValue,
-
-  /// How far the `card` style pulls the window out past where it was
-  /// peeking out, before tucking it back in on top. Percentages are of
-  /// the window's length along the accordion.
-  pub card_pull: LengthValue,
 }
 
 impl Default for AccordionFocusAnimationConfig {
@@ -155,10 +150,6 @@ impl Default for AccordionFocusAnimationConfig {
       duration_ms: 150,
       easing: AnimationEasing::EaseOutQuad,
       fade_from: OpacityValue(0.6),
-      card_pull: LengthValue {
-        amount: 0.2,
-        unit: LengthUnit::Percentage,
-      },
     }
   }
 }

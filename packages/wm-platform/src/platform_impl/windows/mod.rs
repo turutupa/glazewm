@@ -8,6 +8,7 @@ mod mouse_drag_session;
 mod mouse_listener;
 mod native_window;
 mod single_instance;
+mod thumbnail_overlay;
 mod window_listener;
 
 pub(crate) use display::*;
@@ -18,4 +19,5 @@ pub(crate) use mouse_drag_hook::*;
 pub(crate) use mouse_listener::*;
 pub(crate) use native_window::*;
 pub(crate) use single_instance::*;
+pub(crate) use thumbnail_overlay::*;
 pub(crate) use window_listener::*;

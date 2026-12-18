@@ -545,20 +545,15 @@ animations:
   accordion_focus:
     enabled: true
     # Allowed values: 'fade' (fades in without moving), 'slide' (slides
-    # into place from the side it was peeking out on), 'card' (swaps to
-    # the top like a card in a deck: pulled out on the side it was
-    # peeking out on, raised over the previous window halfway, then
-    # tucked into place).
+    # into place from the side it was peeking out on), 'card' (dealt onto
+    # the accordion like a card onto a pile: slides in on top from the
+    # side it was peeking out on, kept within the accordion).
     style: "fade"
     duration_ms: 150
-    # With 'card', the easing of tucking in. 'ease_out_back' overshoots
-    # slightly, like a card snapping into place.
+    # 'ease_out_back' overshoots slightly, like a card snapping into place.
     easing: "ease_out_quad"
     # Opacity that 'fade' starts from.
     fade_from: "60%"
-    # How far 'card' pulls the window out, in px or % of its length
-    # along the accordion.
-    card_pull: "20%"
 
   # Slide in the windows of a workspace when switching to it, from the
   # side of the switch. The focused window of an accordion slides in

@@ -1,5 +1,8 @@
 #[cfg(target_os = "windows")]
-use std::time::Duration;
+use std::{
+  sync::{Arc, Mutex},
+  time::Duration,
+};
 
 use anyhow::Context;
 use uuid::Uuid;
@@ -18,18 +21,19 @@ use wm_platform::NativeWindowWindowsExt;
 #[cfg(target_os = "windows")]
 use wm_platform::{
   CornerStyle, LengthValue, OpacityValue, Rect, RectDelta,
+  ThumbnailOverlay,
 };
 use wm_platform::{WindowId, WindowZOrder};
 
 #[cfg(target_os = "windows")]
 use crate::animations::{
-  card_swap_steps, drawer_start, focus_animation, move_animation_steps,
-  slide_start_frame, FocusAnimation,
+  card_swap_placement_steps, card_swap_steps, drawer_start,
+  focus_animation, move_animation_steps, slide_start_frame,
+  ActiveCardSwap, AnimationKind, CardSwap, CardSwapWindow, FocusAnimation,
 };
 use crate::{
   animations::{
-    AnimationKind, CardSwap, ScratchpadReveal, SlideSide,
-    WindowAnimations, WorkspaceSlide,
+    ScratchpadReveal, SlideSide, WindowAnimations, WorkspaceSlide,
   },
   cursor::jump_kind,
   models::{Container, WindowContainer},
@@ -47,12 +51,18 @@ use crate::{
   traits::TilingSizeGetters,
 };
 
+#[allow(clippy::too_many_lines)]
 pub fn platform_sync(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
   let focused_container =
     state.focused_container().context("No focused container.")?;
+
+  // A card swap covers its accordion before focus and positions change
+  // under it.
+  #[cfg(target_os = "windows")]
+  let card_swap = begin_card_swap(&focused_container, state, config);
 
   if state.pending_sync.needs_focus_update() {
     sync_focus(&focused_container, state)?;
@@ -76,15 +86,13 @@ pub fn platform_sync(
   let instant_accordion = state
     .pending_sync
     .needs_focus_update()
-    .then(|| fading_accordion_id(&focused_container, state, config))
-    .flatten();
-
-  // Started before the redraw, which then leaves the swapped window to
-  // its animation and keeps it behind the previously focused window.
-  #[cfg(target_os = "windows")]
-  if let Err(err) = start_card_swap(&focused_container, state, config) {
-    tracing::warn!("Failed to start accordion card swap: {err}");
-  }
+    .then(|| instant_accordion_id(&focused_container, state, config))
+    .flatten()
+    .map(|id| InstantAccordion {
+      id,
+      #[cfg(target_os = "windows")]
+      card_swap,
+    });
 
   if !state.pending_sync.containers_to_redraw().is_empty()
     || !state.pending_sync.workspaces_to_reorder().is_empty()
@@ -95,7 +103,7 @@ pub fn platform_sync(
       scratchpad_reveal,
       scratchpad_resize,
       &zoom_changes,
-      instant_accordion,
+      instant_accordion.as_ref(),
       state,
       config,
     )?;
@@ -285,13 +293,15 @@ fn accordion_switch(
   })
 }
 
-/// Gets the ID of the accordion that focus just moved within, if its
-/// newly focused window fades in (`accordion_focus` with `style: fade`).
+/// Gets the ID of the accordion that focus just moved within, if the
+/// switch is animated without moving its windows (`accordion_focus` with
+/// `style: fade` or `style: card`).
 ///
 /// The windows of that accordion are repositioned instantly instead of
-/// sliding, so that the switch doesn't move anything around.
+/// sliding: a fade doesn't move anything around, and a card swap draws
+/// the motion on its overlay.
 #[cfg(target_os = "windows")]
-fn fading_accordion_id(
+fn instant_accordion_id(
   focused_container: &Container,
   state: &WmState,
   config: &UserConfig,
@@ -299,7 +309,10 @@ fn fading_accordion_id(
   let accordion_config = &config.value.animations.accordion_focus;
 
   if !accordion_config.enabled
-    || accordion_config.style != AccordionFocusStyle::Fade
+    || !matches!(
+      accordion_config.style,
+      AccordionFocusStyle::Fade | AccordionFocusStyle::Card
+    )
   {
     return None;
   }
@@ -310,10 +323,11 @@ fn fading_accordion_id(
     .map(|switch| switch.accordion.id())
 }
 
-/// Gets the ID of the accordion that focus just moved within, if its
-/// newly focused window fades in. Animations are exclusive to Windows.
+/// Gets the ID of the accordion that focus just moved within, if the
+/// switch is animated without moving its windows. Animations are
+/// exclusive to Windows.
 #[cfg(not(target_os = "windows"))]
-fn fading_accordion_id(
+fn instant_accordion_id(
   _focused_container: &Container,
   _state: &WmState,
   _config: &UserConfig,
@@ -395,175 +409,247 @@ fn animate_accordion_focus(
   Ok(())
 }
 
-/// Starts a card swap of a window that gained focus within an accordion
-/// (`style: card`), and ends any earlier swap that's still to raise its
-/// window. Does nothing unless focus changed.
-///
-/// The window is pulled out on the side it was peeking out on, raised
-/// above the previously focused window halfway, then tucked into place.
-/// Until then, `windows_to_bring_to_front` keeps it behind that window.
-/// Zoomed windows aren't swapped, as they're shown over their monitor.
+/// A card swap whose overlay is on screen, ready to be animated.
 #[cfg(target_os = "windows")]
-fn start_card_swap(
+struct PendingCardSwap {
+  /// Native ID of the window being swapped to the top.
+  window_id: WindowId,
+
+  /// Overlay that the swap is drawn on.
+  overlay: ThumbnailOverlay,
+
+  /// How the windows of the swap move.
+  swap: CardSwap,
+
+  /// Native IDs of the windows under the overlay.
+  window_ids: Vec<WindowId>,
+
+  /// Duration of the swap.
+  duration: Duration,
+}
+
+/// Starts a card swap of a window that gained focus within an accordion
+/// (`style: card`): covers the accordion with an overlay that shows its
+/// windows as they are now, and animates the swap on it. Ends any card
+/// swap that's still running.
+///
+/// Must be called before focus and positions are synced, which then
+/// happen under the overlay: the windows under it are placed once the
+/// swap ends (see `MoveHint::UnderOverlay`). Returns `None` if focus
+/// didn't change, or didn't move between windows of an accordion.
+#[cfg(target_os = "windows")]
+fn begin_card_swap(
   focused_container: &Container,
   state: &mut WmState,
   config: &UserConfig,
-) -> anyhow::Result<()> {
+) -> Option<ActiveCardSwap> {
   if !state.pending_sync.needs_focus_update() {
-    return Ok(());
+    return None;
   }
 
-  // An earlier swap of another window would raise it over whatever is
-  // focused now. Cancelling it places the window at its target without
-  // raising it.
-  if let Some(prev_swap) = state
-    .card_swap
-    .take_if(|swap| swap.window_id != focused_container.id())
-  {
-    if prev_swap.is_holding() {
-      if let Some(window) = state
-        .container_by_id(prev_swap.window_id)
-        .and_then(|container| container.as_window_container().ok())
-      {
-        state
-          .animations
-          .cancel(window.native().id(), AnimationKind::Move);
-      }
+  // The previous swap stops drawing. Its overlay stays until the new one
+  // covers it, as the windows under it are still waiting to be placed.
+  if let Some(window_id) = state.card_swap_window.take() {
+    state.animations.cancel(window_id, AnimationKind::CardSwap);
+  }
+
+  let started_at = std::time::Instant::now();
+
+  let pending = match card_swap_overlay(focused_container, state, config) {
+    Ok(pending) => pending?,
+    Err(err) => {
+      tracing::warn!("Failed to begin accordion card swap: {err}");
+      return None;
     }
-  }
+  };
 
+  tracing::debug!(
+    "Card swap overlay shown after {:?}.",
+    started_at.elapsed()
+  );
+
+  let overlay = Arc::new(Mutex::new(pending.overlay));
+  state.card_swap_window = Some(pending.window_id);
+
+  state.animations.start(
+    pending.window_id,
+    AnimationKind::CardSwap,
+    pending.duration,
+    config.value.animations.accordion_focus.easing,
+    card_swap_steps(Arc::clone(&overlay), pending.swap),
+  );
+
+  Some(ActiveCardSwap {
+    overlay,
+    window_ids: pending.window_ids,
+    duration: pending.duration,
+  })
+}
+
+/// Builds the card swap of a window that gained focus within an
+/// accordion, and shows its overlay.
+#[cfg(target_os = "windows")]
+fn card_swap_overlay(
+  focused_container: &Container,
+  state: &WmState,
+  config: &UserConfig,
+) -> anyhow::Result<Option<PendingCardSwap>> {
   let accordion_config = &config.value.animations.accordion_focus;
 
-  let Container::TilingWindow(window) = focused_container else {
-    return Ok(());
+  let Container::TilingWindow(card_window) = focused_container else {
+    return Ok(None);
   };
 
   if !accordion_config.enabled
     || accordion_config.style != AccordionFocusStyle::Card
-    || !matches!(window.display_state(), DisplayState::Shown)
-    || window.zoom().is_some()
+    || !is_swappable(card_window)
   {
-    return Ok(());
+    return Ok(None);
   }
-
-  let Some(prev_window) = state.prev_effects_window.clone() else {
-    return Ok(());
-  };
 
   let Some(AccordionSwitch {
     accordion,
     is_forward,
-  }) = accordion_switch(window, Some(&prev_window))
+  }) = accordion_switch(card_window, state.prev_effects_window.as_ref())
   else {
-    return Ok(());
+    return Ok(None);
   };
 
-  // Windows after the previously focused one peek out on the far side.
-  let sign = if is_forward { 1 } else { -1 };
-  let tiling_direction = accordion.tiling_direction();
-  let offset = sign * window.accordion_padding(&tiling_direction)?;
+  let windows = accordion
+    .descendants()
+    .filter_map(|descendant| match descendant {
+      Container::TilingWindow(window) if is_swappable(&window) => {
+        Some(window)
+      }
+      _ => None,
+    })
+    .collect::<Vec<_>>();
 
-  // The window's target frame, as computed in `reposition_window`, so
-  // that its redraw leaves the swap running.
-  let to = window
-    .display_rect()?
-    .apply_delta(&window.total_border_delta()?, None);
+  // Where each window is shown now, and where the WM puts it (as computed
+  // in `reposition_window`). A window still under an earlier swap's
+  // overlay is shown where that swap ends.
+  let swap_window = |window: &TilingWindow| -> anyhow::Result<_> {
+    let window_id = window.native().id();
 
-  let (delta, length) = match tiling_direction {
-    TilingDirection::Horizontal => ((offset, 0), to.width()),
-    TilingDirection::Vertical => ((0, offset), to.height()),
+    let start =
+      match state.animations.target(window_id, AnimationKind::Move) {
+        Some(target) => target,
+        None => window.native().frame_with_shadows()?,
+      };
+
+    Ok(CardSwapWindow {
+      window_id,
+      start,
+      target: window
+        .display_rect()?
+        .apply_delta(&window.total_border_delta()?, None),
+    })
   };
 
-  let scale_factor = window
-    .monitor()
-    .context("No monitor.")?
-    .native_properties()
-    .scale_factor;
+  let card = swap_window(card_window)?;
+  let others = windows
+    .iter()
+    .filter(|window| window.id() != card_window.id())
+    .map(swap_window)
+    .collect::<anyhow::Result<Vec<_>>>()?;
 
-  let pull = accordion_config
-    .card_pull
-    .to_px(length, Some(scale_factor))
-    .max(0);
+  let window_ids = windows
+    .iter()
+    .map(|window| window.native().id())
+    .collect::<Vec<_>>();
 
-  let duration =
-    Duration::from_millis(u64::from(accordion_config.duration_ms));
+  // Stacked as the WM stacks them after the switch: in focus order, with
+  // the card on top.
+  let focus_order = accordion
+    .descendant_focus_order()
+    .filter_map(|descendant| descendant.as_window_container().ok())
+    .map(|window| window.native().id())
+    .collect::<Vec<_>>();
 
-  state.card_swap = Some(CardSwap::new(
-    window.id(),
-    prev_window.id(),
-    to.clone(),
-    duration,
-  ));
+  let order = bottom_up_order(&window_ids, &focus_order);
 
-  state.animations.start(
-    window.native().id(),
-    AnimationKind::Move,
-    duration,
-    AnimationEasing::Linear,
-    card_swap_steps(
-      window.native().clone(),
-      to,
-      delta,
-      pull,
-      accordion_config.easing,
-    ),
+  // The card enters at the edge of the window that was on top.
+  let prev_id = state
+    .prev_effects_window
+    .as_ref()
+    .map(|window| window.native().id())
+    .context("No previously focused window.")?;
+
+  let prev_start = others
+    .iter()
+    .find(|window| window.window_id == prev_id)
+    .map(|window| window.start.clone())
+    .context("Previously focused window isn't in the accordion.")?;
+
+  let swap = CardSwap::new(
+    card,
+    others,
+    order,
+    &prev_start,
+    accordion.tiling_direction() == TilingDirection::Horizontal,
+    is_forward,
   );
 
-  Ok(())
+  let monitor = card_window.monitor().context("No monitor.")?;
+  let monitor_properties = monitor.native_properties();
+
+  // Nothing is drawn outside of the accordion's windows, nor of their
+  // monitor.
+  let bounds = intersect(&swap.bounds(), &monitor_properties.bounds);
+
+  let mut overlay = ThumbnailOverlay::new(&state.dispatcher, &bounds)?;
+  overlay.draw(&swap.layers(0.0))?;
+  overlay.show()?;
+
+  Ok(Some(PendingCardSwap {
+    window_id: card_window.native().id(),
+    overlay,
+    swap,
+    window_ids,
+    duration: Duration::from_millis(u64::from(
+      accordion_config.duration_ms,
+    )),
+  }))
 }
 
-/// Moves the window of a card swap right after the window it's held
-/// behind, if it comes before it.
-///
-/// `windows` are in the order they're stacked from the top.
-fn hold_card_behind<T>(
-  windows: &mut Vec<T>,
-  id_of: impl Fn(&T) -> Uuid,
-  card_swap: &CardSwap,
-) {
-  let position =
-    |id| windows.iter().position(|window| id_of(window) == id);
-
-  let (Some(card_index), Some(behind_index)) =
-    (position(card_swap.window_id), position(card_swap.behind_id))
-  else {
-    return;
-  };
-
-  if card_index < behind_index {
-    let card = windows.remove(card_index);
-    windows.insert(behind_index, card);
-  }
+/// Gets whether a window can be drawn by a card swap: it's shown in its
+/// place in the layout.
+#[cfg(target_os = "windows")]
+fn is_swappable(window: &TilingWindow) -> bool {
+  matches!(window.display_state(), DisplayState::Shown)
+    && window.zoom().is_none()
 }
 
-/// Gets the card swap whose window is still held behind another one, if
-/// its animation still moves the window to where the WM places it.
-///
-/// A swap whose window is placed elsewhere is cancelled by the redraw, so
-/// its window is stacked normally.
-fn holding_card_swap(state: &WmState) -> Option<&CardSwap> {
-  let card_swap =
-    state.card_swap.as_ref().filter(|swap| swap.is_holding())?;
+/// Orders `window_ids` from the bottom up, given `order` from the top
+/// down. Windows missing from `order` go at the bottom.
+#[cfg(target_os = "windows")]
+fn bottom_up_order(
+  window_ids: &[WindowId],
+  order: &[WindowId],
+) -> Vec<WindowId> {
+  let mut window_ids = window_ids.to_vec();
 
-  let Some(Container::TilingWindow(window)) =
-    state.container_by_id(card_swap.window_id)
-  else {
-    return None;
-  };
+  window_ids.sort_by_key(|window_id| {
+    std::cmp::Reverse(
+      order
+        .iter()
+        .position(|id| id == window_id)
+        .unwrap_or(usize::MAX),
+    )
+  });
 
-  // Where `reposition_window` places the window.
-  let target = window
-    .display_rect()
-    .ok()?
-    .apply_delta(&window.total_border_delta().ok()?, None);
+  window_ids
+}
 
-  (target == card_swap.target
-    && state.animations.is_animating_to(
-      window.native().id(),
-      AnimationKind::Move,
-      &card_swap.target,
-    ))
-  .then_some(card_swap)
+/// Gets the part of `rect` that's within `bounds`.
+#[cfg(target_os = "windows")]
+fn intersect(rect: &Rect, bounds: &Rect) -> Rect {
+  Rect::from_ltrb(
+    rect.left.max(bounds.left),
+    rect.top.max(bounds.top),
+    rect.right.min(bounds.right),
+    rect.bottom.min(bounds.bottom),
+  )
 }
 
 /// Gets whether a window is always shown above all other windows.
@@ -609,10 +695,6 @@ fn windows_to_bring_to_front(
     )
     .unique_by(|workspace| workspace.id());
 
-  // A window being swapped to the top of an accordion stays behind the
-  // previously focused one until its swap raises it.
-  let card_swap = holding_card_swap(state);
-
   // Bring forward windows that match the focused state. Only do this for
   // tiling/floating windows.
   let windows_to_bring_to_front = workspaces_to_reorder
@@ -642,12 +724,7 @@ fn windows_to_bring_to_front(
             && window.state().is_same_state(&focused_descendant.state())
         });
 
-      let mut windows = windows.collect::<Vec<_>>();
-
-      if let Some(card_swap) = card_swap {
-        hold_card_behind(&mut windows, CommonGetters::id, card_swap);
-      }
-
+      let windows = windows.collect::<Vec<_>>();
       let z_orders = stacked_z_orders(
         windows
           .iter()
@@ -696,7 +773,7 @@ fn redraw_containers(
   scratchpad_reveal: Option<ScratchpadReveal>,
   scratchpad_resize: Option<Uuid>,
   zoom_changes: &[Uuid],
-  instant_accordion: Option<Uuid>,
+  instant_accordion: Option<&InstantAccordion>,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
@@ -817,12 +894,12 @@ fn redraw_containers(
       && window.display_state() == DisplayState::Shown
     {
       MoveHint::Resize
-    } else if instant_accordion.is_some_and(|accordion_id| {
+    } else if let Some(accordion) = instant_accordion.filter(|accordion| {
       window
         .ancestors()
-        .any(|ancestor| ancestor.id() == accordion_id)
+        .any(|ancestor| ancestor.id() == accordion.id)
     }) {
-      MoveHint::Instant
+      accordion.move_hint(window)
     } else {
       MoveHint::Default
     };
@@ -957,8 +1034,11 @@ fn reposition_window(
   // confirms focus that the WM set) leaves an ongoing move animation
   // running, so that it isn't cut short. Any other ongoing move animation
   // would fight the new position, so it's cancelled.
+  // A window under a card swap's overlay is always placed after that
+  // swap, even if an earlier swap was placing it at the same frame.
   #[cfg(target_os = "windows")]
   let is_moving_to_rect = is_visible
+    && !matches!(move_hint, MoveHint::UnderOverlay(_))
     && animations.is_animating_to(
       window.native().id(),
       AnimationKind::Move,
@@ -1065,6 +1145,29 @@ fn reposition_window(
             &rect,
             swp_flags | SWP_NOMOVE | SWP_NOSIZE,
           )?;
+        }
+        // Covered by a card swap's overlay, which draws its move. Only its
+        // z-order is updated until the swap ends.
+        _ if matches!(move_hint, MoveHint::UnderOverlay(_)) => {
+          window.native().set_window_pos(
+            z_order,
+            &rect,
+            swp_flags | SWP_NOMOVE | SWP_NOSIZE,
+          )?;
+
+          if let MoveHint::UnderOverlay(card_swap) = move_hint {
+            animations.start(
+              window.native().id(),
+              AnimationKind::Move,
+              Duration::ZERO,
+              AnimationEasing::Linear,
+              card_swap_placement_steps(
+                window.native().clone(),
+                rect.clone(),
+                card_swap,
+              ),
+            );
+          }
         }
         _ => {
           // A revealed scratchpad is placed off its monitor while cloaked
@@ -1173,10 +1276,38 @@ fn zoom_frame_delta(window: &WindowContainer) -> RectDelta {
   )
 }
 
+/// Accordion that focus just moved within, whose windows are repositioned
+/// without a move animation (see `instant_accordion_id`).
+struct InstantAccordion {
+  /// ID of the accordion.
+  id: Uuid,
+
+  /// Card swap drawn over the accordion, if one was started.
+  #[cfg(target_os = "windows")]
+  card_swap: Option<ActiveCardSwap>,
+}
+
+impl InstantAccordion {
+  /// Gets how a window of the accordion moves: placed once the card swap
+  /// over it ends, if it's under one, else instantly.
+  // LINT: `window` is only used on Windows.
+  #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+  fn move_hint(&self, window: &WindowContainer) -> MoveHint<'_> {
+    #[cfg(target_os = "windows")]
+    if let Some(card_swap) = self.card_swap.as_ref().filter(|card_swap| {
+      card_swap.window_ids.contains(&window.native().id())
+    }) {
+      return MoveHint::UnderOverlay(card_swap);
+    }
+
+    MoveHint::Instant
+  }
+}
+
 /// How a window being repositioned should move, beyond the default.
 // LINT: Move animations are only used on Windows.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 enum MoveHint<'a> {
   /// Animated by `window_move` or `fullscreen` if enabled.
   Default,
@@ -1197,6 +1328,11 @@ enum MoveHint<'a> {
 
   /// Positioned instantly, without a move animation.
   Instant,
+
+  /// Left where it is under a card swap's overlay, and placed once the
+  /// swap ends (`accordion_focus` with `style: card`).
+  #[cfg(target_os = "windows")]
+  UnderOverlay(&'a ActiveCardSwap),
 }
 
 /// Where a window's move animation starts.
@@ -1240,7 +1376,7 @@ fn move_animation_start(
     && !window.has_pending_dpi_adjustment();
 
   match move_hint {
-    MoveHint::Instant => return None,
+    MoveHint::Instant | MoveHint::UnderOverlay(_) => return None,
     MoveHint::SlideIn(workspace_slide) => {
       return is_positionable
         .then(|| slide_in_start(window, target, workspace_slide, config))
@@ -2030,19 +2166,17 @@ fn apply_transparency_effect(
 mod tests {
   use std::time::Duration;
 
-  use uuid::Uuid;
   use wm_common::{
     FloatingStateConfig, FullscreenStateConfig, ScratchpadPosition,
     WindowState,
   };
-  use wm_platform::{NativeWindow, Rect, WindowId, WindowZOrder};
+  use wm_platform::{NativeWindow, WindowId, WindowZOrder};
 
   use super::{
-    accordion_slide_order, accordion_slide_step, hold_card_behind,
-    is_bare, stacked_z_orders,
+    accordion_slide_order, accordion_slide_step, bottom_up_order, is_bare,
+    stacked_z_orders,
   };
   use crate::{
-    animations::CardSwap,
     models::{
       Monitor, NonTilingWindow, TilingWindow, WindowContainer, Workspace,
       Zoom,
@@ -2186,38 +2320,23 @@ mod tests {
     assert!(!is_bare(&window, &scratchpads));
   }
 
+  /// A card swap stacks its windows as they're stacked on screen (or in
+  /// focus order), from the bottom up, with unknown windows at the bottom.
+  #[test]
+  fn card_swap_windows_are_ordered_from_the_bottom_up() {
+    let ids = [WindowId(1), WindowId(2), WindowId(3), WindowId(4)];
+    let top_down = [WindowId(9), WindowId(2), WindowId(3), WindowId(1)];
+
+    assert_eq!(
+      bottom_up_order(&ids, &top_down),
+      vec![WindowId(4), WindowId(1), WindowId(3), WindowId(2)]
+    );
+  }
+
   /// Bug report: focusing a window beside an accordion placed every
   /// accordion window right after the focused one, the least recently
   /// focused first, so the hidden one flashed on top of the shown one (and
   /// sometimes stayed there).
-  /// A card swap's window is focused first, but stays right behind the
-  /// window it's swapped with until the swap raises it.
-  #[test]
-  fn card_swap_window_is_held_behind_until_raised() {
-    let [card, behind, other] =
-      [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
-    let swap = CardSwap::new(
-      card,
-      behind,
-      Rect::from_xy(0, 0, 10, 10),
-      Duration::from_secs(60),
-    );
-
-    let mut windows = vec![card, behind, other];
-    hold_card_behind(&mut windows, |id| *id, &swap);
-    assert_eq!(windows, vec![behind, card, other]);
-
-    // Already behind it: left as is.
-    let mut windows = vec![other, behind, card];
-    hold_card_behind(&mut windows, |id| *id, &swap);
-    assert_eq!(windows, vec![other, behind, card]);
-
-    // The other window isn't being stacked: left as is.
-    let mut windows = vec![card, other];
-    hold_card_behind(&mut windows, |id| *id, &swap);
-    assert_eq!(windows, vec![card, other]);
-  }
-
   #[test]
   fn windows_are_stacked_in_focus_order() {
     let z_orders = stacked_z_orders([
