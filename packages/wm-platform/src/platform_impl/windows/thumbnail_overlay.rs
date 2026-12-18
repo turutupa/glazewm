@@ -210,6 +210,19 @@ impl ThumbnailOverlay {
     Ok(())
   }
 
+  /// Implements [`crate::ThumbnailOverlay::bounds`].
+  pub(crate) fn bounds(&self) -> &Rect {
+    &self.bounds
+  }
+
+  /// Implements [`crate::ThumbnailOverlay::wait_for_frame`].
+  #[allow(clippy::unused_self)]
+  pub(crate) fn wait_for_frame(&self) -> crate::Result<()> {
+    // SAFETY: Takes no arguments; only blocks until DWM composes.
+    unsafe { DwmFlush() }?;
+    Ok(())
+  }
+
   /// Unregisters all thumbnails.
   fn unregister_all(&mut self) {
     for (_, thumbnail) in self.thumbnails.drain(..) {

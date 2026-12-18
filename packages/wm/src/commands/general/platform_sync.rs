@@ -1,6 +1,6 @@
 #[cfg(target_os = "windows")]
 use std::{
-  sync::{Arc, Mutex},
+  sync::{Arc, Mutex, PoisonError},
   time::Duration,
 };
 
@@ -29,7 +29,9 @@ use wm_platform::{WindowId, WindowZOrder};
 use crate::animations::{
   card_swap_placement_steps, card_swap_steps, drawer_start,
   focus_animation, move_animation_steps, slide_start_frame,
-  ActiveCardSwap, AnimationKind, CardSwap, CardSwapWindow, FocusAnimation,
+  ActiveCardSwap, AnimationKind, CardSwap, CardSwapRun, CardSwapWindow,
+  FocusAnimation, RunningCardSwap, SharedDrawnSwap, SharedOverlay,
+  SwapPath,
 };
 use crate::{
   animations::{
@@ -409,33 +411,48 @@ fn animate_accordion_focus(
   Ok(())
 }
 
-/// A card swap whose overlay is on screen, ready to be animated.
+/// A switch between windows of an accordion that is drawn as a card swap.
 #[cfg(target_os = "windows")]
-struct PendingCardSwap {
-  /// Native ID of the window being swapped to the top.
-  window_id: WindowId,
+struct SwapSwitch {
+  /// The newly focused window.
+  card_window: TilingWindow,
 
-  /// Overlay that the swap is drawn on.
-  overlay: ThumbnailOverlay,
+  /// The accordion that the switch is in.
+  accordion: DirectionContainer,
 
-  /// How the windows of the swap move.
-  swap: CardSwap,
+  /// The accordion's windows that the swap draws.
+  windows: Vec<TilingWindow>,
 
-  /// Native IDs of the windows under the overlay.
+  /// Native IDs of `windows`.
   window_ids: Vec<WindowId>,
 
-  /// Duration of the swap.
+  /// Native IDs of `windows` from the bottom up, as the WM stacks them
+  /// after the switch: in focus order, with the card on top.
+  order: Vec<WindowId>,
+}
+
+/// How long and with what easing card swaps run.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct SwapTiming {
+  /// Duration of a whole swap.
   duration: Duration,
+
+  /// Easing of the swaps.
+  easing: AnimationEasing,
 }
 
 /// Starts a card swap of a window that gained focus within an accordion
-/// (`style: card`): covers the accordion with an overlay that shows its
-/// windows as they are now, and animates the swap on it. Ends any card
-/// swap that's still running.
+/// (`style: card`), drawn on an overlay over the accordion that shows its
+/// windows.
+///
+/// If a swap is still drawn, the new one is drawn on its overlay and
+/// never starts over from where it cut it short (see `RunningCardSwap`).
+/// Otherwise, a new overlay shows the windows as they are now.
 ///
 /// Must be called before focus and positions are synced, which then
 /// happen under the overlay: the windows under it are placed once the
-/// swap ends (see `MoveHint::UnderOverlay`). Returns `None` if focus
+/// swaps end (see `MoveHint::UnderOverlay`). Returns `None` if focus
 /// didn't change, or didn't move between windows of an accordion.
 #[cfg(target_os = "windows")]
 fn begin_card_swap(
@@ -447,16 +464,39 @@ fn begin_card_swap(
     return None;
   }
 
-  // The previous swap stops drawing. Its overlay stays until the new one
-  // covers it, as the windows under it are still waiting to be placed.
-  if let Some(window_id) = state.card_swap_window.take() {
-    state.animations.cancel(window_id, AnimationKind::CardSwap);
+  let running = state.card_swap.take();
+
+  let Some(switch) = swap_switch(focused_container, state, config) else {
+    // The running swaps stop drawing. Their overlay stays until the
+    // windows under it are placed.
+    if let Some(running) = running {
+      cancel_card_swap(&running, &mut state.animations);
+    }
+    return None;
+  };
+
+  let accordion_config = &config.value.animations.accordion_focus;
+  let timing = SwapTiming {
+    duration: Duration::from_millis(u64::from(
+      accordion_config.duration_ms,
+    )),
+    // An overshooting card would be cut off at the accordion's edge, and
+    // show what's under it where it pulled away from the other edge.
+    easing: accordion_config.easing.without_overshoot(),
+  };
+
+  if let Some(running) = running {
+    match continue_card_swap(running, &switch, state, timing) {
+      Ok(Some(active)) => return Some(active),
+      Ok(None) => {}
+      Err(err) => tracing::warn!("Failed to continue card swap: {err}"),
+    }
   }
 
   let started_at = std::time::Instant::now();
 
-  let pending = match card_swap_overlay(focused_container, state, config) {
-    Ok(pending) => pending?,
+  let (overlay, path) = match card_swap_overlay(&switch, state) {
+    Ok(started) => started,
     Err(err) => {
       tracing::warn!("Failed to begin accordion card swap: {err}");
       return None;
@@ -468,59 +508,369 @@ fn begin_card_swap(
     started_at.elapsed()
   );
 
-  let overlay = Arc::new(Mutex::new(pending.overlay));
-  state.card_swap_window = Some(pending.window_id);
-
-  state.animations.start(
-    pending.window_id,
-    AnimationKind::CardSwap,
-    pending.duration,
-    // An overshooting card would be cut off at the accordion's edge, and
-    // show what's under it where it pulled away from the other edge.
-    config
-      .value
-      .animations
-      .accordion_focus
-      .easing
-      .without_overshoot(),
-    card_swap_steps(Arc::clone(&overlay), pending.swap),
+  let overlay = Arc::new(Mutex::new(overlay));
+  let current = start_card_swap_run(
+    &mut state.animations,
+    &overlay,
+    path,
+    timing.duration,
+    Duration::ZERO,
+    timing.easing,
   );
+
+  state.card_swap = Some(RunningCardSwap {
+    overlay: Arc::downgrade(&overlay),
+    window_ids: switch.window_ids.clone(),
+    current,
+    queued: None,
+  });
 
   Some(ActiveCardSwap {
     overlay,
-    window_ids: pending.window_ids,
-    duration: pending.duration,
+    window_ids: switch.window_ids,
+    duration: timing.duration,
   })
 }
 
-/// Builds the card swap of a window that gained focus within an
-/// accordion, and shows its overlay.
+/// Stops the swaps of a run of switches from drawing.
 #[cfg(target_os = "windows")]
-fn card_swap_overlay(
+fn cancel_card_swap(
+  running: &RunningCardSwap,
+  animations: &mut WindowAnimations,
+) {
+  animations.cancel(running.current.window_id, AnimationKind::CardSwap);
+
+  if let Some(queued) = &running.queued {
+    animations.cancel(queued.window_id, AnimationKind::CardSwap);
+  }
+}
+
+/// Continues a run of card swaps with a new switch, on its overlay.
+///
+/// Going back to the window that the swap drawn now comes from runs it
+/// backward from where it is, and going to the one it's headed to lets
+/// it carry on. Any other switch is queued to run once it ends, from
+/// where it leaves the windows; it replaces a switch queued before.
+///
+/// Returns `None`, having stopped the run, if it can't be continued: its
+/// swaps have ended, or the accordion's windows changed.
+#[cfg(target_os = "windows")]
+fn continue_card_swap(
+  running: RunningCardSwap,
+  switch: &SwapSwitch,
+  state: &mut WmState,
+  timing: SwapTiming,
+) -> anyhow::Result<Option<ActiveCardSwap>> {
+  let RunningCardSwap {
+    overlay,
+    window_ids,
+    current,
+    queued,
+  } = running;
+
+  // A queued swap that has started took over from the one before it.
+  let (base, waiting) = match queued {
+    Some(queued)
+      if !state
+        .animations
+        .is_waiting(queued.window_id, AnimationKind::CardSwap) =>
+    {
+      (queued, None)
+    }
+    queued => (current, queued),
+  };
+
+  if let Some(waiting) = &waiting {
+    state
+      .animations
+      .cancel(waiting.window_id, AnimationKind::CardSwap);
+  }
+
+  let overlay = overlay.upgrade().filter(|_| {
+    state
+      .animations
+      .is_running(base.window_id, AnimationKind::CardSwap)
+      && same_windows(&window_ids, &switch.window_ids)
+  });
+
+  let Some(overlay) = overlay else {
+    state
+      .animations
+      .cancel(base.window_id, AnimationKind::CardSwap);
+    return Ok(None);
+  };
+
+  let focused = switch.card_window.native().id();
+  let end_focused = base.path.end_focused();
+  let now = std::time::Instant::now();
+
+  // Already headed there: the swap carries on.
+  if focused == end_focused {
+    let duration = base.ends_at.saturating_duration_since(now);
+    let running = RunningCardSwap {
+      overlay: Arc::downgrade(&overlay),
+      window_ids,
+      current: base,
+      queued: None,
+    };
+
+    return Ok(Some(keep_card_swap_run(
+      state, running, overlay, switch, duration,
+    )));
+  }
+
+  // Back to where the swap comes from: it runs backward from where it is.
+  if let Some(to) = base.path.swap.end_focusing(focused, end_focused) {
+    let path = base.path_from_drawn(to);
+    state
+      .animations
+      .cancel(base.window_id, AnimationKind::CardSwap);
+
+    let duration = timing.duration.mul_f32(path.length());
+    let current = start_card_swap_run(
+      &mut state.animations,
+      &overlay,
+      path,
+      duration,
+      Duration::ZERO,
+      timing.easing,
+    );
+
+    let running = RunningCardSwap {
+      overlay: Arc::downgrade(&overlay),
+      window_ids,
+      current,
+      queued: None,
+    };
+
+    return Ok(Some(keep_card_swap_run(
+      state, running, overlay, switch, duration,
+    )));
+  }
+
+  // Anything else runs once the swap ends, from where it leaves the
+  // windows. It needs to fit on the overlay.
+  let next = queued_card_swap(&base.path, switch)?
+    .filter(|swap| fits_overlay(&overlay, swap, switch));
+
+  let Some(next) = next else {
+    state
+      .animations
+      .cancel(base.window_id, AnimationKind::CardSwap);
+    return Ok(None);
+  };
+
+  let delay = base.ends_at.saturating_duration_since(now);
+  let queued = start_card_swap_run(
+    &mut state.animations,
+    &overlay,
+    SwapPath::whole(next),
+    timing.duration,
+    delay,
+    timing.easing,
+  );
+
+  let running = RunningCardSwap {
+    overlay: Arc::downgrade(&overlay),
+    window_ids,
+    current: base,
+    queued: Some(queued),
+  };
+
+  let duration = delay + timing.duration;
+  Ok(Some(keep_card_swap_run(
+    state, running, overlay, switch, duration,
+  )))
+}
+
+/// Stores `running` as the accordion's card swap run, and returns the
+/// swap that `switch` draws on its overlay for `duration`.
+#[cfg(target_os = "windows")]
+fn keep_card_swap_run(
+  state: &mut WmState,
+  running: RunningCardSwap,
+  overlay: SharedOverlay,
+  switch: &SwapSwitch,
+  duration: Duration,
+) -> ActiveCardSwap {
+  state.card_swap = Some(running);
+
+  ActiveCardSwap {
+    overlay,
+    window_ids: switch.window_ids.clone(),
+    duration,
+  }
+}
+
+/// Whether `swap`, on the monitor of `switch`, is drawn within
+/// `overlay`.
+#[cfg(target_os = "windows")]
+fn fits_overlay(
+  overlay: &SharedOverlay,
+  swap: &CardSwap,
+  switch: &SwapSwitch,
+) -> bool {
+  let bounds = overlay
+    .lock()
+    .unwrap_or_else(PoisonError::into_inner)
+    .bounds()
+    .clone();
+
+  let monitor_bounds = switch
+    .card_window
+    .monitor()
+    .map(|monitor| monitor.native_properties().bounds);
+
+  monitor_bounds.is_some_and(|monitor_bounds| {
+    contains(&bounds, &intersect(&swap.bounds(), &monitor_bounds))
+  })
+}
+
+/// Starts the animation of a card swap's `path` on `overlay`, after
+/// `delay`.
+#[cfg(target_os = "windows")]
+fn start_card_swap_run(
+  animations: &mut WindowAnimations,
+  overlay: &SharedOverlay,
+  path: SwapPath,
+  duration: Duration,
+  delay: Duration,
+  easing: AnimationEasing,
+) -> CardSwapRun {
+  let drawn = SharedDrawnSwap::default();
+  let window_id = path.end_focused();
+  let ends_at = std::time::Instant::now() + delay + duration;
+
+  animations.start(
+    window_id,
+    AnimationKind::CardSwap,
+    duration,
+    easing,
+    card_swap_steps(
+      Arc::clone(overlay),
+      path.clone(),
+      Arc::clone(&drawn),
+      delay,
+    ),
+  );
+
+  CardSwapRun {
+    window_id,
+    path,
+    drawn,
+    ends_at,
+  }
+}
+
+/// Builds the swap of a switch queued after the swap `base`: it starts
+/// where `base` leaves the windows, and deals the card onto the window
+/// that `base` ends focused on.
+///
+/// Returns `None` if that window isn't beside the card in the accordion.
+#[cfg(target_os = "windows")]
+fn queued_card_swap(
+  base: &SwapPath,
+  switch: &SwapSwitch,
+) -> anyhow::Result<Option<CardSwap>> {
+  let end_layers = base.end_layers();
+  let prev = base.end_focused();
+
+  let swap_window = |window: &TilingWindow| -> anyhow::Result<_> {
+    let window_id = window.native().id();
+    let start = end_layers
+      .iter()
+      .find(|layer| layer.window_id == window_id)
+      .map(|layer| layer.rect.clone())
+      .context("Window isn't drawn by the card swap.")?;
+
+    Ok(CardSwapWindow {
+      window_id,
+      start,
+      target: window
+        .display_rect()?
+        .apply_delta(&window.total_border_delta()?, None),
+    })
+  };
+
+  let card = swap_window(&switch.card_window)?;
+  let others = switch
+    .windows
+    .iter()
+    .filter(|window| window.id() != switch.card_window.id())
+    .map(swap_window)
+    .collect::<anyhow::Result<Vec<_>>>()?;
+
+  let child_index = |window_id: WindowId| {
+    let window = switch
+      .windows
+      .iter()
+      .find(|window| window.native().id() == window_id)?;
+
+    switch
+      .accordion
+      .tiling_children()
+      .position(|child| child.id() == window.id())
+  };
+
+  let (Some(index), Some(prev_index)) =
+    (child_index(card.window_id), child_index(prev))
+  else {
+    return Ok(None);
+  };
+
+  Ok(CardSwap::new(
+    card,
+    others,
+    switch.order.clone(),
+    prev,
+    switch.accordion.tiling_direction() == TilingDirection::Horizontal,
+    index > prev_index,
+  ))
+}
+
+/// Gets whether two lists hold the same window IDs, in any order.
+#[cfg(target_os = "windows")]
+fn same_windows(a: &[WindowId], b: &[WindowId]) -> bool {
+  let mut a = a.to_vec();
+  let mut b = b.to_vec();
+  a.sort_by_key(|id| id.0);
+  b.sort_by_key(|id| id.0);
+  a == b
+}
+
+/// Gets whether `inner` lies within `outer`.
+#[cfg(target_os = "windows")]
+fn contains(outer: &Rect, inner: &Rect) -> bool {
+  inner.left >= outer.left
+    && inner.top >= outer.top
+    && inner.right <= outer.right
+    && inner.bottom <= outer.bottom
+}
+
+/// Gets the switch that focusing `focused_container` makes, if it's drawn
+/// as a card swap: `accordion_focus` is on with `style: card`, and focus
+/// moved between windows of an accordion.
+#[cfg(target_os = "windows")]
+fn swap_switch(
   focused_container: &Container,
   state: &WmState,
   config: &UserConfig,
-) -> anyhow::Result<Option<PendingCardSwap>> {
+) -> Option<SwapSwitch> {
   let accordion_config = &config.value.animations.accordion_focus;
 
   let Container::TilingWindow(card_window) = focused_container else {
-    return Ok(None);
+    return None;
   };
 
   if !accordion_config.enabled
     || accordion_config.style != AccordionFocusStyle::Card
     || !is_swappable(card_window)
   {
-    return Ok(None);
+    return None;
   }
 
-  let Some(AccordionSwitch {
-    accordion,
-    is_forward,
-  }) = accordion_switch(card_window, state.prev_effects_window.as_ref())
-  else {
-    return Ok(None);
-  };
+  let AccordionSwitch { accordion, .. } =
+    accordion_switch(card_window, state.prev_effects_window.as_ref())?;
 
   let windows = accordion
     .descendants()
@@ -532,15 +882,50 @@ fn card_swap_overlay(
     })
     .collect::<Vec<_>>();
 
+  let window_ids = windows
+    .iter()
+    .map(|window| window.native().id())
+    .collect::<Vec<_>>();
+
+  let focus_order = accordion
+    .descendant_focus_order()
+    .filter_map(|descendant| descendant.as_window_container().ok())
+    .map(|window| window.native().id())
+    .collect::<Vec<_>>();
+
+  let order = bottom_up_order(&window_ids, &focus_order);
+
+  Some(SwapSwitch {
+    card_window: card_window.clone(),
+    accordion,
+    windows,
+    window_ids,
+    order,
+  })
+}
+
+/// Builds the card swap of a switch from the windows as they are now, and
+/// shows an overlay with its first frame.
+#[cfg(target_os = "windows")]
+fn card_swap_overlay(
+  switch: &SwapSwitch,
+  state: &WmState,
+) -> anyhow::Result<(ThumbnailOverlay, SwapPath)> {
+  let card_window = &switch.card_window;
+
+  let AccordionSwitch { is_forward, .. } =
+    accordion_switch(card_window, state.prev_effects_window.as_ref())
+      .context("Focus didn't move within an accordion.")?;
+
   // Where each window is shown now, and where the WM puts it (as computed
-  // in `reposition_window`). A window still under an earlier swap's
-  // overlay is shown where that swap ends.
+  // in `reposition_window`). A window that is still under an earlier
+  // swap's overlay is shown where that swap ended.
   let swap_window = |window: &TilingWindow| -> anyhow::Result<_> {
     let window_id = window.native().id();
 
     let start =
       match state.animations.target(window_id, AnimationKind::Move) {
-        Some(target) => target,
+        Some(start) => start,
         None => window.native().frame_with_shadows()?,
       };
 
@@ -554,26 +939,12 @@ fn card_swap_overlay(
   };
 
   let card = swap_window(card_window)?;
-  let others = windows
+  let others = switch
+    .windows
     .iter()
     .filter(|window| window.id() != card_window.id())
     .map(swap_window)
     .collect::<anyhow::Result<Vec<_>>>()?;
-
-  let window_ids = windows
-    .iter()
-    .map(|window| window.native().id())
-    .collect::<Vec<_>>();
-
-  // Stacked as the WM stacks them after the switch: in focus order, with
-  // the card on top.
-  let focus_order = accordion
-    .descendant_focus_order()
-    .filter_map(|descendant| descendant.as_window_container().ok())
-    .map(|window| window.native().id())
-    .collect::<Vec<_>>();
-
-  let order = bottom_up_order(&window_ids, &focus_order);
 
   // The card enters at the edge of the window that was on top.
   let prev_id = state
@@ -582,20 +953,15 @@ fn card_swap_overlay(
     .map(|window| window.native().id())
     .context("No previously focused window.")?;
 
-  let prev_start = others
-    .iter()
-    .find(|window| window.window_id == prev_id)
-    .map(|window| window.start.clone())
-    .context("Previously focused window isn't in the accordion.")?;
-
   let swap = CardSwap::new(
     card,
     others,
-    order,
-    &prev_start,
-    accordion.tiling_direction() == TilingDirection::Horizontal,
+    switch.order.clone(),
+    prev_id,
+    switch.accordion.tiling_direction() == TilingDirection::Horizontal,
     is_forward,
-  );
+  )
+  .context("Previously focused window isn't in the accordion.")?;
 
   let monitor = card_window.monitor().context("No monitor.")?;
   let monitor_properties = monitor.native_properties();
@@ -604,19 +970,12 @@ fn card_swap_overlay(
   // monitor.
   let bounds = intersect(&swap.bounds(), &monitor_properties.bounds);
 
+  let path = SwapPath::whole(swap);
   let mut overlay = ThumbnailOverlay::new(&state.dispatcher, &bounds)?;
-  overlay.draw(&swap.layers(0.0))?;
+  overlay.draw(&path.swap.layers(path.at(0.0)))?;
   overlay.show()?;
 
-  Ok(Some(PendingCardSwap {
-    window_id: card_window.native().id(),
-    overlay,
-    swap,
-    window_ids,
-    duration: Duration::from_millis(u64::from(
-      accordion_config.duration_ms,
-    )),
-  }))
+  Ok((overlay, path))
 }
 
 /// Gets whether a window can be drawn by a card swap: it's shown in its

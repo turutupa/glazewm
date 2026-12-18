@@ -74,9 +74,11 @@ pub struct WmState {
   /// platform sync (`animations.scratchpad_resize`).
   pub pending_scratchpad_resize: Option<Uuid>,
 
-  /// Native ID of the window whose card swap is running, if any
-  /// (`accordion_focus` with `style: card`). A new switch ends it first.
-  pub card_swap_window: Option<wm_platform::WindowId>,
+  /// Card swaps of the last run of switches in an accordion, if any
+  /// (`accordion_focus` with `style: card`). A new switch continues them
+  /// while they're drawn.
+  #[cfg(target_os = "windows")]
+  pub card_swap: Option<crate::animations::RunningCardSwap>,
 
   /// IDs of tiling windows that were zoomed or unzoomed since the last
   /// platform sync, whose size change is animated
@@ -144,7 +146,8 @@ impl WmState {
       scratchpads: Scratchpads::default(),
       pending_scratchpad_reveal: None,
       pending_scratchpad_resize: None,
-      card_swap_window: None,
+      #[cfg(target_os = "windows")]
+      card_swap: None,
       pending_zoom_changes: Vec::new(),
       screen_filling_windows: HashSet::new(),
       recent_workspace_name: None,

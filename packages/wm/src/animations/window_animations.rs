@@ -212,6 +212,19 @@ impl WindowAnimations {
       })
   }
 
+  /// Whether the window has an animation of the given kind that hasn't
+  /// ended yet.
+  pub fn is_running(
+    &self,
+    window_id: WindowId,
+    kind: AnimationKind,
+  ) -> bool {
+    self
+      .running
+      .get(&(window_id, kind))
+      .is_some_and(|animation| !animation.handle.is_finished())
+  }
+
   /// Gets the frame that the window's running animation of the given kind
   /// moves it to, if any.
   pub fn target(
@@ -449,6 +462,25 @@ mod tests {
     start(&mut animations, &calls, Duration::from_secs(10), false);
     animations.cancel(WINDOW, AnimationKind::Focus);
     assert!(!animations.is_animating(WINDOW, AnimationKind::Focus));
+  }
+
+  #[tokio::test]
+  async fn is_running_until_ended_not_settled() {
+    let mut animations = WindowAnimations::default();
+    let calls = Calls::default();
+
+    start(&mut animations, &calls, Duration::from_millis(30), false);
+    assert!(animations.is_running(WINDOW, AnimationKind::Focus));
+    assert!(!animations.is_running(WINDOW, AnimationKind::Move));
+
+    // Ended, though still settling.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!animations.is_running(WINDOW, AnimationKind::Focus));
+    assert!(animations.is_animating(WINDOW, AnimationKind::Focus));
+
+    start(&mut animations, &calls, Duration::from_secs(10), false);
+    animations.cancel(WINDOW, AnimationKind::Focus);
+    assert!(!animations.is_running(WINDOW, AnimationKind::Focus));
   }
 
   #[tokio::test]

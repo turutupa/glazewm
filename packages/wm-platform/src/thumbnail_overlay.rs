@@ -45,8 +45,20 @@ impl ThumbnailOverlay {
     self.inner.draw(layers)
   }
 
+  /// Gets the screen rect that the overlay covers.
+  #[must_use]
+  pub fn bounds(&self) -> &Rect {
+    self.inner.bounds()
+  }
+
   /// Shows the overlay, and waits until it's on screen.
   pub fn show(&self) -> crate::Result<()> {
     self.inner.show()
+  }
+
+  /// Blocks until the screen is next composed, so that windows moved
+  /// before the call are on screen at their new place.
+  pub fn wait_for_frame(&self) -> crate::Result<()> {
+    self.inner.wait_for_frame()
   }
 }
