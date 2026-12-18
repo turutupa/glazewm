@@ -403,8 +403,27 @@
   // histories the user unfolded, so a re-render keeps them open.
   var askedThreads = {}, openQuotes = {};
 
+  /** Whether `g` is an Outlook mail conversation. */
+  function isMail(g) { return g.source === "outlook" && g.sub === "Mail"; }
+
   /** Whether full mails apply to group `g`. */
-  function fullMail(g) { return !!state.outlookFullMail && g.source === "outlook" && g.sub === "Mail"; }
+  function fullMail(g) { return !!state.outlookFullMail && isMail(g); }
+
+  /** While full mails are off, a mail conversation offers them: toasts
+   *  keep only the start of a mail. */
+  function fullMailOffer(g) {
+    if (state.outlookFullMail || !isMail(g)) { return ""; }
+    return '<div class="tnote">Windows keeps only the start of each email. ' +
+      '<button class="linkbtn" data-full-mail>Show full emails from Outlook</button></div>';
+  }
+
+  /** Turns full mails on or off (also from the menu). */
+  function setFullMail(on) {
+    state.outlookFullMail = on;
+    askedThreads = {};
+    post({ type: "setOutlookFullMail", on: on });
+    draw();
+  }
 
   /** The conversation of mail group `g` (asked for the first time it is
    *  shown), or null when full mails do not apply. */
@@ -491,7 +510,7 @@
         '<button class="btn pri" data-act="open">' + esc(openLabel(g)) + "</button></div>" +
         (note ? '<div class="note">' + esc(note) + "</div>" : "") +
         '<div class="body ' + (p.chat ? "chatlog" : "cards") + '" id="stage-body">' +
-        (thread ? threadHtml(g, thread, cards) : cards) + "</div>";
+        (thread ? threadHtml(g, thread, cards) : fullMailOffer(g) + cards) + "</div>";
     }
     // A re-render of the same conversation (a new notification, a thread
     // read) keeps the reader's place in it.
@@ -540,7 +559,8 @@
         // are on.
         var thread = open ? mailThread(g) : null, note = threadNote(thread);
         var content = open || state.expandAll
-          ? (thread ? (note ? '<div class="note">' + esc(note) + "</div>" : "") + '<div class="mails">' + threadHtml(g, thread, itemList(g, title)) + "</div>" : itemList(g, title))
+          ? (thread ? (note ? '<div class="note">' + esc(note) + "</div>" : "") + '<div class="mails">' + threadHtml(g, thread, itemList(g, title)) + "</div>"
+            : (open && fullMailOffer(g) ? '<div class="mails">' + fullMailOffer(g) + "</div>" : "") + itemList(g, title))
           : '<div class="it pv2">' + previewHtml(g, newestItem(g), title) + "</div>";
         return '<div class="acc' + (open ? " sel" : "") + (g.low ? " low" : "") + '" data-key="g' + esc(g.key) + '"><div class="ah">' + groupIcon(g) +
           '<div class="nm">' + esc(title) + meMark(g) + '</div><div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>" +
@@ -863,10 +883,7 @@
     post({ type: "setClearReadInSlack", on: state.clearReadInSlack });
   });
   $("opt-outlook").addEventListener("change", function (ev) {
-    state.outlookFullMail = ev.target.checked;
-    askedThreads = {};
-    post({ type: "setOutlookFullMail", on: state.outlookFullMail });
-    draw();
+    setFullMail(ev.target.checked);
   });
   /** Saves the names typed in the menu (comma separated). */
   function saveNames() {
@@ -956,6 +973,7 @@
     if (msg) { post({ type: "messageSender", id: Number(msg.getAttribute("data-msg")) }); return; }
     var retry = t.closest("[data-retry-thread]");
     if (retry) { retryThread(Number(retry.getAttribute("data-retry-thread"))); return; }
+    if (t.closest("[data-full-mail]")) { setFullMail(true); return; }
     // A full mail is for reading: clicks in it neither open nor select.
     if (t.closest(".acc.sel .mail, .stage .mail")) { return; }
     // Don't open a message when the click ends a text selection.
