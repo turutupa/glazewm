@@ -21,7 +21,7 @@ use crate::{
     clear_invalid_drag_preview, start_drag_preview, update_drag_preview,
   },
   events::handle_window_moved_or_resized_end,
-  models::{Monitor, NonTilingWindow, WindowContainer},
+  models::{Monitor, NonTilingWindow, TilingWindow, WindowContainer},
   traits::{CommonGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -314,7 +314,7 @@ pub fn handle_window_moved_or_resized(
     // makes it fullscreen.
     let is_zoomed = window
       .as_tiling_window()
-      .is_some_and(|window| window.zoom().is_some());
+      .is_some_and(TilingWindow::is_zoomed);
 
     let should_fullscreen = if is_zoomed {
       false
