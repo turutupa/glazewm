@@ -8,6 +8,10 @@ use std::{
   time::{Duration, Instant},
 };
 
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+  VIRTUAL_KEY, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN,
+};
+
 use crate::{DragModifier, Point, Rect, WindowId};
 
 /// Time after a session starts from which a physically released button
@@ -111,6 +115,89 @@ pub(crate) fn is_grab_modifier_active(
     DragModifier::Alt => keys.alt && !keys.ctrl,
     DragModifier::Win => keys.win,
   }
+}
+
+/// A key press or release being handled by the keyboard hook.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct KeyTransition {
+  pub key: VIRTUAL_KEY,
+  pub is_down: bool,
+}
+
+/// Gets whether a key of the given drag modifier is held (either side).
+///
+/// Ctrl is not considered, so `AltGr` counts as Alt here; this only
+/// decides whether a grab is possible, `is_grab_modifier_active` decides
+/// whether a press starts one.
+///
+/// `transition` is the key event being handled, if any. Low-level hooks
+/// run before the system key state is updated, so the event's own key
+/// is taken from the event, and `is_key_down` is only asked about the
+/// other keys.
+pub(crate) fn is_drag_modifier_held(
+  modifier: DragModifier,
+  transition: Option<KeyTransition>,
+  is_key_down: impl Fn(VIRTUAL_KEY) -> bool,
+) -> bool {
+  let (generic, sides) = match modifier {
+    DragModifier::Alt => (Some(VK_MENU), [VK_LMENU, VK_RMENU]),
+    DragModifier::Win => (None, [VK_LWIN, VK_RWIN]),
+  };
+
+  match transition {
+    // Injected input may use the side-less code, which stands for both
+    // keys.
+    Some(transition) if Some(transition.key) == generic => {
+      transition.is_down
+    }
+    Some(transition) if sides.contains(&transition.key) => {
+      transition.is_down
+        || sides
+          .into_iter()
+          .any(|key| key != transition.key && is_key_down(key))
+    }
+    _ => sides.into_iter().any(is_key_down),
+  }
+}
+
+/// Inputs that decide whether the low-level mouse hook is installed.
+// LINT: Independent facts gathered from different sources; a state
+// machine or enum would not fit them better.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MouseHookDemand {
+  /// Whether the drag hook was terminated (feature disabled, WM paused
+  /// or shutting down).
+  pub is_terminated: bool,
+
+  /// Whether key events reach the drag hook (i.e. the keyboard hook is
+  /// installed). Without them, a modifier press can't install the mouse
+  /// hook in time, so it stays installed.
+  pub is_observing_keys: bool,
+
+  /// Whether the drag modifier is held.
+  pub is_modifier_held: bool,
+
+  /// Whether a drag session (or a press that may become one) is in
+  /// progress. It continues after the modifier is released.
+  pub is_session_active: bool,
+
+  /// Whether the release of a swallowed press is still to come (its
+  /// button is held), which must be swallowed too.
+  pub is_release_pending: bool,
+}
+
+/// Gets whether the low-level mouse hook must be installed.
+///
+/// A low-level mouse hook makes the system wait on the hook thread for
+/// every mouse event, so it's only installed while a grab can start
+/// (modifier held) or a session still needs mouse input.
+pub(crate) fn needs_mouse_hook(demand: MouseHookDemand) -> bool {
+  !demand.is_terminated
+    && (!demand.is_observing_keys
+      || demand.is_modifier_held
+      || demand.is_session_active
+      || demand.is_release_pending)
 }
 
 /// Gets whether the cursor left the drag rectangle around the press
@@ -535,6 +622,14 @@ impl SessionTracker {
   /// Gets the button driving the in-progress session.
   pub fn active_button(&self) -> Option<DragButton> {
     self.active.as_ref().map(|session| session.start.button)
+  }
+
+  /// Gets the buttons whose next release will be swallowed, because
+  /// their press was swallowed by a session that has since ended.
+  pub fn pending_releases(&self) -> impl Iterator<Item = DragButton> + '_ {
+    [DragButton::Left, DragButton::Right]
+      .into_iter()
+      .filter(|button| self.swallow_up[button.index()])
   }
 
   /// Starts a new session for a swallowed press, ending any in-progress
@@ -1686,5 +1781,181 @@ mod tests {
     assert!(filter.accept(&start_cmd(2)));
     assert!(!filter.accept(&apply(1, 2)));
     assert!(filter.accept(&apply(2, 2)));
+  }
+
+  /// Shorthand for a key transition.
+  fn key(key: VIRTUAL_KEY, is_down: bool) -> KeyTransition {
+    KeyTransition { key, is_down }
+  }
+
+  #[test]
+  fn modifier_held_from_key_state_without_transition() {
+    let none_down = |_: VIRTUAL_KEY| false;
+    let right_alt_down = |key: VIRTUAL_KEY| key == VK_RMENU;
+    let left_win_down = |key: VIRTUAL_KEY| key == VK_LWIN;
+
+    assert!(!is_drag_modifier_held(DragModifier::Alt, None, none_down));
+    assert!(is_drag_modifier_held(
+      DragModifier::Alt,
+      None,
+      right_alt_down
+    ));
+    assert!(!is_drag_modifier_held(
+      DragModifier::Alt,
+      None,
+      left_win_down
+    ));
+
+    assert!(is_drag_modifier_held(
+      DragModifier::Win,
+      None,
+      left_win_down
+    ));
+    assert!(!is_drag_modifier_held(
+      DragModifier::Win,
+      None,
+      right_alt_down
+    ));
+  }
+
+  #[test]
+  fn modifier_transition_overrides_stale_key_state() {
+    // Press: the key state doesn't show it yet.
+    assert!(is_drag_modifier_held(
+      DragModifier::Alt,
+      Some(key(VK_LMENU, true)),
+      |_| false
+    ));
+
+    // Release: the key state still shows it as down.
+    assert!(!is_drag_modifier_held(
+      DragModifier::Alt,
+      Some(key(VK_LMENU, false)),
+      |key| key == VK_LMENU
+    ));
+
+    // Release of one side while the other is still held.
+    assert!(is_drag_modifier_held(
+      DragModifier::Win,
+      Some(key(VK_LWIN, false)),
+      |key| key == VK_LWIN || key == VK_RWIN
+    ));
+
+    // The side-less Alt code stands for both sides.
+    assert!(is_drag_modifier_held(
+      DragModifier::Alt,
+      Some(key(VK_MENU, true)),
+      |_| false
+    ));
+    assert!(!is_drag_modifier_held(
+      DragModifier::Alt,
+      Some(key(VK_MENU, false)),
+      |key| key == VK_LMENU
+    ));
+  }
+
+  #[test]
+  fn unrelated_transition_falls_back_to_key_state() {
+    // E.g. the injected mask key, or Ctrl of `AltGr`.
+    let other = Some(key(VIRTUAL_KEY(0xE8), true));
+
+    assert!(is_drag_modifier_held(DragModifier::Alt, other, |key| {
+      key == VK_LMENU
+    }));
+    assert!(!is_drag_modifier_held(DragModifier::Alt, other, |_| false));
+
+    // An Alt event says nothing about Win.
+    assert!(!is_drag_modifier_held(
+      DragModifier::Win,
+      Some(key(VK_LMENU, true)),
+      |_| false
+    ));
+  }
+
+  #[test]
+  fn mouse_hook_installed_only_when_needed() {
+    let idle = MouseHookDemand {
+      is_observing_keys: true,
+      ..MouseHookDemand::default()
+    };
+
+    // Idle: no mouse hook.
+    assert!(!needs_mouse_hook(idle));
+
+    // Each reason on its own installs it.
+    for demand in [
+      MouseHookDemand {
+        is_modifier_held: true,
+        ..idle
+      },
+      MouseHookDemand {
+        is_session_active: true,
+        ..idle
+      },
+      MouseHookDemand {
+        is_release_pending: true,
+        ..idle
+      },
+      MouseHookDemand {
+        is_observing_keys: false,
+        ..idle
+      },
+    ] {
+      assert!(needs_mouse_hook(demand), "{demand:?}");
+
+      // Never once terminated.
+      assert!(!needs_mouse_hook(MouseHookDemand {
+        is_terminated: true,
+        ..demand
+      }));
+    }
+  }
+
+  #[test]
+  fn session_keeps_mouse_hook_after_modifier_release() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+    let _ = tracker.on_move(&mv(170, 150, true, t0, 5));
+
+    let demand = |tracker: &SessionTracker| MouseHookDemand {
+      is_observing_keys: true,
+      is_modifier_held: false,
+      is_session_active: tracker.is_active(),
+      is_release_pending: tracker.pending_releases().next().is_some(),
+      ..MouseHookDemand::default()
+    };
+
+    // Modifier released mid-drag: the drag still needs the hook.
+    assert!(needs_mouse_hook(demand(&tracker)));
+
+    // The drag ends with the button release: the hook can go.
+    let _ = tracker.on_button_up(DragButton::Left);
+    assert!(!needs_mouse_hook(demand(&tracker)));
+  }
+
+  #[test]
+  fn pending_release_tracked_until_swallowed() {
+    let t0 = Instant::now();
+    let mut tracker = SessionTracker::default();
+    let _ =
+      tracker.start(session_start(DragButton::Left, DragKind::Move, t0));
+    assert_eq!(tracker.pending_releases().count(), 0);
+
+    // Esc ends the session; the held button's release is still to come.
+    let _ = tracker.on_move(&MoveInput {
+      is_escape_down: true,
+      ..mv(180, 150, true, t0, 10)
+    });
+    assert!(!tracker.is_active());
+    assert_eq!(
+      tracker.pending_releases().collect::<Vec<_>>(),
+      vec![DragButton::Left]
+    );
+
+    // The release is swallowed and clears it.
+    assert!(tracker.on_button_up(DragButton::Left).swallow);
+    assert_eq!(tracker.pending_releases().count(), 0);
   }
 }

@@ -99,6 +99,38 @@ fn managed_window_ids(wm: &WindowManager) -> Vec<WindowId> {
     .collect()
 }
 
+/// Gets whether a WM event can come with a change to the set of managed
+/// windows, so the grab-and-move hook's copy of it must be refreshed.
+///
+/// Besides managing and unmanaging, scratchpads are detached from the
+/// tree while hidden and reattached when shown, without either event;
+/// both come with a focus change (a shown scratchpad is focused, and
+/// hiding a focused one focuses another window). Config reloads and
+/// pausing can enable the hook, which then needs the current set.
+///
+/// The match is exhaustive on purpose, so new events must be classified.
+fn can_change_managed_windows(event: &WmEvent) -> bool {
+  match event {
+    WmEvent::WindowManaged { .. }
+    | WmEvent::WindowUnmanaged { .. }
+    | WmEvent::FocusChanged { .. }
+    | WmEvent::UserConfigChanged { .. }
+    | WmEvent::PauseChanged { .. } => true,
+    WmEvent::ApplicationExiting
+    | WmEvent::CursorSettingsChanged { .. }
+    | WmEvent::BindingModesChanged { .. }
+    | WmEvent::FocusedContainerMoved { .. }
+    | WmEvent::MonitorAdded { .. }
+    | WmEvent::MonitorRemoved { .. }
+    | WmEvent::MonitorUpdated { .. }
+    | WmEvent::TilingDirectionChanged { .. }
+    | WmEvent::TilingLayoutChanged { .. }
+    | WmEvent::WorkspaceActivated { .. }
+    | WmEvent::WorkspaceDeactivated { .. }
+    | WmEvent::WorkspaceUpdated { .. } => false,
+  }
+}
+
 /// Handles a grab-and-move drag lifecycle event by feeding it through
 /// the same path as a native interactive move/resize, so `active_drag`
 /// and tiling reflow behave identically to a title-bar or border drag.
@@ -393,10 +425,15 @@ async fn start_wm(
       Some(wm_event) = wm.event_rx.recv() => {
         tracing::debug!("Received WM event: {:?}", wm_event);
 
-        // Keep the grab-and-move hook's set of managed windows fresh.
-        // Manage/unmanage always emit WM events, so this can't go
-        // stale; the update is diff-checked internally.
-        mouse_drag_hook.update_managed_windows(&managed_window_ids(&wm));
+        // Keep the grab-and-move hook's set of managed windows fresh,
+        // only on events that can change it and only while the feature
+        // is on (enabling it refreshes the set first, below). The update
+        // is diff-checked internally.
+        if mouse_drag_hook.is_enabled()
+          && can_change_managed_windows(&wm_event)
+        {
+          mouse_drag_hook.update_managed_windows(&managed_window_ids(&wm));
+        }
 
         // Disable mouse listener when the WM is paused.
         if let WmEvent::PauseChanged { is_paused } = wm_event {
@@ -429,9 +466,18 @@ async fn start_wm(
           // Install or remove the grab-and-move hook. A config reload
           // installs a fresh one, which also recovers a hook that
           // Windows removed for being too slow.
+          let drag_options =
+            mouse_drag_options(&config, wm.state.is_paused);
+
+          // The set isn't kept current while the feature is off.
+          if drag_options.enabled && !mouse_drag_hook.is_enabled() {
+            mouse_drag_hook
+              .update_managed_windows(&managed_window_ids(&wm));
+          }
+
           sync_mouse_drag_hook(
             &mut mouse_drag_hook,
-            mouse_drag_options(&config, wm.state.is_paused),
+            drag_options,
             matches!(wm_event, WmEvent::UserConfigChanged { .. }),
           );
         }
@@ -546,5 +592,31 @@ fn update_path_env() {
     tracing::warn!(
       "Failed to query login shell for PATH. Keeping existing PATH."
     );
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::WmEvent;
+
+  use super::can_change_managed_windows;
+
+  #[test]
+  fn managed_windows_refresh_only_on_relevant_events() {
+    assert!(can_change_managed_windows(&WmEvent::PauseChanged {
+      is_paused: false
+    }));
+    assert!(can_change_managed_windows(&WmEvent::WindowUnmanaged {
+      unmanaged_id: uuid::Uuid::nil(),
+      unmanaged_handle: 1,
+    }));
+
+    assert!(!can_change_managed_windows(&WmEvent::ApplicationExiting));
+    assert!(!can_change_managed_windows(
+      &WmEvent::CursorSettingsChanged {
+        focus_follows_cursor: true,
+        cursor_jump_enabled: false,
+      }
+    ));
   }
 }

@@ -4,8 +4,8 @@ use windows::Win32::{
   Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM},
   UI::{
     Input::KeyboardAndMouse::{
-      GetKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL,
-      VK_RMENU, VK_RSHIFT, VK_RWIN,
+      GetKeyState, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+      VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
     },
     WindowsAndMessaging::{
       CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
@@ -19,12 +19,40 @@ use crate::{Dispatcher, Key, KeyCode};
 /// Callback stored in [`HOOK`] for intercepting keyboard events.
 type HookCallback = Box<dyn Fn(KeyEvent) -> bool>;
 
+/// Observer of raw key events, called with the virtual-key code and
+/// whether the key was pressed (`true`) or released.
+pub(crate) type KeyObserver = fn(VIRTUAL_KEY, bool);
+
 thread_local! {
   /// Stores the hook callback for the current thread.
   ///
   /// The hook callback is called for every keyboard event and returns
   /// `true` if the event should be intercepted.
   static HOOK: Cell<Option<HookCallback>> = Cell::default();
+
+  /// Observer called for every keyboard event on the current thread,
+  /// before the hook callback. Lets other hooks on the dispatcher's
+  /// thread (e.g. `MouseDragHook`) follow key presses without a hook of
+  /// their own.
+  static KEY_OBSERVER: Cell<Option<KeyObserver>> = Cell::default();
+}
+
+/// Sets (or clears, with `None`) the key observer of the current thread.
+///
+/// Must be called on the dispatcher's thread to receive events.
+pub(crate) fn set_key_observer(observer: Option<KeyObserver>) {
+  KEY_OBSERVER.with(|state| state.set(observer));
+}
+
+/// Gets whether a keyboard hook is registered on the current thread,
+/// i.e. whether its key observer receives events.
+pub(crate) fn is_keyboard_hook_registered() -> bool {
+  HOOK.with(|state| {
+    let callback = state.take();
+    let is_registered = callback.is_some();
+    state.set(callback);
+    is_registered
+  })
 }
 
 /// A key event received from the keyboard hook.
@@ -166,6 +194,11 @@ impl KeyboardHook {
     #[allow(clippy::cast_possible_truncation)]
     let is_keypress =
       wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+
+    // Notify the observer of every key, including ones without a `Key`.
+    if let Some(observer) = KEY_OBSERVER.with(Cell::get) {
+      observer(VIRTUAL_KEY(key_code.0), is_keypress);
+    }
 
     let Ok(key) = Key::try_from(key_code) else {
       return unsafe { CallNextHookEx(None, code, wparam, lparam) };
