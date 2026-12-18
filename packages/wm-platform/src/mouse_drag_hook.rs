@@ -56,9 +56,10 @@ pub enum MouseDragEvent {
 /// and resizes apart by whether the window's size changed, as for native
 /// drags.
 ///
-/// The underlying system hook is only installed while the feature is
-/// enabled (see [`MouseDragHook::configure`]), since every mouse click
-/// on the system goes through it.
+/// Nothing is installed while the feature is disabled (see
+/// [`MouseDragHook::configure`]). While enabled, the underlying system
+/// mouse hook is only installed while the modifier is held or a drag
+/// needs it, since every mouse event on the system goes through it.
 ///
 /// The WM keeps the hook's set of managed window handles up to date;
 /// unmanaged/ignored windows pass clicks through untouched, so window
@@ -143,9 +144,10 @@ impl MouseDragHook {
     self.configure(options)
   }
 
-  /// Gets whether the system hook is currently installed.
+  /// Gets whether the feature is enabled, i.e. the platform hook is set
+  /// up (its system mouse hook may still be uninstalled while idle).
   #[must_use]
-  pub fn is_installed(&self) -> bool {
+  pub fn is_enabled(&self) -> bool {
     self.inner.is_some()
   }
 

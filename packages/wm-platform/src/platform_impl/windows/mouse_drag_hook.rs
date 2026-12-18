@@ -46,11 +46,13 @@ use windows::Win32::{
 };
 
 use super::{
+  keyboard_hook::{is_keyboard_hook_registered, set_key_observer},
   mouse_drag_session::{
-    is_grab_modifier_active, is_update_settled, resize_edges_at,
-    DragButton, DragKind, DragThreshold, MinSize, ModifierKeys, MoveInput,
-    MoverCommand, MoverFilter, MoverQueue, Replay, SessionStart,
-    SessionTracker, TrackerOutput,
+    is_drag_modifier_held, is_grab_modifier_active, is_update_settled,
+    needs_mouse_hook, resize_edges_at, DragButton, DragKind,
+    DragThreshold, KeyTransition, MinSize, ModifierKeys, MouseHookDemand,
+    MoveInput, MoverCommand, MoverFilter, MoverQueue, Replay,
+    SessionStart, SessionTracker, TrackerOutput,
   },
   FOREGROUND_INPUT_IDENTIFIER,
 };
@@ -109,8 +111,17 @@ struct HookState {
   tracker: SessionTracker,
 
   /// Set by `terminate`, so a press being handled concurrently can't
-  /// start a session afterwards.
+  /// start a session afterwards, and the mouse hook is never installed
+  /// again.
   is_terminated: bool,
+
+  /// Handle of the low-level mouse hook while installed. Installed and
+  /// removed on the dispatcher's thread (see `sync_mouse_hook`).
+  mouse_hook: Option<HHOOK>,
+
+  /// Whether the last attempt to install the mouse hook failed, so a
+  /// persistent failure is only warned about once.
+  has_install_failed: bool,
 }
 
 /// Mover-side state, guarded by a single mutex.
@@ -297,12 +308,23 @@ enum MoverStep {
 ///
 /// Presses on these pass through untouched.
 ///
+/// # Hook lifetime
+///
+/// A low-level mouse hook makes the system wait on the hook thread for
+/// every mouse event, so the `WH_MOUSE_LL` hook is only installed while
+/// it's needed (AltSnap-style): while the drag modifier is held, and
+/// after its release until the session that needs mouse input ends
+/// (a drag continues if the modifier is released mid-drag). The
+/// modifier is followed through the keyboard hook's key observer (no
+/// extra hook), and checked against the physical key state on each key
+/// and mouse event, so a lost press or release (e.g. to a secure
+/// desktop) never leaves the hook stuck: autorepeat of a held modifier
+/// or the next mouse event corrects it. Without a keyboard hook on the
+/// dispatcher's thread, the mouse hook stays installed.
+///
 /// Platform-specific: this is a Windows-only feature (`WH_MOUSE_LL`).
 #[derive(Debug)]
 pub struct MouseDragHook {
-  /// Handle of the registered hook; `None` once terminated.
-  hook: Option<HHOOK>,
-
   /// Mover thread; `None` once terminated.
   mover_thread: Option<JoinHandle<()>>,
 
@@ -311,11 +333,14 @@ pub struct MouseDragHook {
 }
 
 impl MouseDragHook {
-  /// Creates an instance of `MouseDragHook` and installs the hook.
+  /// Creates an instance of `MouseDragHook` and registers it on the
+  /// dispatcher's thread. The mouse hook is installed right away if the
+  /// modifier is already held.
   ///
   /// Returns an error if a mouse drag hook is already registered on the
-  /// dispatcher's thread, or if the hook or its mover thread can't be
-  /// created.
+  /// dispatcher's thread, or if its mover thread can't be created.
+  /// Failing to install the mouse hook is logged and retried on the
+  /// next key event instead.
   pub fn new(
     options: MouseDragOptions,
     event_tx: mpsc::UnboundedSender<MouseDragEvent>,
@@ -329,6 +354,8 @@ impl MouseDragHook {
         },
         tracker: SessionTracker::default(),
         is_terminated: false,
+        mouse_hook: None,
+        has_install_failed: false,
       }),
       dragging: AtomicBool::new(false),
       managed_windows: RwLock::new(HashSet::new()),
@@ -348,20 +375,16 @@ impl MouseDragHook {
       .spawn(move || Self::run_mover(&mover_shared))?;
 
     let mut instance = Self {
-      hook: None,
       mover_thread: Some(mover_thread),
       shared: Arc::clone(&shared),
       dispatcher: dispatcher.clone(),
     };
 
-    let install_result =
-      dispatcher.dispatch_sync(move || Self::install(shared));
+    let register_result =
+      dispatcher.dispatch_sync(move || Self::register(&shared));
 
-    match install_result {
-      Ok(Ok(hook)) => {
-        instance.hook = Some(hook);
-        Ok(instance)
-      }
+    match register_result {
+      Ok(Ok(())) => Ok(instance),
       Ok(Err(err)) | Err(err) => {
         instance.stop_mover();
         Err(err)
@@ -369,14 +392,16 @@ impl MouseDragHook {
     }
   }
 
-  /// Registers the hook procedure on the current thread.
+  /// Registers the shared state and the key observer on the current
+  /// thread, then installs the mouse hook if it's already needed (e.g.
+  /// the modifier is held while the feature is turned on).
   ///
   /// Must be called on the dispatcher's thread.
-  fn install(shared: Arc<SharedState>) -> crate::Result<HHOOK> {
+  fn register(shared: &Arc<SharedState>) -> crate::Result<()> {
     let is_registered = HOOK.with(|state| {
       let existing = state.take();
       let is_registered = existing.is_some();
-      state.set(existing.or(Some(shared)));
+      state.set(existing.or_else(|| Some(Arc::clone(shared))));
       is_registered
     });
 
@@ -388,34 +413,145 @@ impl MouseDragHook {
       ));
     }
 
-    // SAFETY: `hook_proc` matches the `HOOKPROC` signature and lives for
-    // the whole program. A null module handle with a thread ID of 0 is
-    // valid for low-level hooks, which run in the installing process.
-    let result = unsafe {
-      SetWindowsHookExW(
-        WH_MOUSE_LL,
-        Some(Self::hook_proc),
-        HINSTANCE::default(),
-        0,
-      )
+    set_key_observer(Some(Self::on_key_event));
+    Self::sync_mouse_hook(shared, None);
+
+    Ok(())
+  }
+
+  /// Removes the shared state and the key observer from the current
+  /// thread, if `shared` is the registered one.
+  ///
+  /// Must be called on the dispatcher's thread.
+  fn unregister(shared: &Arc<SharedState>) {
+    HOOK.with(|state| {
+      let existing = state.take();
+
+      if existing
+        .as_ref()
+        .is_some_and(|existing| Arc::ptr_eq(existing, shared))
+      {
+        set_key_observer(None);
+      } else {
+        state.set(existing);
+      }
+    });
+  }
+
+  /// Key observer registered with the keyboard hook: installs or removes
+  /// the mouse hook as the modifier is pressed and released.
+  ///
+  /// Runs inside the keyboard hook procedure on the dispatcher's thread,
+  /// so it must stay fast.
+  fn on_key_event(key: VIRTUAL_KEY, is_down: bool) {
+    HOOK.with(|state| {
+      let Some(shared) = state.take() else {
+        return;
+      };
+
+      Self::sync_mouse_hook(&shared, Some(KeyTransition { key, is_down }));
+      state.set(Some(shared));
+    });
+  }
+
+  /// Installs or removes the mouse hook to match whether it's needed.
+  ///
+  /// `transition` is the key event being handled by the keyboard hook,
+  /// if any (see `is_drag_modifier_held`).
+  ///
+  /// Must be called on the dispatcher's thread, which owns the hook and
+  /// runs its procedure.
+  fn sync_mouse_hook(
+    shared: &SharedState,
+    transition: Option<KeyTransition>,
+  ) {
+    let mut hook = shared.lock_hook();
+
+    let demand = MouseHookDemand {
+      is_terminated: hook.is_terminated,
+      is_observing_keys: is_keyboard_hook_registered(),
+      is_modifier_held: is_drag_modifier_held(
+        hook.options.modifier,
+        transition,
+        Self::is_async_key_down,
+      ),
+      is_session_active: hook.tracker.is_active(),
+      is_release_pending: hook
+        .tracker
+        .pending_releases()
+        .any(Self::is_button_physically_down),
     };
 
-    if result.is_err() {
-      HOOK.with(|state| {
-        state.take();
-      });
-    }
+    match (needs_mouse_hook(demand), hook.mouse_hook) {
+      (true, None) => {
+        // SAFETY: `hook_proc` matches the `HOOKPROC` signature and lives
+        // for the whole program. A null module handle with a thread ID
+        // of 0 is valid for low-level hooks, which run in the installing
+        // process.
+        let result = unsafe {
+          SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(Self::hook_proc),
+            HINSTANCE::default(),
+            0,
+          )
+        };
 
-    Ok(result?)
+        match result {
+          Ok(handle) => {
+            hook.mouse_hook = Some(handle);
+            hook.has_install_failed = false;
+          }
+          Err(err) => {
+            if hook.has_install_failed {
+              tracing::debug!("Failed to install mouse drag hook: {err}");
+            } else {
+              tracing::warn!("Failed to install mouse drag hook: {err}");
+            }
+
+            hook.has_install_failed = true;
+          }
+        }
+      }
+      (false, Some(handle)) => {
+        hook.mouse_hook = None;
+        drop(hook);
+
+        if let Err(err) = Self::unhook(handle) {
+          // E.g. the system already removed it for exceeding
+          // `LowLevelHooksTimeout`.
+          tracing::debug!("Failed to remove mouse drag hook: {err}");
+        }
+      }
+      _ => {}
+    }
+  }
+
+  /// Unregisters a mouse hook.
+  fn unhook(handle: HHOOK) -> crate::Result<()> {
+    // SAFETY: `handle` was returned by `SetWindowsHookExW`, and callers
+    // take it out of `HookState::mouse_hook` first, so it's unhooked at
+    // most once.
+    unsafe { UnhookWindowsHookEx(handle) }.map_err(crate::Error::from)
   }
 
   /// Updates the modifier key and resize option. Only affects presses
-  /// that come afterwards.
+  /// that come afterwards; the mouse hook is installed or removed to
+  /// match the new modifier.
   pub fn set_options(&self, options: MouseDragOptions) {
     self.shared.lock_hook().options = HookOptions {
       modifier: options.modifier,
       resize_enabled: options.resize_enabled,
     };
+
+    let shared = Arc::clone(&self.shared);
+    let result = self
+      .dispatcher
+      .dispatch_async(move || Self::sync_mouse_hook(&shared, None));
+
+    if let Err(err) = result {
+      tracing::debug!("Failed to sync mouse drag hook: {err}");
+    }
   }
 
   /// Replaces the set of managed window IDs. Skips the write lock when
@@ -450,35 +586,40 @@ impl MouseDragHook {
   ///
   /// Idempotent; calls after the first are no-ops.
   pub fn terminate(&mut self) -> crate::Result<()> {
-    let replay = {
+    let (replay, mouse_hook, was_terminated) = {
       let mut hook = self.shared.lock_hook();
-      hook.is_terminated = true;
+      let was_terminated =
+        std::mem::replace(&mut hook.is_terminated, true);
       let output = hook.tracker.interrupt();
-      self.shared.commit(&hook, output).replay
+      let replay = self.shared.commit(&hook, output).replay;
+      (replay, hook.mouse_hook.take(), was_terminated)
     };
+
+    if was_terminated {
+      return Ok(());
+    }
 
     if let Some(replay) = replay {
       Self::send_replay(replay);
     }
 
-    let unhook_result = match self.hook.take() {
-      Some(hook) => {
-        // SAFETY: `hook` was returned by `SetWindowsHookExW` and is
-        // unhooked at most once, since it was just taken out of `self`.
-        let result = unsafe { UnhookWindowsHookEx(hook) };
+    // Unhook and unregister on the dispatcher's thread, which owns the
+    // hook and the thread-locals. Synchronously, so a hook created right
+    // after (e.g. on config reload) finds the thread free.
+    let shared = Arc::clone(&self.shared);
+    let result = self.dispatcher.dispatch_sync(move || {
+      Self::unregister(&shared);
+      mouse_hook.map_or(Ok(()), Self::unhook)
+    });
 
-        // Clear the thread-local on the dispatcher's thread, where it
-        // lives. Fails only if the event loop already stopped, in which
-        // case the thread-local is gone with it.
-        let _ = self.dispatcher.dispatch_async(|| {
-          HOOK.with(|state| {
-            state.take();
-          });
-        });
-
-        result.map_err(crate::Error::from)
+    let unhook_result = match result {
+      Ok(unhook_result) => unhook_result,
+      // The closure never ran. The thread-locals and any hook go away
+      // with the stopping event loop's thread, but unhook now regardless.
+      Err(crate::Error::EventLoopStopped) => {
+        mouse_hook.map_or(Ok(()), Self::unhook)
       }
-      None => Ok(()),
+      Err(err) => Err(err),
     };
 
     self.stop_mover();
@@ -1274,6 +1415,16 @@ impl MouseDragHook {
       let input = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
 
       let result = Self::handle_message(&shared, message, input);
+
+      // Remove the hook once no session needs it and the modifier is no
+      // longer held (e.g. its release was lost, or a drag that outlived
+      // it just ended). Skipped mid-drag, where it's always needed.
+      // Unhooking from inside the procedure is safe: the system keeps
+      // the hook alive until the call returns.
+      if !shared.dragging.load(Ordering::Relaxed) {
+        Self::sync_mouse_hook(&shared, None);
+      }
+
       state.set(Some(shared));
       result
     });
