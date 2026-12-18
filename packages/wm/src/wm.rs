@@ -173,14 +173,38 @@ impl WindowManager {
   ///
   /// Windows that follow workspace switches are moved along first, so
   /// that they're never hidden along with the workspace they were on.
+  ///
+  /// The focus hooks are skipped when nothing they read changed since
+  /// they last ran (see `WmState::focus_hooks_due`). Zooms are always
+  /// checked, since a drag can start without any queued change; that's
+  /// cheap, as only workspaces with a zoom are looked at.
   fn run_hooks(
     state: &mut WmState,
     config: &mut UserConfig,
   ) -> anyhow::Result<()> {
-    follow_workspace_switches(state, config)?;
-    hide_unfocused_scratchpads(state, config)?;
+    if state.focus_hooks_due() {
+      let result = Self::run_focus_hooks(state, config);
+
+      // A failed run is retried after the next event.
+      if result.is_err() {
+        state.invalidate_focus_hook_inputs();
+      }
+
+      result?;
+    }
+
     end_invalid_zooms(state, config);
     Ok(())
+  }
+
+  /// Runs the hooks that react to changes of focus or of displayed
+  /// workspaces.
+  fn run_focus_hooks(
+    state: &mut WmState,
+    config: &mut UserConfig,
+  ) -> anyhow::Result<()> {
+    follow_workspace_switches(state, config)?;
+    hide_unfocused_scratchpads(state, config)
   }
 
   /// Gets the tiling window that the fullscreen commands zoom instead
@@ -212,6 +236,8 @@ impl WindowManager {
     config: &UserConfig,
   ) -> anyhow::Result<()> {
     let state = &mut self.state;
+    // The hooks don't run here, so they run after the next event instead.
+    state.invalidate_focus_hook_inputs();
     handle_window_drag_cancelled(native_window, state, config)?;
 
     if !state.is_paused && state.pending_sync.has_changes() {
@@ -243,6 +269,9 @@ impl WindowManager {
       tick_drag_preview(cursor, Instant::now(), state, &config.value.gaps);
 
     if state.pending_sync.has_changes() {
+      // The hooks don't run here, so they run after the next event
+      // instead.
+      state.invalidate_focus_hook_inputs();
       platform_sync(state, config)?;
     }
 
@@ -274,7 +303,10 @@ impl WindowManager {
       config,
     )?;
 
-    if !state.is_paused {
+    if state.is_paused {
+      // The changes are synced below without the hooks seeing them.
+      state.invalidate_focus_hook_inputs();
+    } else {
       Self::run_hooks(state, config)?;
     }
 
@@ -741,7 +773,7 @@ impl WindowManager {
             // A zoomed window goes back to its place in the layout.
             if let Some(workspace) = window
               .as_tiling_window()
-              .filter(|window| window.zoom().is_some())
+              .filter(|window| window.is_zoomed())
               .and_then(CommonGetters::workspace)
             {
               end_zoom(&workspace, state);
@@ -857,14 +889,13 @@ impl WindowManager {
             maximized.unwrap_or(fullscreen_defaults.maximized);
 
           if let Some(window) = Self::zoomable_window(&window, config) {
-            return match window.zoom() {
-              Some(_) => {
-                let workspace =
-                  window.workspace().context("No workspace.")?;
-                end_zoom(&workspace, state);
-                Ok(())
-              }
-              None => zoom_window(&window, maximized, state),
+            return if window.is_zoomed() {
+              let workspace =
+                window.workspace().context("No workspace.")?;
+              end_zoom(&workspace, state);
+              Ok(())
+            } else {
+              zoom_window(&window, maximized, state)
             };
           }
 
