@@ -1,6 +1,11 @@
 //! The window: a `tao` window hosting a `WebView2` page through `wry`.
 
-use std::{borrow::Cow, path::PathBuf, sync::mpsc::Sender};
+use std::{
+  borrow::Cow,
+  collections::HashMap,
+  path::PathBuf,
+  sync::{mpsc::Sender, Arc, Mutex},
+};
 
 use anyhow::Context;
 use tao::{
@@ -19,6 +24,7 @@ use super::{
   system,
 };
 use crate::{
+  images,
   ipc::{PageMessage, SystemColors},
   panel::{Action, Panel},
   settings::{app_dir, Settings},
@@ -38,12 +44,13 @@ const INITIAL_BACKGROUND: (u8, u8, u8, u8) = (0x1f, 0x1f, 0x23, 255);
 
 /// Content security policy: only the embedded assets, no network.
 const CSP: &str = "default-src 'none'; script-src 'self'; \
-  style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+  style-src 'self' 'unsafe-inline'; \
+  img-src 'self' data: https://ca.slack-edge.com https://avatars.slack-edge.com; \
   font-src 'self'; connect-src 'none'; base-uri 'none'; \
   form-action 'none'; frame-ancestors 'none'";
 
 /// Embedded page assets as `(path, content type, bytes)`.
-const ASSETS: [(&str, &str, &[u8]); 3] = [
+const ASSETS: [(&str, &str, &[u8]); 4] = [
   (
     "/index.html",
     "text/html; charset=utf-8",
@@ -58,6 +65,11 @@ const ASSETS: [(&str, &str, &[u8]); 3] = [
     "/app.js",
     "text/javascript; charset=utf-8",
     include_bytes!("../../assets/app.js"),
+  ),
+  (
+    "/plugins.js",
+    "text/javascript; charset=utf-8",
+    include_bytes!("../../assets/plugins.js"),
   ),
 ];
 
@@ -110,18 +122,17 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
     EventLoopBuilder::<UserEvent>::with_user_event().build();
   let proxy = event_loop.create_proxy();
 
-  let window = WindowBuilder::new()
-    .with_title("GlazeWM Notifications")
-    .with_inner_size(LogicalSize::new(1000.0, 640.0))
-    .with_min_inner_size(LogicalSize::new(280.0, 160.0))
-    .with_background_color(INITIAL_BACKGROUND)
-    .build(&event_loop)
-    .context("Cannot create window.")?;
-
+  let window = build_window(&event_loop)?;
   tracing::info!("Window created.");
 
   let mut web_context = WebContext::new(Some(webview_data_dir()?));
-  let webview = build_webview(&window, &mut web_context, proxy.clone())?;
+  let images: Images = Arc::default();
+  let webview = build_webview(
+    &window,
+    &mut web_context,
+    proxy.clone(),
+    images.clone(),
+  )?;
   tracing::info!("WebView created.");
 
   let colors = color_watcher(&proxy);
@@ -136,6 +147,7 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
   let feed = if args.demo {
     panel.set_status("Demo data".to_string());
     panel.set_notifications(crate::demo::notifications(now_ms()));
+    share_images(&images, &panel);
     Feed::Demo
   } else {
     let listener_proxy = proxy.clone();
@@ -187,6 +199,7 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
       Event::UserEvent(event) => match event {
         UserEvent::Listener(ListenerEvent::Snapshot(notifications)) => {
           panel.set_notifications(notifications);
+          share_images(&images, &panel);
           render(&webview, &panel);
         }
         UserEvent::Listener(ListenerEvent::Status(status)) => {
@@ -223,10 +236,23 @@ fn perform(
     Action::Render => render(webview, panel),
     // `ShellExecuteW` can block (it may wait on the target app), so it
     // runs off the UI thread.
-    Action::Open { uri, aumid } => system::run_off_ui_thread(move || {
-      let result = match &uri {
-        Some(uri) => system::open_uri(uri),
-        None => system::activate_app(&aumid),
+    Action::Open {
+      uri,
+      aumid,
+      arguments,
+    } => system::run_off_ui_thread(move || {
+      let result = match (&uri, &arguments) {
+        (Some(uri), _) => system::open_uri(uri),
+        // Replays the toast click; the app opens the exact item.
+        (None, Some(arguments)) => {
+          system::activate_toast(&aumid, arguments).or_else(|err| {
+            tracing::info!(
+              "Toast activation failed ({err:#}); opening app."
+            );
+            system::activate_app(&aumid)
+          })
+        }
+        (None, None) => system::activate_app(&aumid),
       };
 
       match result {
@@ -277,10 +303,14 @@ fn build_webview(
   window: &tao::window::Window,
   web_context: &mut WebContext,
   proxy: EventLoopProxy<UserEvent>,
+  images: Images,
 ) -> anyhow::Result<WebView> {
   WebViewBuilder::new_with_web_context(web_context)
-    .with_custom_protocol(PROTOCOL.to_string(), |_, request| {
-      serve(&request)
+    .with_custom_protocol(PROTOCOL.to_string(), move |_, request| {
+      match request.uri().path().strip_prefix("/img/") {
+        Some(id) => serve_image(id, &images),
+        None => serve(&request),
+      }
     })
     .with_url(format!("{ORIGIN}/index.html"))
     .with_navigation_handler(|url| url.starts_with(ORIGIN))
@@ -297,6 +327,93 @@ fn build_webview(
     })
     .build(window)
     .context("Cannot create WebView2. Is the WebView2 runtime installed?")
+}
+
+/// Creates the viewer's window, painted in the dark themes' colour until
+/// the page reports its own.
+fn build_window(
+  event_loop: &tao::event_loop::EventLoop<UserEvent>,
+) -> anyhow::Result<tao::window::Window> {
+  WindowBuilder::new()
+    .with_title("Notifications")
+    .with_window_icon(window_icon())
+    .with_inner_size(LogicalSize::new(1000.0, 640.0))
+    .with_min_inner_size(LogicalSize::new(280.0, 160.0))
+    .with_background_color(INITIAL_BACKGROUND)
+    .build(event_loop)
+    .context("Cannot create window.")
+}
+
+/// Size of the window icon; Windows scales it for the title bar and
+/// taskbar.
+const WINDOW_ICON_SIZE: u32 = 64;
+
+/// Returns the logo as the window icon.
+fn window_icon() -> Option<tao::window::Icon> {
+  let rgba = crate::icon_art::render(WINDOW_ICON_SIZE);
+  tao::window::Icon::from_rgba(rgba, WINDOW_ICON_SIZE, WINDOW_ICON_SIZE)
+    .inspect_err(|err| {
+      tracing::warn!("Cannot make the window icon: {err}");
+    })
+    .ok()
+}
+
+/// Local picture files of the current notifications by ID, shared with
+/// the page's request handler.
+type Images = Arc<Mutex<HashMap<u32, PathBuf>>>;
+
+/// Shares the current notifications' picture files with the page.
+fn share_images(images: &Images, panel: &Panel) {
+  if let Ok(mut map) = images.lock() {
+    *map = panel.image_files();
+  }
+}
+
+/// Serves a notification's local picture (`/img/<id>`).
+///
+/// Only image files inside the per-user app data and temp folders are
+/// served, so a toast cannot point the page at any other file.
+fn serve_image(id: &str, images: &Images) -> Response<Cow<'static, [u8]>> {
+  let not_found = || {
+    Response::builder()
+      .status(StatusCode::NOT_FOUND)
+      .body(Cow::Borrowed(&[][..]))
+      .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
+  };
+
+  let path = id
+    .parse::<u32>()
+    .ok()
+    .and_then(|id| images.lock().ok()?.get(&id).cloned());
+  let Some(path) = path else {
+    return not_found();
+  };
+
+  let roots: Vec<PathBuf> = ["LOCALAPPDATA", "TEMP"]
+    .iter()
+    .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+    .collect();
+
+  let small = std::fs::metadata(&path).is_ok_and(|meta| {
+    meta.is_file() && meta.len() <= images::MAX_IMAGE_BYTES
+  });
+  if !small || !images::is_allowed(&path, &roots) {
+    return not_found();
+  }
+
+  let Ok(bytes) = std::fs::read(&path) else {
+    return not_found();
+  };
+  let Some(content_type) = images::sniff(&bytes) else {
+    return not_found();
+  };
+
+  Response::builder()
+    .header(CONTENT_TYPE, content_type)
+    .header("X-Content-Type-Options", "nosniff")
+    .header("Cache-Control", "no-store")
+    .body(Cow::Owned(bytes))
+    .unwrap_or_else(|_| not_found())
 }
 
 /// Serves an embedded asset.

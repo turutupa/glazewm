@@ -8,13 +8,16 @@ use crate::{
   badges::BadgeTracker,
   classify::{
     conversation_kind, group_key, is_low_priority, is_outlook_reminder,
-    outlook_sender, parse_slack_launch, section_key, ConversationKind,
-    Source,
+    outlook_sender, page_image, parse_slack_launch, section_key,
+    slack_user, ConversationKind, Source,
   },
   model::RawNotification,
 };
 
 /// One notification as the page shows it.
+///
+/// Its flags are independent facts the page reads, not a state machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ItemView {
   /// Platform notification ID.
@@ -29,6 +32,12 @@ pub struct ItemView {
   pub new: bool,
   /// Whether "open in app" can jump to this exact item.
   pub deep_link: bool,
+  /// Address of the sender's picture, if it may be shown.
+  pub image: Option<String>,
+  /// Whether it is a reply in a Slack thread.
+  pub thread: bool,
+  /// Whether a direct message to the sender can be opened.
+  pub can_message: bool,
 }
 
 /// A group of notifications (a conversation, a sender, a meeting or an
@@ -68,13 +77,15 @@ pub struct GroupView {
   pub items: Vec<ItemView>,
 }
 
-/// How the user arranged the app sections.
+/// How the user arranged the app sections, and what the page may load.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Arrangement<'a> {
   /// Sections pinned to the top.
   pub pinned: &'a [String],
   /// Sections in dragged order.
   pub order: &'a [String],
+  /// Whether pictures hosted by Slack may be loaded.
+  pub remote_images: bool,
 }
 
 impl Arrangement<'_> {
@@ -125,7 +136,13 @@ pub fn build_groups(
 
     let reminder =
       source == Source::Outlook && is_outlook_reminder(notification);
-    let item = item_view(notification, source, reminder, badges);
+    let item = item_view(
+      notification,
+      source,
+      reminder,
+      badges,
+      arrangement.remote_images,
+    );
 
     let index = *index_by_key.entry(key.clone()).or_insert_with(|| {
       groups.push(new_group(
@@ -253,6 +270,7 @@ fn item_view(
   source: Source,
   reminder: bool,
   badges: &BadgeTracker,
+  remote_images: bool,
 ) -> ItemView {
   // Outlook mail texts are sender, subject, preview; the sender is the
   // group. Elsewhere (reminders included) the first text is the title
@@ -260,6 +278,7 @@ fn item_view(
   let first = usize::from(source == Source::Outlook && !reminder);
   let title = notification.text(first).unwrap_or_default().to_string();
   let body = notification.texts_from(first + 1);
+  let image = notification.image.as_deref();
 
   ItemView {
     id: notification.id,
@@ -267,11 +286,19 @@ fn item_view(
     body,
     time_ms: notification.created_ms,
     new: badges.is_new(notification.id),
-    deep_link: notification
-      .launch
-      .as_deref()
-      .and_then(crate::classify::launch_uri)
-      .is_some(),
+    // A URI opens directly; other launch arguments go to the app's
+    // toast activator, which opens the item as a click would.
+    deep_link: notification.launch.is_some(),
+    image: image
+      .and_then(|image| page_image(notification.id, image, remote_images)),
+    thread: source == Source::Slack
+      && notification
+        .launch
+        .as_deref()
+        .and_then(parse_slack_launch)
+        .is_some_and(|link| link.thread_ts.is_some()),
+    can_message: source == Source::Slack
+      && image.and_then(slack_user).is_some(),
   }
 }
 
@@ -294,6 +321,8 @@ mod tests {
       app_name: app.to_string(),
       texts: texts.iter().map(ToString::to_string).collect(),
       launch: launch.map(ToString::to_string),
+      image: None,
+      header: None,
       created_ms,
     }
   }
@@ -359,6 +388,7 @@ mod tests {
     let arrangement = Arrangement {
       pinned: &pinned,
       order: &order,
+      remote_images: false,
     };
     let groups =
       build_groups(&sample(), &BadgeTracker::new(), arrangement);
@@ -368,6 +398,7 @@ mod tests {
     let arrangement = Arrangement {
       pinned: &[],
       order: &order,
+      remote_images: false,
     };
     let groups =
       build_groups(&sample(), &BadgeTracker::new(), arrangement);
@@ -432,6 +463,7 @@ mod tests {
     let arrangement = Arrangement {
       pinned: &order,
       order: &order,
+      remote_images: false,
     };
     let groups =
       build_groups(&sample(), &BadgeTracker::new(), arrangement);

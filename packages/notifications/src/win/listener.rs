@@ -7,7 +7,7 @@
 use std::{
   sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
   thread,
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use anyhow::Context;
@@ -23,7 +23,11 @@ use windows::{
   },
 };
 
-use crate::model::{name_from_aumid, ticks_to_unix_ms, RawNotification};
+use super::store;
+use crate::{
+  model::{name_from_aumid, ticks_to_unix_ms, RawNotification},
+  toast_xml::{self, StoredToast},
+};
 
 /// How often the list is read without live updates.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -126,7 +130,8 @@ fn run(
   on_event(ListenerEvent::Status(status));
 
   let mut last: Option<Vec<RawNotification>> = None;
-  refresh(&listener, &mut last, on_event);
+  let mut store = StoreCache::default();
+  refresh(&listener, &mut store, &mut last, on_event);
 
   loop {
     match receiver.recv_timeout(timeout) {
@@ -150,7 +155,67 @@ fn run(
       }
     }
 
-    refresh(&listener, &mut last, on_event);
+    refresh(&listener, &mut store, &mut last, on_event);
+  }
+}
+
+/// The toasts last read from the notification store, and for which
+/// notification IDs.
+#[derive(Default)]
+struct StoreCache {
+  /// Sorted IDs of the notifications when the store was read.
+  ids: Vec<u32>,
+  /// Toasts read then.
+  toasts: Vec<StoredToast>,
+  /// Whether every notification was found in the store then.
+  complete: bool,
+  /// When the store was last read.
+  read_at: Option<Instant>,
+}
+
+/// How often the store is read again while some notifications are
+/// missing from it (Windows may write a toast after showing it).
+const STORE_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
+impl StoreCache {
+  /// Fills in what only the store has (`launch`, images, header).
+  ///
+  /// Reads the store again when the notifications changed, or every
+  /// 10 seconds while some were missing from it.
+  fn apply(&mut self, notifications: &mut [RawNotification]) {
+    let mut ids: Vec<u32> = notifications.iter().map(|n| n.id).collect();
+    ids.sort_unstable();
+
+    let retry = !self.complete
+      && self
+        .read_at
+        .is_none_or(|at| at.elapsed() >= STORE_RETRY_INTERVAL);
+
+    if ids == self.ids && !retry {
+      toast_xml::apply(notifications, &self.toasts);
+      return;
+    }
+
+    match store::read_toasts() {
+      Ok(toasts) => self.toasts = toasts,
+      Err(err) => {
+        tracing::warn!("Cannot read the notification store: {err:#}");
+        self.toasts.clear();
+      }
+    }
+
+    let matched = toast_xml::apply(notifications, &self.toasts);
+    if ids != self.ids {
+      tracing::info!(
+        "Notification store: {} toasts, matched {matched} of {}.",
+        self.toasts.len(),
+        notifications.len()
+      );
+    }
+
+    self.ids = ids;
+    self.complete = matched == notifications.len();
+    self.read_at = Some(Instant::now());
   }
 }
 
@@ -170,11 +235,13 @@ fn request_access(
 /// Reads the list and reports it if it changed.
 fn refresh(
   listener: &UserNotificationListener,
+  store: &mut StoreCache,
   last: &mut Option<Vec<RawNotification>>,
   on_event: &impl Fn(ListenerEvent),
 ) {
   match read_all(listener) {
-    Ok(notifications) => {
+    Ok(mut notifications) => {
+      store.apply(&mut notifications);
       if last.as_ref() != Some(&notifications) {
         tracing::debug!("Read {} notifications.", notifications.len());
         *last = Some(notifications.clone());
@@ -207,7 +274,7 @@ fn read_all(
 /// Reads one notification's app, time and texts.
 ///
 /// The listener API exposes only the text elements of the toast's
-/// binding: not its `launch` argument or images.
+/// binding; `StoreCache` adds the `launch` argument and images.
 fn read_one(
   notification: &UserNotification,
 ) -> windows::core::Result<RawNotification> {
@@ -245,6 +312,8 @@ fn read_one(
     app_name,
     texts,
     launch: None,
+    image: None,
+    header: None,
     created_ms,
   })
 }

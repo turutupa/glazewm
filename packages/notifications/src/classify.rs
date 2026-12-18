@@ -229,6 +229,65 @@ pub fn group_key(notification: &RawNotification) -> String {
   }
 }
 
+/// Whether an image URL is a Slack-hosted picture.
+#[must_use]
+pub fn is_slack_image(image: &str) -> bool {
+  Url::parse(image).is_ok_and(|url| {
+    url.scheme() == "https"
+      && url
+        .host_str()
+        .is_some_and(|host| host.ends_with(".slack-edge.com"))
+  })
+}
+
+/// Returns the workspace and user IDs in a Slack avatar URL
+/// (`https://ca.slack-edge.com/T…-U…-<hash>-<size>`).
+#[must_use]
+pub fn slack_user(image: &str) -> Option<(String, String)> {
+  if !is_slack_image(image) {
+    return None;
+  }
+
+  let url = Url::parse(image).ok()?;
+  let first = url.path_segments()?.next()?;
+  let mut parts = first.split('-');
+  let (team, user) = (parts.next()?, parts.next()?);
+
+  let id = |value: &str, prefixes: &[char]| {
+    value.len() >= 3
+      && value.starts_with(prefixes)
+      && value.chars().all(|c| c.is_ascii_alphanumeric())
+  };
+
+  (id(team, &['T', 'E']) && id(user, &['U', 'W']))
+    .then(|| (team.to_string(), user.to_string()))
+}
+
+/// Returns the `slack://` URI that opens a direct message with a user.
+#[must_use]
+pub fn slack_user_uri(team: &str, user: &str) -> Option<Url> {
+  let mut url = Url::parse("slack://user").ok()?;
+  url
+    .query_pairs_mut()
+    .append_pair("team", team)
+    .append_pair("id", user);
+  Some(url)
+}
+
+/// Returns the address the page loads a notification's picture from:
+/// Slack pictures by URL (only if `remote` allows it), local files
+/// through the viewer's own `/img/<id>` path.
+#[must_use]
+pub fn page_image(id: u32, image: &str, remote: bool) -> Option<String> {
+  if is_slack_image(image) {
+    return remote.then(|| image.to_string());
+  }
+
+  std::path::Path::new(image)
+    .is_absolute()
+    .then(|| format!("/img/{id}"))
+}
+
 /// Whether a `launch` string can be opened through protocol activation.
 ///
 /// Only absolute URIs with a scheme other than ones that would run code
@@ -260,6 +319,8 @@ mod tests {
       app_name: "App".to_string(),
       texts: texts.iter().map(ToString::to_string).collect(),
       launch: launch.map(ToString::to_string),
+      image: None,
+      header: None,
       created_ms: 0,
     }
   }
@@ -442,6 +503,42 @@ mod tests {
 
     let low = toast("Windows.SystemToast.Example", &["x"], None);
     assert_eq!(group_key(&low), "app:Windows.SystemToast.Example");
+  }
+
+  #[test]
+  fn slack_users_from_avatar_urls() {
+    assert_eq!(
+      slack_user("https://ca.slack-edge.com/T0TEST1-U0TEST2-abcdef-512"),
+      Some(("T0TEST1".to_string(), "U0TEST2".to_string()))
+    );
+    assert_eq!(
+      slack_user(
+        "https://avatars.slack-edge.com/2026-01-01/123_ab12_512.png"
+      ),
+      None
+    );
+    assert_eq!(slack_user("https://example.com/T0TEST1-U0TEST2-a"), None);
+    assert_eq!(
+      slack_user("http://ca.slack-edge.com/T0TEST1-U0TEST2-a"),
+      None
+    );
+    assert_eq!(
+      slack_user_uri("T1", "U2").map(String::from).as_deref(),
+      Some("slack://user?team=T1&id=U2")
+    );
+  }
+
+  #[test]
+  fn page_images() {
+    let slack = "https://ca.slack-edge.com/T1-U2-a-512";
+    assert_eq!(page_image(5, slack, true).as_deref(), Some(slack));
+    assert_eq!(page_image(5, slack, false), None);
+    assert_eq!(page_image(5, "https://evil.example/x.png", true), None);
+    assert_eq!(
+      page_image(7, "C:\\Users\\x\\AppData\\pic", false).as_deref(),
+      Some("/img/7")
+    );
+    assert_eq!(page_image(7, "relative\\pic", true), None);
   }
 
   #[test]

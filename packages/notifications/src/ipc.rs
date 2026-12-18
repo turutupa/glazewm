@@ -19,6 +19,26 @@ pub enum PageMessage {
     #[serde(default)]
     clear: Vec<u32>,
   },
+  /// Open a direct message with a notification's sender (Slack).
+  MessageSender {
+    /// Notification ID.
+    id: u32,
+  },
+  /// Open a link shown in a message in the default browser.
+  OpenLink {
+    /// The link; only `http` and `https` are opened.
+    url: String,
+  },
+  /// Allow or block pictures hosted by Slack.
+  SetSlackPhotos {
+    /// Whether to load them.
+    on: bool,
+  },
+  /// Save the names the user goes by, highlighted when mentioned.
+  SetMyNames {
+    /// Names, e.g. a first name and a full name.
+    names: Vec<String>,
+  },
   /// Expand every conversation, or show previews.
   SetExpand {
     /// Whether to expand all.
@@ -104,6 +124,10 @@ pub struct PageState<'a> {
   pub system: &'a SystemColors,
   /// Short status line (e.g. how updates are received).
   pub status: &'a str,
+  /// Whether pictures hosted by Slack are loaded.
+  pub slack_photos: bool,
+  /// Names the user goes by, highlighted when mentioned.
+  pub my_names: &'a [String],
 }
 
 impl PageState<'_> {
@@ -151,6 +175,8 @@ mod tests {
       user_css: None,
       system: &system,
       status: "ok",
+      slack_photos: false,
+      my_names: &[],
     };
     let script = state.to_script().expect("script");
     assert!(script.starts_with("window.glzn && window.glzn.update({"));

@@ -169,3 +169,57 @@ body[data-layout="accordion"] #expand,body[data-layout="columns"] #expand{displa
 .col .cis{overflow:auto;min-height:0}
 .col .ci{background:var(--surf);border-radius:10px;padding:6px 10px;margin-bottom:8px;font-size:13px;white-space:pre-wrap;word-break:break-word}
 .col .ci .tm{font-size:12px;display:block}
+
+/* Logo and the settings part of the menu. */
+.bar .logo{width:26px;height:26px;flex:none;stroke:none}
+.mlist{display:flex;flex-direction:column}
+.msep{height:1px;background:var(--surf2);margin:4px 6px}
+.mopt{display:flex;align-items:center;gap:8px;padding:6px 10px;font-size:13px;cursor:pointer;border-radius:7px}
+.mopt:hover{background:color-mix(in srgb,var(--tx) 6%,transparent)}
+.mopt.col{flex-direction:column;align-items:stretch;gap:4px;cursor:default}
+.mopt input[type=checkbox]{accent-color:var(--ac);margin:0}
+.mopt input[type=text]{background:var(--win);border:0;border-radius:7px;padding:5px 8px;font-size:13px;outline:none;min-width:190px}
+.mopt input[type=text]:focus{box-shadow:inset 0 0 0 1px var(--ac)}
+
+/* Message text formatted by the app plugins. */
+.mb{white-space:normal;word-break:break-word;user-select:text}
+.mb p.ln{margin:0;white-space:pre-wrap}
+.mb p.ln+p.ln{margin-top:4px}
+.mb ol,.mb ul{margin:4px 0;padding-left:22px}
+.mb li{margin:2px 0}
+.mb li::marker{color:var(--mu)}
+.mb code{font:13px/1.4 "Cascadia Code",Consolas,monospace;background:var(--surf2);border-radius:5px;padding:1px 5px}
+.mb pre.code{font:13px/1.45 "Cascadia Code",Consolas,monospace;background:var(--surf2);border-radius:8px;padding:8px 10px;margin:6px 0;white-space:pre-wrap;overflow-x:auto}
+.mb blockquote{margin:4px 0;padding:0 0 0 10px;border-left:3px solid var(--sb);color:var(--mu)}
+.mb b{font-weight:650;color:var(--tx)}
+.men.me{background:var(--ac);color:var(--tiletx);font-weight:600}
+.men.all{font-weight:600}
+.chn{color:var(--ac);font-weight:500}
+a.lnk{cursor:pointer}
+.subj{font-weight:600;color:var(--tx);flex:1;min-width:0}
+.chip{font-size:11px;line-height:16px;padding:0 6px;border-radius:8px;background:var(--surf2);color:var(--mu)}
+.atme{display:inline-grid;place-items:center;width:18px;height:18px;margin-left:6px;border-radius:50%;background:var(--ac);color:var(--tiletx);font-size:11px;font-weight:700;vertical-align:1px}
+img.av{object-fit:cover;background:var(--surf2)}
+.mh.solo{margin-left:0}
+/* A message that mentions the user gets an accent edge. */
+.it.me::before{content:"";position:absolute;left:2px;top:8px;bottom:8px;width:3px;border-radius:2px;background:var(--ac)}
+.acc .it.me{position:relative}
+
+/* Wide: the open conversation, through the same renderer. */
+.stage .it{position:relative;border-radius:10px;transition:background .12s;cursor:pointer}
+.stage .it:hover{background:color-mix(in srgb,var(--tx) 5%,transparent)}
+.stage .it:hover .iacts{opacity:1}
+.stage .it.hl{background:var(--acbg)}
+.stage .chatlog .it{padding:8px 12px 6px 50px;color:color-mix(in srgb,var(--tx) 90%,var(--mu));font-size:15px}
+.stage .chatlog .it.cont{padding-top:0}
+.stage .chatlog .mh{margin-left:-38px;gap:10px}
+.stage .chatlog .mh.solo{margin-left:0}
+.stage .chatlog .av.xs{width:28px;height:28px;font-size:11px}
+.stage .chatlog .who{font-size:15px}
+.stage .cards .it{background:var(--surf);padding:12px 16px;margin-bottom:10px}
+.stage .cards .it:hover{background:color-mix(in srgb,var(--tx) 6%,var(--surf))}
+.stage .cards .mb{color:var(--mu);font-size:14px;margin-top:4px}
+.stage .hd .av,.stage .hd .avs{flex:none}
+
+#toast{position:fixed;left:50%;bottom:44px;transform:translate(-50%,8px);background:var(--surf2);color:var(--tx);padding:6px 14px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .15s,transform .15s}
+#toast.show{opacity:1;transform:translate(-50%,0)}

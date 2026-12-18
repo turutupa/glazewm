@@ -13,10 +13,35 @@ app:
 - **Low priority** (Defender, Dell updates, `Windows.SystemToast.*`): one
   collapsed section at the bottom.
 
-Opening a notification in its app (Enter) dismisses that conversation's
-notifications (`clear_on_open = false` in `settings.toml` turns this off);
-"Clear all" on an app's header dismisses all of its notifications.
-Slack `:shortcode:` emoji are shown as emoji.
+Opening a notification (Enter, or a click on one message) does what
+clicking the original toast does:
+
+- a `launch` URI is opened (Slack: `slack://channel?id=…&message=…`, the
+  exact message, in its thread when it is a reply);
+- other `launch` arguments go to the app's toast activator, the COM class
+  Windows calls on a toast click (Outlook: the exact mail);
+- with neither, the app is brought to the front.
+
+It then dismisses that conversation's notifications (`clear_on_open =
+false` in `settings.toml` turns this off). "Clear all" on an app's header
+dismisses all of its notifications.
+
+### App plugins
+
+How an app's messages are split and drawn comes from a plugin
+(`assets/plugins.js`): Slack, Outlook and Teams are built in, every other
+app uses the generic one.
+
+- **Slack**: sender name in its own colour (and picture, see below),
+  messages in a row from one person under one header, *thread* marks
+  replies. Text keeps Slack's formatting: `*bold*`, `_italic_`, `~strike~`,
+  `` `code` ``, code blocks, quotes and lists (a one-line "1. … 2. …" turns
+  into a list), `@mentions`, `#channels`, `:emoji:` and links (opened in the
+  browser). Hover a message to message its sender (`m`), copy it (`c`) or
+  dismiss it.
+- **Outlook**: mail as cards, subject then preview, grouped by sender.
+- **Your names** (menu, saved as `my_names`): mentions of them are
+  highlighted, marked on the message and shown as `@` on the conversation.
 
 Sections are sorted newest first. Pin one to the top (`p`, or the pin on
 its header) or drag headers to reorder; the order is saved.
@@ -30,6 +55,8 @@ narrow, columns when wide and short.
 | `j` / `k` | Move |
 | `Enter` | Open in the app |
 | `x` | Dismiss (the group, or the item in timeline view) |
+| `c` | Copy the selected message |
+| `m` | Message the sender (Slack) |
 | `/` | Search |
 | `t` | Grouped / timeline |
 | `p` | Pin / unpin the selected app's section |
@@ -124,25 +151,29 @@ skipped (logged).
 
 ## Files and privacy
 
-- Settings (theme, view) in `~/.glzr/glazewm/notifications/settings.toml`:
-  the only file the app writes.
+- Settings (theme, view, names, Slack photos) in
+  `~/.glzr/glazewm/notifications/settings.toml`: the only file the app
+  writes.
 - WebView2 keeps its browser profile in
   `%LOCALAPPDATA%\glzr.io\glazewm-notifications\webview2`.
 - Notifications are kept in memory only. Their text is never logged.
-- No network code. The page is served from assets embedded in the exe,
-  under a content security policy that blocks every network request;
-  navigation away from the page and new windows are refused.
+- The listener API gives only a toast's text, so the app also reads the
+  Windows notification store
+  (`%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`,
+  read-only) for each toast's `launch` argument, header and sender picture.
+  It is read again only when the notifications change.
+- Senders' pictures: Outlook's are local files, served to the page only
+  from the per-user app data and temp folders. Slack's are on Slack's
+  servers, so they load only with **Slack photos** on (menu, saved as
+  `slack_photos`; off by default): the one network request the app can
+  make, allowed by its content security policy for Slack's image hosts
+  only. Everything else is blocked; navigation away from the page and new
+  windows are refused, and links open in the default browser.
 
 ## Limits
 
-- The listener API gives only the toast's text and app: no `launch`
-  argument and no images. So:
-  - Slack toasts are grouped by their title (the conversation name) rather
-    than by conversation ID, and senders show as initials, not avatars.
-  - "Open in app" brings the app to the front (`shell:AppsFolder\<AUMID>`)
-    rather than jumping to the exact message. The code that opens a toast's
-    `launch` URI (and parses Slack's `slack://` links) is in place for a
-    source that provides it; demo mode exercises it.
+- Only the messages that raised a notification are known: not the rest of
+  the conversation, nor whether it was read in the app.
 - Reply boxes and action buttons are not shown: they cannot be used from
   outside the app.
 - `Windows.SystemToast.*` apps cannot be opened.

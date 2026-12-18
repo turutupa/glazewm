@@ -8,28 +8,36 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 use url::Url;
 use windows::{
-  core::{w, HSTRING, PWSTR},
+  core::{w, GUID, HSTRING, PWSTR},
   Foundation::TypedEventHandler,
+  Management::Deployment::PackageManager,
   Win32::{
     Foundation::{CloseHandle, HWND},
     System::{
       Com::{
-        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
-        COINIT_DISABLE_OLE1DDE,
+        CLSIDFromString, CoAllowSetForegroundWindow, CoCreateInstance,
+        CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
       },
       Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
         PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+      },
+      Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
       },
       Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
       },
     },
-    UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    UI::{
+      Notifications::INotificationActivationCallback,
+      Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
+    },
   },
   UI::{
     Color,
@@ -37,7 +45,7 @@ use windows::{
   },
 };
 
-use crate::ipc::SystemColors;
+use crate::{activator, ipc::SystemColors};
 
 /// Process creation flag that keeps a console window from appearing.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -145,6 +153,113 @@ pub fn activate_app(aumid: &str) -> anyhow::Result<()> {
   }
 
   shell_open(&format!("shell:AppsFolder\\{aumid}"))
+}
+
+/// Activates a toast's app the way clicking the toast does: calls the
+/// app's toast activator with the toast's `launch` arguments.
+///
+/// Must run on a thread with COM initialized (`run_off_ui_thread`).
+pub fn activate_toast(aumid: &str, arguments: &str) -> anyhow::Result<()> {
+  let clsid = activator_clsid(aumid)?;
+
+  // SAFETY: Creates the app's registered out-of-process activator; COM
+  // is initialized on this thread by the caller.
+  let callback: INotificationActivationCallback = unsafe {
+    CoCreateInstance(&raw const clsid, None, CLSCTX_LOCAL_SERVER)
+  }
+  .context("Cannot reach the app's toast activator.")?;
+
+  // SAFETY: `callback` is a live proxy to the activator. Lets the app
+  // bring its window to the front, as a toast click would.
+  if let Err(err) = unsafe { CoAllowSetForegroundWindow(&callback, None) }
+  {
+    tracing::debug!("Cannot pass foreground rights: {err}");
+  }
+
+  // SAFETY: Both strings outlive the call; no user input data is sent.
+  unsafe {
+    callback.Activate(
+      &HSTRING::from(aumid),
+      &HSTRING::from(arguments),
+      &[],
+    )
+  }
+  .context("The app's toast activator failed.")?;
+
+  Ok(())
+}
+
+/// Returns the CLSID of an app's toast activator.
+///
+/// Packaged apps declare it in their manifest; unpackaged apps register
+/// it as `CustomActivator` under their AUMID.
+fn activator_clsid(aumid: &str) -> anyhow::Result<GUID> {
+  let clsid = match activator::package_family(aumid) {
+    Some(family) => manifest_activator(family)?,
+    None => registry_activator(aumid),
+  }
+  .context("The app has no toast activator.")?;
+
+  // SAFETY: Parses a NUL-terminated string that outlives the call.
+  Ok(unsafe { CLSIDFromString(&HSTRING::from(clsid)) }?)
+}
+
+/// Reads the toast activator from an installed package's manifest.
+fn manifest_activator(family: &str) -> anyhow::Result<Option<String>> {
+  let packages = PackageManager::new()?
+    .FindPackagesByUserSecurityIdPackageFamilyName(
+      &HSTRING::new(),
+      &HSTRING::from(family),
+    )?;
+
+  for package in packages {
+    let manifest = PathBuf::from(package.InstalledPath()?.to_string())
+      .join("AppxManifest.xml");
+
+    if let Ok(text) = std::fs::read_to_string(manifest) {
+      if let Some(clsid) = activator::clsid_from_manifest(&text) {
+        return Ok(Some(clsid));
+      }
+    }
+  }
+
+  Ok(None)
+}
+
+/// Reads an unpackaged app's `CustomActivator` from the registry, per
+/// user first.
+fn registry_activator(aumid: &str) -> Option<String> {
+  let key =
+    HSTRING::from(format!("Software\\Classes\\AppUserModelId\\{aumid}"));
+
+  [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+    .into_iter()
+    .find_map(|root| {
+      let mut buffer = [0u16; 64];
+      let mut size = u32::try_from(std::mem::size_of_val(&buffer)).ok()?;
+
+      // SAFETY: `buffer` and `size` are valid for writes; `size` is the
+      // buffer's length in bytes.
+      let status = unsafe {
+        RegGetValueW(
+          root,
+          &key,
+          w!("CustomActivator"),
+          RRF_RT_REG_SZ,
+          None,
+          Some(buffer.as_mut_ptr().cast()),
+          Some(&raw mut size),
+        )
+      };
+
+      if status.is_err() {
+        return None;
+      }
+
+      let len =
+        buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+      activator::normalize_clsid(&String::from_utf16_lossy(&buffer[..len]))
+    })
 }
 
 /// Runs `ShellExecuteW` with the `open` verb.

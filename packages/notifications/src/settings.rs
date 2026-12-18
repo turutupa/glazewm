@@ -38,6 +38,11 @@ pub struct Settings {
   pub expand_all: bool,
   /// Whether opening notifications in their app dismisses them.
   pub clear_on_open: bool,
+  /// Whether senders' pictures hosted by Slack are loaded (the only
+  /// network request the viewer can make; off by default).
+  pub slack_photos: bool,
+  /// Names the user goes by, highlighted when a message mentions them.
+  pub my_names: Vec<String>,
 }
 
 impl Default for Settings {
@@ -49,9 +54,15 @@ impl Default for Settings {
       order: Vec::new(),
       expand_all: false,
       clear_on_open: true,
+      slack_photos: false,
+      my_names: Vec::new(),
     }
   }
 }
+
+/// Most names kept in `my_names`, and longest name.
+const MAX_NAMES: usize = 8;
+const MAX_NAME_LEN: usize = 64;
 
 /// Most sections kept in `order` or `pinned`, to bound the settings
 /// file.
@@ -80,6 +91,24 @@ impl Settings {
     }
     next.truncate(MAX_ORDER);
     self.order = next;
+  }
+
+  /// Sets the user's names: trimmed, non-empty, without duplicates and
+  /// bounded in count and length.
+  pub fn set_my_names(&mut self, names: Vec<String>) {
+    let mut next: Vec<String> = Vec::new();
+    for name in names {
+      let name = name.trim();
+      let duplicate = next.iter().any(|n| n.eq_ignore_ascii_case(name));
+      if !name.is_empty()
+        && name.chars().count() <= MAX_NAME_LEN
+        && !duplicate
+      {
+        next.push(name.to_string());
+      }
+    }
+    next.truncate(MAX_NAMES);
+    self.my_names = next;
   }
 }
 
@@ -142,6 +171,8 @@ mod tests {
       order: vec!["slack".to_string()],
       expand_all: true,
       clear_on_open: false,
+      slack_photos: true,
+      my_names: vec!["Sam".to_string()],
     };
     let text = toml::to_string(&settings).expect("encode");
     assert_eq!(Settings::from_toml(&text).expect("decode"), settings);
@@ -171,6 +202,19 @@ mod tests {
       "c".into(),
     ]);
     assert_eq!(settings.order, ["c", "x", "a", "b"]);
+  }
+
+  #[test]
+  fn cleans_my_names() {
+    let mut settings = Settings::default();
+    let mut names =
+      vec![" Sam ".to_string(), String::new(), "sam".to_string()];
+    names.push("x".repeat(MAX_NAME_LEN + 1));
+    names.extend((0..20).map(|i| format!("Name {i}")));
+    settings.set_my_names(names);
+    assert_eq!(settings.my_names.len(), MAX_NAMES);
+    assert_eq!(settings.my_names[0], "Sam");
+    assert_eq!(settings.my_names[1], "Name 0");
   }
 
   #[test]

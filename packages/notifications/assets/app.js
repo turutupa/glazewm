@@ -44,13 +44,18 @@
     "bug": "🐛", "hourglass": "⌛", "lock": "🔒", "link": "🔗", "pushpin": "📌", "speech_balloon": "💬"
   };
 
-  /** Escapes message text and turns known `:shortcode:` emoji into
-   *  emoji. */
-  function rich(s) {
-    return esc(s).replace(/:([a-z0-9_+-]{1,40}):/g, function (m, code) {
+  /** Turns known `:shortcode:` emoji in escaped text into emoji. */
+  function emojify(html) {
+    return html.replace(/:([a-z0-9_+-]{1,40}):/g, function (m, code) {
       return Object.prototype.hasOwnProperty.call(EMOJI, code) ? EMOJI[code] : m;
     });
   }
+
+  /** Escapes text for a one-line preview, with emoji. */
+  function rich(s) { return emojify(esc(s)); }
+
+  /** What plugins get to format text with. */
+  function fmtCtx() { return { esc: esc, emoji: emojify, me: state.myNames || [] }; }
 
   /** Stable small hash for picking a colour. */
   function hash(s) {
@@ -64,9 +69,30 @@
       .map(function (w) { return w.charAt(0); }).join("").slice(0, 2).toUpperCase();
   }
 
-  function avatar(name) {
-    return '<div class="av c' + (hash(name) % 5 + 1) + '">' + esc(initials(name)) + "</div>";
+  /** A person's picture when known, else their initials. `cls` adds a
+   *  size class. A picture that fails to load falls back to initials. */
+  function avatar(name, image, cls) {
+    var c = "c" + (hash(name) % 5 + 1), extra = cls ? " " + cls : "";
+    if (image) {
+      return '<img class="av photo' + extra + '" src="' + esc(image) + '" alt="" data-fallback="' + esc(initials(name)) + '" data-c="' + c + '">';
+    }
+    return '<div class="av ' + c + extra + '">' + esc(initials(name)) + "</div>";
   }
+
+  /** Picture of a group's newest item that has one. */
+  function groupImage(g) {
+    for (var i = g.items.length - 1; i >= 0; i--) { if (g.items[i].image) { return g.items[i].image; } }
+    return null;
+  }
+
+  /** Whether any item of a group mentions the user. */
+  function groupMentionsMe(g) {
+    var me = state.myNames || [];
+    return me.length > 0 && g.items.some(function (it) { return GlznPlugins.mentionsMe(it.body + "\n" + it.title, me); });
+  }
+
+  /** Marker shown on rows whose messages mention the user. */
+  function meMark(g) { return groupMentionsMe(g) ? '<span class="atme" title="Mentions you">@</span>' : ""; }
 
   function tile(app, big) {
     return '<span class="tile c' + (hash(app) % 5 + 1) + (big ? " big" : "") + '">' +
@@ -76,7 +102,7 @@
   function groupIcon(g) {
     if (g.kind === "channel") { return '<div class="av ch">#</div>'; }
     if (g.people.length > 1) { return '<div class="avs">' + avatar(g.people[0]) + avatar(g.people[1]) + "</div>"; }
-    if (g.people.length === 1) { return avatar(g.people[0]); }
+    if (g.people.length === 1) { return avatar(g.people[0], groupImage(g)); }
     // In grouped view the card header already shows the app's tile.
     if (state.view === "grouped" && !g.low) { return ""; }
     return tile(g.app, true);
@@ -222,7 +248,7 @@
   function sidebarRow(g, isSel) {
     var last = newestItem(g), title = rowTitle(g);
     return '<div class="row' + (isSel ? " sel" : "") + (g.low ? " low" : "") + '" data-key="g' + esc(g.key) + '">' +
-      groupIcon(g) + '<div class="tx2"><span class="nm">' + esc(title) + '</span><div class="pv">' + rich(last.title === title ? last.body : last.title) + "</div></div>" +
+      groupIcon(g) + '<div class="tx2"><span class="nm">' + esc(title) + meMark(g) + '</span><div class="pv">' + rich(last.title === title ? last.body : last.title) + "</div></div>" +
       '<div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>";
   }
 
@@ -234,26 +260,58 @@
       '<div class="tm">' + esc(when(e.it.time_ms)) + "</div>" + (e.it.new ? '<div class="dot"></div>' : "") + "</div>";
   }
 
-  /** Content of a group: chat messages for Slack, cards otherwise. */
-  function groupBody(g, hlId) {
-    var h = "";
-    if (g.source === "slack") {
-      g.items.forEach(function (it) {
-        var hl = it.id === hlId ? " hl" : "";
-        // The listener exposes no per-message sender; the toast title is
-        // the conversation (the sender, for DMs).
-        var who = g.title;
-        h += '<div class="msg' + hl + '" data-item="' + it.id + '">' + (g.kind === "channel" ? '<div class="av ch">#</div>' : avatar(who)) +
-          '<div class="tx2"><div class="who">' + esc(who) + "<span>" + esc(when(it.time_ms)) + '</span><button class="x" data-dismiss="' + it.id + '" title="Dismiss">&times;</button></div><p>' + rich(it.body) + "</p></div></div>";
-      });
-    } else {
-      g.items.slice().reverse().forEach(function (it) {
-        var hl = it.id === hlId ? " hl" : "";
-        h += '<div class="card' + hl + '" data-item="' + it.id + '"><div class="s"><span class="t">' + esc(it.title || g.app) + '</span><span class="tm">' + esc(when(it.time_ms)) +
-          '</span><button class="x" data-dismiss="' + it.id + '" title="Dismiss">&times;</button></div>' + (it.body ? "<p>" + rich(it.body) + "</p>" : "") + "</div>";
-      });
-    }
-    return h;
+  var ICONS = {
+    x: '<svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
+    copy: '<svg viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>',
+    msg: '<svg viewBox="0 0 16 16"><path d="M3 3.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H8l-3 2.5V11.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1z"/></svg>'
+  };
+
+  /** Hover actions of one message: message the sender, copy, dismiss. */
+  function itemActions(it, who) {
+    return '<span class="iacts">' +
+      (it.can_message ? '<button class="ib" data-msg="' + it.id + '" title="Message ' + esc(who || "sender") + ' (m)">' + ICONS.msg + "</button>" : "") +
+      '<button class="ib" data-copy="' + it.id + '" title="Copy (c)">' + ICONS.copy + "</button>" +
+      '<button class="ib" data-dismiss="' + it.id + '" title="Dismiss this one">' + ICONS.x + "</button></span>";
+  }
+
+  /**
+   * Renders `items` of a group through its app's plugin: chat messages
+   * (sender with picture and colour, consecutive messages from one person
+   * under one header) or cards (subject, then text). Each message opens
+   * on click and has its own hover actions.
+   *
+   * `o.shownTitle` is left out of cards (the row shows it); `o.hlId`
+   * highlights one item; `o.single` drops the per-item time and actions
+   * when the row already shows them.
+   */
+  function messagesHtml(g, items, o) {
+    var p = GlznPlugins.for(g), ctx = fmtCtx(), prev = null;
+    return items.map(function (it) {
+      var m = p.message(g, it);
+      var cls = "it one" + (it.id === o.hlId ? " hl" : "") + (GlznPlugins.mentionsMe(it.body + "\n" + it.title, ctx.me) ? " me" : "");
+      var acts = o.single ? "" : itemActions(it, m.who);
+      var thread = it.thread ? '<span class="chip" title="Reply in a thread">thread</span>' : "";
+      var time = o.single ? "" : '<span class="mt">' + esc(when(it.time_ms)) + "</span>";
+      if (p.chat) {
+        if (!m.who) {
+          prev = null;
+          return '<div class="' + cls + '" data-iopen="' + it.id + '">' + acts + (time || thread ? '<div class="mh solo">' + thread + time + "</div>" : "") +
+            '<div class="mb">' + p.format(m.text, ctx) + "</div></div>";
+        }
+        var same = prev === m.who;
+        prev = m.who;
+        var head = same ? "" : '<div class="mh">' + avatar(m.who, it.image, "xs") +
+          '<b class="who" style="--h:' + (hash(m.who) % 360) + '">' + esc(m.who) + "</b>" + thread +
+          '<span class="mt">' + esc(when(it.time_ms)) + "</span></div>";
+        return '<div class="' + cls + " chat" + (same ? " cont" : "") + '" data-iopen="' + it.id + '">' + acts + head +
+          '<div class="mb">' + p.format(m.text, ctx) + "</div></div>";
+      }
+      prev = null;
+      var subject = m.subject && m.subject !== o.shownTitle ? '<b class="subj">' + rich(m.subject) + "</b>" : "";
+      var top = subject || time ? '<div class="mh solo">' + subject + time + "</div>" : "";
+      return '<div class="' + cls + " cardish" + '" data-iopen="' + it.id + '">' + acts + top +
+        (m.text ? '<div class="mb">' + p.format(m.text, ctx) + "</div>" : "") + "</div>";
+    }).join("");
   }
 
   function openLabel(g) { return "Open in " + g.app; }
@@ -268,16 +326,19 @@
     }
     var stage = '<div class="empty">No notifications</div>';
     if (cur) {
-      var g = cur.g;
-      stage = '<div class="hd"><h2>' + esc(g.title) + '</h2><button class="btn" data-act="dismiss">Dismiss</button>' +
+      var g = cur.g, p = GlznPlugins.for(g), note = p.note ? p.note(g) : "";
+      // Chats read oldest to newest, like the app; cards newest first.
+      var items = p.chat ? g.items : g.items.slice().reverse();
+      stage = '<div class="hd">' + groupIcon(g) + "<h2>" + esc(g.title) + meMark(g) + '</h2><button class="btn" data-act="dismiss">Dismiss</button>' +
         '<button class="btn pri" data-act="open">' + esc(openLabel(g)) + "</button></div>" +
-        (g.source === "slack" ? '<div class="note">Only messages that notified you</div>' : "") +
-        '<div class="body" id="stage-body">' + groupBody(g, cur.it ? cur.it.id : -1) + "</div>";
+        (note ? '<div class="note">' + esc(note) + "</div>" : "") +
+        '<div class="body ' + (p.chat ? "chatlog" : "cards") + '" id="stage-body">' +
+        messagesHtml(g, items, { hlId: cur.it ? cur.it.id : -1, shownTitle: "" }) + "</div>";
     }
     main.innerHTML = '<nav class="side" id="list">' + side + '</nav><section class="stage">' + stage + "</section>";
     var body = $("stage-body"), hl = body && body.querySelector(".hl");
     if (hl) { body.scrollTop = Math.max(0, hl.offsetTop - body.offsetTop - 40); }
-    else if (body && g && g.source === "slack") { body.scrollTop = body.scrollHeight; }
+    else if (body && p && p.chat) { body.scrollTop = body.scrollHeight; }
   }
 
   /** Text of an item as shown in lists: for Slack the message, else
@@ -287,53 +348,11 @@
     return [it.title === shownTitle ? "" : it.title, it.body].filter(Boolean).join("\n");
   }
 
-  /** Items of a group, newest first. The time is left out for a single
-   *  item, since the row already shows it. */
+  /** Items of a group in a list tile, newest first. A single item drops
+   *  its time and actions, which the row already shows. */
   function itemList(g, shownTitle) {
-    var items = g.items.slice().reverse(), prev = null;
-    // With several items, clicking one opens it, and each has its own
-    // Dismiss on hover.
-    var acts = function (it) {
-      return items.length < 2 ? "" : '<span class="iacts">' +
-        '<button class="ib" data-dismiss="' + it.id + '" title="Dismiss this one"><svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></span>';
-    };
-    return items.map(function (it) {
-      var text = itemText(g, it, shownTitle), m = senderOf(g, it, text);
-      var one = items.length > 1;
-      var cls = "it" + (one ? " one" : "");
-      var attrs = one ? ' data-iopen="' + it.id + '"' : "";
-      if (!m.who) {
-        prev = null;
-        return '<div class="' + cls + '"' + attrs + ">" + acts(it) + (items.length > 1 ? '<span class="tm">' + esc(when(it.time_ms)) + "</span>" : "") + richer(m.text) + "</div>";
-      }
-      // Messages in a row from one person share one header, like a chat.
-      var same = prev === m.who;
-      prev = m.who;
-      var head = same ? "" : '<div class="mh">' + avatar(m.who).replace('class="av', 'class="av xs') +
-        '<b class="who" style="--h:' + (hash(m.who) % 360) + '">' + esc(m.who) + "</b>" +
-        '<span class="mt">' + esc(when(it.time_ms)) + "</span></div>";
-      return '<div class="' + cls + " chat" + (same ? " cont" : "") + '"' + attrs + ">" + acts(it) + head + '<div class="mb">' + richer(m.text) + "</div></div>";
-    }).join("");
-  }
-
-  /** `rich`, plus highlighted @mentions and links. */
-  function richer(s) {
-    return rich(s)
-      .replace(/(^|[\s(])(@[\w.\-]+(?: [A-Z][\w\-]+)?)/g, '$1<span class="men">$2</span>')
-      .replace(/(^|[\s(])((?:https?:\/\/)?[\w-]+(?:\.[\w-]+)+\.(?:com|net|org|io|ai|dev)(?:\/[^\s<]*)?)/g, '$1<span class="lnk">$2</span>');
-  }
-
-  /**
-   * Splits the sender off a Slack message. Channels and group chats put
-   * it in front of the text ("Name: text"); a direct message comes from
-   * the person the conversation is with. Returns `{ who, text }`, with no
-   * `who` when the sender isn't known or the group has a single person.
-   */
-  function senderOf(g, it, text) {
-    if (g.source !== "slack") { return { who: "", text: text }; }
-    var m = /^([^:\n]{1,60}):[ \t]+/.exec(text);
-    if (m && /\S/.test(text.slice(m[0].length))) { return { who: m[1].trim(), text: text.slice(m[0].length) }; }
-    return { who: "", text: text };
+    var items = g.items.slice().reverse();
+    return messagesHtml(g, items, { shownTitle: shownTitle, single: items.length < 2 });
   }
 
   function renderAccordion(entries, idx) {
@@ -341,7 +360,9 @@
     if (state.view === "timeline") {
       h = entries.map(function (e, i) {
         var open = i === idx;
-        var body = '<div class="' + (open || state.expandAll ? "it" : "it pv2") + '">' + rich(itemText(e.g, e.it, "")) + "</div>";
+        var body = open || state.expandAll
+          ? messagesHtml(e.g, [e.it], { single: true, shownTitle: "" })
+          : '<div class="it pv2">' + rich(itemText(e.g, e.it, "")) + "</div>";
         return '<div class="acc' + (open ? " sel" : "") + '">' + timelineRow(e, false).replace('class="row', 'class="ah') +
           body + (open ? actions() : "") + "</div>";
       }).join("");
@@ -355,7 +376,7 @@
           ? itemList(g, title)
           : '<div class="it pv2">' + rich(itemText(g, newestItem(g), title)) + "</div>";
         return '<div class="acc' + (open ? " sel" : "") + (g.low ? " low" : "") + '" data-key="g' + esc(g.key) + '"><div class="ah">' + groupIcon(g) +
-          '<div class="nm">' + esc(title) + '</div><div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>" +
+          '<div class="nm">' + esc(title) + meMark(g) + '</div><div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>" +
           content + (open ? actions() : "") + "</div>";
       });
     }
@@ -415,9 +436,12 @@
     var current = state.themes.filter(function (t) { return t.id === state.theme; })[0];
     $("theme-name").textContent = current ? current.name : "Theme";
     $("theme-btn").title = "Theme: " + (current ? current.name : "");
-    $("theme-menu").innerHTML = state.themes.map(function (t) {
+    $("theme-list").innerHTML = state.themes.map(function (t) {
       return '<button type="button" role="menuitem" data-theme-id="' + esc(t.id) + '"' + (t.id === state.theme ? ' class="on"' : "") + ">" + esc(t.name) + "</button>";
     }).join("");
+    $("opt-photos").checked = !!state.slackPhotos;
+    var names = $("opt-names");
+    if (document.activeElement !== names) { names.value = (state.myNames || []).join(", "); }
     $("status").textContent = state.status;
     $("status").title = state.status;
     // The bar drops its labels when the window is narrow.
@@ -627,6 +651,8 @@
       case "t": setView(state.view === "grouped" ? "timeline" : "grouped"); break;
       case "p": pinCurrent(); break;
       case "e": setExpand(!state.expandAll); break;
+      case "c": var ci = currentItem(); if (ci) { copyItem(ci.id); } break;
+      case "m": var mi = currentItem(); if (mi && mi.can_message) { post({ type: "messageSender", id: mi.id }); } break;
       case "Escape": post({ type: "hide" }); break;
       default: return;
     }
@@ -647,21 +673,105 @@
   });
   themeMenu.addEventListener("click", function (ev) {
     var item = ev.target.closest("[data-theme-id]");
-    if (!item) { return; }
+    // Clicks on the options keep the menu open.
+    if (!item) { ev.stopPropagation(); return; }
     state.theme = item.getAttribute("data-theme-id");
     setMenu(false);
     draw();
     post({ type: "setTheme", theme: state.theme });
   });
   document.addEventListener("click", function () { setMenu(false); });
+  $("opt-photos").addEventListener("change", function (ev) {
+    state.slackPhotos = ev.target.checked;
+    post({ type: "setSlackPhotos", on: state.slackPhotos });
+  });
+  /** Saves the names typed in the menu (comma separated). */
+  function saveNames() {
+    var names = $("opt-names").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+    state.myNames = names;
+    draw();
+    post({ type: "setMyNames", names: names });
+  }
+  $("opt-names").addEventListener("change", saveNames);
+  $("opt-names").addEventListener("keydown", function (ev) {
+    ev.stopPropagation();
+    if (ev.key === "Enter") { ev.preventDefault(); ev.target.blur(); }
+    if (ev.key === "Escape") { ev.preventDefault(); ev.target.blur(); setMenu(false); }
+  });
+
+  // A picture that fails to load (offline, removed) becomes initials.
+  document.addEventListener("error", function (ev) {
+    var img = ev.target;
+    if (!img || img.tagName !== "IMG" || !img.hasAttribute("data-fallback")) { return; }
+    var div = document.createElement("div");
+    div.className = img.className.replace("photo", img.getAttribute("data-c"));
+    div.textContent = img.getAttribute("data-fallback");
+    img.replaceWith(div);
+  }, true);
+
+  /** Finds an item and its group by id. */
+  function findItem(id) {
+    for (var i = 0; i < state.groups.length; i++) {
+      var g = state.groups[i];
+      for (var j = 0; j < g.items.length; j++) { if (g.items[j].id === id) { return { g: g, it: g.items[j] }; } }
+    }
+    return null;
+  }
+
+  /** Copies an item's text (sender and message) to the clipboard. */
+  function copyItem(id) {
+    var f = findItem(id);
+    if (!f) { return; }
+    var m = GlznPlugins.for(f.g).message(f.g, f.it);
+    var text = [m.who ? m.who + ":" : "", m.subject || "", m.text || ""].filter(Boolean).join(m.who ? " " : "\n");
+    var done = function () { toast("Copied"); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { copyFallback(text); done(); });
+    } else { copyFallback(text); done(); }
+  }
+
+  function copyFallback(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (e) { /* Nothing else to try. */ }
+    ta.remove();
+  }
+
+  var toastTimer = null;
+  /** Shows a short message at the bottom of the window. */
+  function toast(text) {
+    var el = $("toast");
+    if (!el) { el = document.createElement("div"); el.id = "toast"; document.body.appendChild(el); }
+    el.textContent = text;
+    el.className = "show";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.className = ""; }, 1200);
+  }
+
+  /** The item the keyboard acts on: the selected timeline item, or the
+   *  newest of the selected conversation. */
+  function currentItem() {
+    var e = current();
+    return e ? (e.it || newestItem(e.g)) : null;
+  }
 
   main.addEventListener("click", function (ev) {
     var t = ev.target;
     var dismiss = t.closest("[data-dismiss]");
     if (dismiss) { dismissIds([Number(dismiss.getAttribute("data-dismiss"))], dismiss.closest(".msg,.card,.ci,.it")); return; }
+    var link = t.closest("[data-url]");
+    if (link) { ev.preventDefault(); post({ type: "openLink", url: link.getAttribute("data-url") }); return; }
+    var copy = t.closest("[data-copy]");
+    if (copy) { copyItem(Number(copy.getAttribute("data-copy"))); return; }
+    var msg = t.closest("[data-msg]");
+    if (msg) { post({ type: "messageSender", id: Number(msg.getAttribute("data-msg")) }); return; }
+    // Don't open a message when the click ends a text selection.
+    if (window.getSelection && String(window.getSelection()).length) { return; }
     // A message inside the open conversation opens on click; in a closed
     // tile the click just opens the tile.
-    var iopen = t.closest(".acc.sel [data-iopen]");
+    var iopen = t.closest(".acc.sel [data-iopen], .stage [data-iopen]");
     if (iopen) { var id = Number(iopen.getAttribute("data-iopen")); post({ type: "open", id: id, clear: [id] }); return; }
     var clr = t.closest("[data-clear]");
     if (clr) { clearSection(clr.getAttribute("data-clear")); return; }

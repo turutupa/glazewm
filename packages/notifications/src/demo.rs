@@ -18,6 +18,8 @@ fn fake(
     app_name: app.to_string(),
     texts: texts.iter().map(ToString::to_string).collect(),
     launch: launch.map(ToString::to_string),
+    image: None,
+    header: None,
     created_ms: now_ms - minutes_ago * 60_000,
   }
 }

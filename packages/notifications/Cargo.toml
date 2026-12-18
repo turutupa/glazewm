@@ -17,6 +17,7 @@ tauri-winres = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 home = { workspace = true }
+quick-xml = "0.42.0"
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -26,12 +27,15 @@ tracing-subscriber = { workspace = true }
 url = "2"
 
 [target.'cfg(windows)'.dependencies]
+# Reads toasts' full payload (launch URI, images) from the system store.
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 tao = "0.34"
 wry = "0.53"
 windows = { version = "0.61", features = [
   "ApplicationModel",
   "Foundation",
   "Foundation_Collections",
+  "Management_Deployment",
   "Storage_Streams",
   "UI",
   "UI_Notifications",
@@ -40,8 +44,10 @@ windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_System_Com",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_System_WinRT",
+  "Win32_UI_Notifications",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }

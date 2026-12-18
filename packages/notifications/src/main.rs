@@ -3,14 +3,18 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod activator;
 mod badges;
 mod classify;
 mod demo;
+mod icon_art;
+mod images;
 mod ipc;
 mod model;
 mod panel;
 mod settings;
 mod themes;
+mod toast_xml;
 mod view;
 #[cfg(windows)]
 mod win;

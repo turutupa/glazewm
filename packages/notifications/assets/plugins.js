@@ -1,0 +1,219 @@
+// Per-app plugins: how an app's notifications are split into sender and
+// text, formatted and acted on. `app.js` asks `GlznPlugins.for(group)`
+// and falls back to the generic plugin. Every plugin returns HTML built
+// from escaped text only.
+//
+// A plugin is `{ id, match(g), message(g, it), format(text, ctx),
+// chat, note(g) }`:
+// - `message` returns `{ who, text, subject }` for one item;
+// - `format` turns message text into HTML (`ctx.esc` escapes,
+//   `ctx.me` lists the user's names, `ctx.emoji` replaces shortcodes);
+// - `chat` draws items as chat messages (else as cards);
+// - `note` is an optional line under the conversation title.
+(function () {
+  "use strict";
+
+  var plugins = [];
+
+  /** Escapes regular expression characters. */
+  function reEsc(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
+  /**
+   * Applies `rules` (`[regex, replace(match) -> html]`) to `text` in one
+   * pass, escaping everything between matches. Earlier rules win where
+   * matches overlap.
+   */
+  function tokenize(text, rules, esc) {
+    var out = "", i = 0;
+    while (i < text.length) {
+      var best = null;
+      rules.forEach(function (rule) {
+        rule[0].lastIndex = i;
+        var m = rule[0].exec(text);
+        if (m && m[0].length && (!best || m.index < best.m.index)) { best = { m: m, rule: rule }; }
+      });
+      if (!best) { out += esc(text.slice(i)); break; }
+      out += esc(text.slice(i, best.m.index)) + best.rule[1](best.m);
+      i = best.m.index + best.m[0].length;
+    }
+    return out;
+  }
+
+  /** Turns a line of the form "… 1. a 2. b 3. c" into a lead-in and
+   *  list items, when the numbers run 1, 2, 3… Returns null otherwise. */
+  function inlineList(line) {
+    var parts = line.split(/(?:^|\s)(\d{1,2})[.)]\s+/);
+    // `split` with a capture gives [lead, "1", a, "2", b, …].
+    if (parts.length < 5) { return null; }
+    for (var n = 1, k = 1; k < parts.length; k += 2, n++) {
+      if (Number(parts[k]) !== n) { return null; }
+    }
+    var items = [];
+    for (var j = 2; j < parts.length; j += 2) { items.push(parts[j].trim()); }
+    return { lead: parts[0].trim(), items: items };
+  }
+
+  /** Splits text into blocks: code fences, quotes, lists and paragraphs. */
+  function blocks(text) {
+    var out = [], lines = text.split("\n"), i = 0;
+    while (i < lines.length) {
+      var line = lines[i];
+      if (/^\s*```/.test(line)) {
+        var code = [line.replace(/^\s*```/, "")];
+        i++;
+        while (i < lines.length && !/```\s*$/.test(lines[i])) { code.push(lines[i]); i++; }
+        if (i < lines.length) { code.push(lines[i].replace(/```\s*$/, "")); i++; }
+        out.push({ kind: "code", text: code.join("\n").replace(/^\n+|\n+$/g, "") });
+        continue;
+      }
+      if (/^\s*(?:>|&gt;)\s?/.test(line)) {
+        var q = [];
+        while (i < lines.length && /^\s*(?:>|&gt;)\s?/.test(lines[i])) { q.push(lines[i].replace(/^\s*(?:>|&gt;)\s?/, "")); i++; }
+        out.push({ kind: "quote", text: q.join("\n") });
+        continue;
+      }
+      if (/^\s*(?:[-*•◦]|\d{1,2}[.)])\s+/.test(line)) {
+        var items = [], ordered = /^\s*\d/.test(line);
+        while (i < lines.length && /^\s*(?:[-*•◦]|\d{1,2}[.)])\s+/.test(lines[i])) {
+          items.push(lines[i].replace(/^\s*(?:[-*•◦]|\d{1,2}[.)])\s+/, ""));
+          i++;
+        }
+        out.push({ kind: ordered ? "ol" : "ul", items: items });
+        continue;
+      }
+      var list = inlineList(line);
+      if (list) {
+        if (list.lead) { out.push({ kind: "p", text: list.lead }); }
+        out.push({ kind: "ol", items: list.items });
+      } else if (line.trim()) {
+        out.push({ kind: "p", text: line });
+      }
+      i++;
+    }
+    return out;
+  }
+
+  /** Renders blocks with `inline` for their text. */
+  function renderBlocks(text, inline, esc) {
+    return blocks(text).map(function (b) {
+      if (b.kind === "code") { return '<pre class="code">' + esc(b.text) + "</pre>"; }
+      if (b.kind === "quote") { return '<blockquote>' + inline(b.text).replace(/\n/g, "<br>") + "</blockquote>"; }
+      if (b.kind === "ol" || b.kind === "ul") {
+        return "<" + b.kind + ">" + b.items.map(function (t) { return "<li>" + inline(t) + "</li>"; }).join("") + "</" + b.kind + ">";
+      }
+      return '<p class="ln">' + inline(b.text) + "</p>";
+    }).join("");
+  }
+
+  /** Rules shared by chat apps: code, links, mentions, channels and
+   *  Slack-style emphasis. */
+  function chatRules(ctx) {
+    var me = (ctx.me || []).filter(Boolean);
+    var meRe = me.length ? new RegExp("^@?(?:" + me.map(reEsc).join("|") + ")$", "i") : null;
+    var mentionHtml = function (name) {
+      var mine = meRe && meRe.test(name.replace(/^@/, ""));
+      return '<span class="men' + (mine ? " me" : "") + '">' + ctx.esc(name) + "</span>";
+    };
+    var rules = [
+      [/`([^`\n]+)`/g, function (m) { return "<code>" + ctx.esc(m[1]) + "</code>"; }],
+      [/\bhttps?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/g, function (m) {
+        return '<a class="lnk" href="#" data-url="' + ctx.esc(m[0]) + '" title="' + ctx.esc(m[0]) + '">' + ctx.esc(m[0].replace(/^https?:\/\/(www\.)?/, "")) + "</a>";
+      }],
+      [/@(?:here|channel|everyone)\b/g, function (m) { return '<span class="men all">' + ctx.esc(m[0]) + "</span>"; }],
+      // "@First Last" (up to three capitalised words) or "@handle".
+      [/@(?:[A-Z][\w'’-]*(?: [A-Z][\w'’-]*){0,2}|[\w.-]{2,40}\w)/g, function (m) { return mentionHtml(m[0]); }],
+      [/(^|[\s(])#([a-z0-9][a-z0-9._-]{1,79})/g, function (m) {
+        return m[1] + '<span class="chn">#' + ctx.esc(m[2]) + "</span>";
+      }],
+      [/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, function (m) { return m[1] + "<b>" + ctx.esc(m[2]) + "</b>"; }],
+      [/(^|[\s(])_([^_\n]+)_(?=[\s).,;:!?]|$)/g, function (m) { return m[1] + "<i>" + ctx.esc(m[2]) + "</i>"; }],
+      [/(^|[\s(])~([^~\n]+)~(?=[\s).,;:!?]|$)/g, function (m) { return m[1] + "<s>" + ctx.esc(m[2]) + "</s>"; }]
+    ];
+    // Plain mentions of the user's names (no @) are highlighted too.
+    if (me.length) {
+      rules.push([new RegExp("\\b(?:" + me.map(reEsc).join("|") + ")\\b", "gi"), function (m) {
+        return '<span class="men me">' + ctx.esc(m[0]) + "</span>";
+      }]);
+    }
+    return rules;
+  }
+
+  /** Formats chat text: blocks, then the inline rules, then emoji. */
+  function formatChat(text, ctx) {
+    var rules = chatRules(ctx);
+    var inline = function (t) { return ctx.emoji(tokenize(t, rules, ctx.esc)); };
+    return renderBlocks(text, inline, ctx.esc);
+  }
+
+  /** Whether `text` mentions one of the user's names. */
+  function mentionsMe(text, me) {
+    me = (me || []).filter(Boolean);
+    if (!me.length || !text) { return false; }
+    return new RegExp("(?:^|[^\\w])@?(?:" + me.map(reEsc).join("|") + ")\\b", "i").test(text);
+  }
+
+  var GENERIC = {
+    id: "generic",
+    chat: false,
+    match: function () { return true; },
+    message: function (g, it) { return { who: "", subject: it.title, text: it.body }; },
+    format: function (text, ctx) {
+      return renderBlocks(text, function (t) {
+        return ctx.emoji(tokenize(t, chatRules({ esc: ctx.esc, me: ctx.me, emoji: ctx.emoji }).slice(0, 2), ctx.esc));
+      }, ctx.esc);
+    }
+  };
+
+  /** Slack: "Name: text" in channels and group chats, the person in a
+   *  DM; Slack's formatting, mentions and channels. */
+  var SLACK = {
+    id: "slack",
+    chat: true,
+    match: function (g) { return g.source === "slack"; },
+    message: function (g, it) {
+      var text = it.body || it.title;
+      var m = /^([^:\n]{1,60}):[ \t]+/.exec(text);
+      if (m && /\S/.test(text.slice(m[0].length))) { return { who: m[1].trim(), text: text.slice(m[0].length) }; }
+      if (g.kind === "dm") { return { who: g.title, text: text }; }
+      return { who: "", text: text };
+    },
+    format: formatChat,
+    note: function () { return "Only messages that notified you"; }
+  };
+
+  /** Outlook: mail is subject + preview from the sender (the group);
+   *  reminders are a meeting and its time. */
+  var OUTLOOK = {
+    id: "outlook",
+    chat: false,
+    match: function (g) { return g.source === "outlook"; },
+    message: function (g, it) { return { who: g.sub === "Mail" ? g.title : "", subject: it.title, text: it.body }; },
+    format: function (text, ctx) { return GENERIC.format(text, ctx); }
+  };
+
+  /** Microsoft Teams: like Slack, sender first. */
+  var TEAMS = {
+    id: "teams",
+    chat: true,
+    match: function (g) { return /teams/i.test(g.aumid) || /^microsoft teams/i.test(g.app); },
+    message: function (g, it) { return { who: it.title, text: it.body }; },
+    format: formatChat
+  };
+
+  plugins.push(SLACK, OUTLOOK, TEAMS);
+
+  window.GlznPlugins = {
+    /** Adds a plugin; later ones are tried first. */
+    register: function (plugin) { plugins.unshift(plugin); },
+    /** Returns the plugin for a group. */
+    for: function (g) {
+      for (var i = 0; i < plugins.length; i++) { if (plugins[i].match(g)) { return plugins[i]; } }
+      return GENERIC;
+    },
+    mentionsMe: mentionsMe,
+    // For tests.
+    _blocks: blocks,
+    _inlineList: inlineList,
+    _tokenize: tokenize
+  };
+})();

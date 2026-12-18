@@ -21,6 +21,13 @@ pub struct RawNotification {
   /// The toast's `launch` argument, when the source exposes it.
   pub launch: Option<String>,
 
+  /// Source of the toast's app logo override (usually the sender's
+  /// picture): an `https:` URL or a local file path.
+  pub image: Option<String>,
+
+  /// The toast's header title (a conversation name, for chat apps).
+  pub header: Option<String>,
+
   /// Creation time as milliseconds since the Unix epoch.
   pub created_ms: i64,
 }
@@ -111,6 +118,8 @@ mod tests {
       app_name: String::new(),
       texts: vec![" a ".into(), " ".into(), "b".into()],
       launch: None,
+      image: None,
+      header: None,
       created_ms: 0,
     };
     assert_eq!(n.text(0), Some("a"));

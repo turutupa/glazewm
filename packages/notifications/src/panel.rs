@@ -1,13 +1,13 @@
 //! Platform-independent panel state: notifications, badges, settings
 //! and themes, and how page messages change them.
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use url::Url;
 
 use crate::{
   badges::BadgeTracker,
-  classify::launch_uri,
+  classify::{launch_uri, slack_user, slack_user_uri, source_of, Source},
   ipc::{PageMessage, PageState, SystemColors},
   model::RawNotification,
   settings::Settings,
@@ -26,6 +26,9 @@ pub enum Action {
     uri: Option<Url>,
     /// App to bring to the front otherwise.
     aumid: String,
+    /// The toast's `launch` arguments when they are not a URI, passed
+    /// to the app's toast activator as a click on the toast would.
+    arguments: Option<String>,
   },
   /// Remove notifications from the system.
   Dismiss(Vec<u32>),
@@ -34,6 +37,15 @@ pub enum Action {
   /// Paint the window and `WebView` behind the page in this colour, so
   /// a resize or slide never shows white or stale pixels.
   Background([u8; 3]),
+}
+
+/// Returns a link from a message if it is a plain web link
+/// (`http`/`https` with a host), the only kind the page may open.
+#[must_use]
+pub fn web_link(url: &str) -> Option<Url> {
+  let url = Url::parse(url.trim()).ok()?;
+  (matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+    .then_some(url)
 }
 
 /// Parses a `#rrggbb` colour.
@@ -131,29 +143,95 @@ impl Panel {
     &self.settings
   }
 
+  /// Opens a notification in its app: by its `launch` URI, else through
+  /// the app's toast activator with its `launch` arguments, else by
+  /// bringing the app to the front. Then dismisses what was dealt with
+  /// (if "clear on open" is on) and hides the panel.
+  fn open(&self, id: u32, clear: Vec<u32>) -> Vec<Action> {
+    let Some(notification) =
+      self.notifications.iter().find(|n| n.id == id)
+    else {
+      return Vec::new();
+    };
+
+    let uri = notification.launch.as_deref().and_then(launch_uri);
+    let arguments = if uri.is_some() {
+      None
+    } else {
+      notification.launch.clone()
+    };
+    let mut actions = vec![Action::Open {
+      uri,
+      aumid: notification.aumid.clone(),
+      arguments,
+    }];
+
+    if self.settings.clear_on_open {
+      let known = self.known_ids(clear.into_iter().chain([id]));
+      actions.push(Action::Dismiss(known));
+    }
+
+    actions.push(Action::Hide);
+    actions
+  }
+
+  /// Opens a direct message with a Slack notification's sender, whose
+  /// IDs are in their picture's URL.
+  fn message_sender(&self, id: u32) -> Vec<Action> {
+    let Some(notification) = self
+      .notifications
+      .iter()
+      .find(|n| n.id == id && source_of(&n.aumid) == Source::Slack)
+    else {
+      return Vec::new();
+    };
+
+    let uri = notification
+      .image
+      .as_deref()
+      .and_then(slack_user)
+      .and_then(|(team, user)| slack_user_uri(&team, &user));
+
+    match uri {
+      Some(uri) => vec![
+        Action::Open {
+          uri: Some(uri),
+          aumid: notification.aumid.clone(),
+          arguments: None,
+        },
+        Action::Hide,
+      ],
+      None => Vec::new(),
+    }
+  }
+
   /// Applies a page message and returns what the platform must do.
   pub fn handle(&mut self, message: PageMessage) -> Vec<Action> {
     match message {
       PageMessage::Ready => vec![Action::Render],
-      PageMessage::Open { id, clear } => {
-        let Some(notification) =
-          self.notifications.iter().find(|n| n.id == id)
-        else {
-          return Vec::new();
-        };
-
-        let mut actions = vec![Action::Open {
-          uri: notification.launch.as_deref().and_then(launch_uri),
-          aumid: notification.aumid.clone(),
-        }];
-
-        if self.settings.clear_on_open {
-          let known = self.known_ids(clear.into_iter().chain([id]));
-          actions.push(Action::Dismiss(known));
-        }
-
-        actions.push(Action::Hide);
-        actions
+      PageMessage::Open { id, clear } => self.open(id, clear),
+      PageMessage::MessageSender { id } => self.message_sender(id),
+      PageMessage::OpenLink { url } => match web_link(&url) {
+        Some(uri) => vec![
+          Action::Open {
+            uri: Some(uri),
+            aumid: String::new(),
+            arguments: None,
+          },
+          Action::Hide,
+        ],
+        None => Vec::new(),
+      },
+      PageMessage::SetSlackPhotos { on } => {
+        self.settings.slack_photos = on;
+        self.save();
+        self.regroup();
+        vec![Action::Render]
+      }
+      PageMessage::SetMyNames { names } => {
+        self.settings.set_my_names(names);
+        self.save();
+        vec![Action::Render]
       }
       PageMessage::SetExpand { expand } => {
         self.settings.expand_all = expand;
@@ -220,8 +298,24 @@ impl Panel {
       user_css,
       system: &self.system,
       status: &self.status,
+      slack_photos: self.settings.slack_photos,
+      my_names: &self.settings.my_names,
     }
     .to_script()
+  }
+
+  /// Returns the local picture files of the notifications by ID, for
+  /// the page's `/img/<id>` requests.
+  #[must_use]
+  pub fn image_files(&self) -> HashMap<u32, PathBuf> {
+    self
+      .notifications
+      .iter()
+      .filter_map(|n| {
+        let path = PathBuf::from(n.image.as_deref()?);
+        path.is_absolute().then_some((n.id, path))
+      })
+      .collect()
   }
 
   /// Keeps the IDs of current notifications, without duplicates.
@@ -245,6 +339,7 @@ impl Panel {
       Arrangement {
         pinned: &self.settings.pinned,
         order: &self.settings.order,
+        remote_images: self.settings.slack_photos,
       },
     );
   }
@@ -320,7 +415,7 @@ mod tests {
     });
     assert!(matches!(
       &actions[..],
-      [Action::Open { uri: None, aumid }, Action::Dismiss(_), Action::Hide] if aumid.contains("OUTLOOK")
+      [Action::Open { uri: None, aumid, arguments: None }, Action::Dismiss(_), Action::Hide] if aumid.contains("OUTLOOK")
     ));
 
     assert_eq!(
@@ -413,5 +508,140 @@ mod tests {
       .render_script()
       .expect("script")
       .contains("\"new\":true"));
+  }
+}
+
+#[cfg(test)]
+mod plugin_tests {
+  use super::*;
+  use crate::classify::SLACK_AUMID;
+
+  fn toast(
+    id: u32,
+    aumid: &str,
+    launch: Option<&str>,
+    image: Option<&str>,
+  ) -> RawNotification {
+    RawNotification {
+      id,
+      aumid: aumid.to_string(),
+      app_name: "App".to_string(),
+      texts: vec!["#general".to_string(), "Ann Example: hi".to_string()],
+      launch: launch.map(ToString::to_string),
+      image: image.map(ToString::to_string),
+      header: None,
+      created_ms: 1,
+    }
+  }
+
+  fn panel_with(list: Vec<RawNotification>) -> Panel {
+    let mut panel =
+      Panel::new(Settings::default(), None, Vec::new(), None);
+    panel.set_notifications(list);
+    panel
+  }
+
+  #[test]
+  fn non_uri_launch_goes_to_the_toast_activator() {
+    let mail = "Contoso.Mail_abc123!App";
+    let mut panel = panel_with(vec![toast(
+      1,
+      mail,
+      Some("itemId=AAMk%3D&type=mail"),
+      None,
+    )]);
+    match &panel.handle(PageMessage::Open {
+      id: 1,
+      clear: Vec::new(),
+    })[..]
+    {
+      [Action::Open {
+        uri: None,
+        aumid,
+        arguments: Some(arguments),
+      }, ..] => {
+        assert_eq!(aumid, mail);
+        assert_eq!(arguments, "itemId=AAMk%3D&type=mail");
+      }
+      other => panic!("unexpected {other:?}"),
+    }
+  }
+
+  #[test]
+  fn messages_the_sender_from_the_avatar_url() {
+    let avatar = "https://ca.slack-edge.com/T0TEST-U0TEST-abc-512";
+    let mut panel = panel_with(vec![
+      toast(1, SLACK_AUMID, None, Some(avatar)),
+      toast(
+        2,
+        SLACK_AUMID,
+        None,
+        Some("https://avatars.slack-edge.com/x.png"),
+      ),
+      toast(3, "Other.App", None, Some(avatar)),
+    ]);
+
+    match &panel.handle(PageMessage::MessageSender { id: 1 })[..] {
+      [Action::Open { uri: Some(uri), .. }, Action::Hide] => {
+        assert_eq!(uri.as_str(), "slack://user?team=T0TEST&id=U0TEST");
+      }
+      other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(panel.handle(PageMessage::MessageSender { id: 2 }), []);
+    assert_eq!(panel.handle(PageMessage::MessageSender { id: 3 }), []);
+    assert_eq!(panel.handle(PageMessage::MessageSender { id: 9 }), []);
+  }
+
+  #[test]
+  fn opens_only_web_links() {
+    let mut panel = panel_with(Vec::new());
+    assert!(matches!(
+      &panel.handle(PageMessage::OpenLink {
+        url: "https://example.com/a?b".into()
+      })[..],
+      [Action::Open { uri: Some(_), .. }, Action::Hide]
+    ));
+    for url in [
+      "file:///C:/x.exe",
+      "javascript:alert(1)",
+      "slack://open",
+      "https://",
+      "nope",
+    ] {
+      assert_eq!(
+        panel.handle(PageMessage::OpenLink { url: url.into() }),
+        [],
+        "{url}"
+      );
+    }
+  }
+
+  #[test]
+  fn slack_photos_setting_controls_remote_images() {
+    let avatar = "https://ca.slack-edge.com/T0TEST-U0TEST-abc-512";
+    let mut panel = panel_with(vec![
+      toast(1, SLACK_AUMID, None, Some(avatar)),
+      toast(
+        2,
+        "Contoso.Mail_abc123!App",
+        None,
+        Some("C:\\Users\\x\\AppData\\Local\\pic"),
+      ),
+    ]);
+    let image = |panel: &Panel, id: u32| {
+      panel
+        .groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .find(|i| i.id == id)
+        .and_then(|i| i.image.clone())
+    };
+
+    assert_eq!(image(&panel, 1), None);
+    assert_eq!(image(&panel, 2).as_deref(), Some("/img/2"));
+    assert_eq!(panel.image_files().len(), 1);
+
+    panel.handle(PageMessage::SetSlackPhotos { on: true });
+    assert_eq!(image(&panel, 1).as_deref(), Some(avatar));
   }
 }
