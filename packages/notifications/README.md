@@ -39,6 +39,15 @@ app uses the generic one.
   into a list), `@mentions`, `#channels`, `:emoji:` and links (opened in the
   browser). Hover a message to message its sender (`m`), copy it (`c`) or
   dismiss it.
+- **Read in Slack** (menu, saved as `clear_read_in_slack`; on by
+  default): a Slack conversation left open in the Slack window for 2 s is
+  cleared, so the panel keeps only what still waits for you. Slack names
+  the open conversation in its window title
+  (`<name> (<kind>) - <workspace> - … - Slack`); the panel watches that
+  title (window events, no polling) and matches it against channel and
+  people names. A name that fits more than one conversation clears
+  nothing, and thread replies stay (a thread can be closed while its
+  channel is open).
 - **Outlook**: mail as cards, subject then preview, grouped by sender.
 - **Your names** (menu, saved as `my_names`): mentions of them are
   highlighted, marked on the message and shown as `@` on the conversation.
@@ -156,7 +165,8 @@ skipped (logged).
   writes.
 - WebView2 keeps its browser profile in
   `%LOCALAPPDATA%\glzr.io\glazewm-notifications\webview2`.
-- Notifications are kept in memory only. Their text is never logged.
+- Notifications are kept in memory only. Their text, and the Slack
+  window's title, are never logged.
 - The listener API gives only a toast's text, so the app also reads the
   Windows notification store
   (`%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`,
@@ -173,7 +183,8 @@ skipped (logged).
 ## Limits
 
 - Only the messages that raised a notification are known: not the rest of
-  the conversation, nor whether it was read in the app.
+  the conversation, nor (except Slack, from its window title) whether it
+  was read in the app.
 - Reply boxes and action buttons are not shown: they cannot be used from
   outside the app.
 - `Windows.SystemToast.*` apps cannot be opened.

@@ -21,13 +21,14 @@ use wry::{
 
 use super::{
   listener::{self, Command, ListenerEvent},
-  system,
+  slack_window, system,
 };
 use crate::{
   images,
   ipc::{PageMessage, SystemColors},
   panel::{Action, Panel},
   settings::{app_dir, names_from_display, Settings},
+  slack_read::SlackView,
   themes::load_user_themes,
   Args,
 };
@@ -84,6 +85,8 @@ enum UserEvent {
   Colors(SystemColors),
   /// `GlazeWM` could not hide the panel; minimize it instead.
   HideFallback,
+  /// A conversation was read in the Slack window.
+  SlackRead(SlackView),
 }
 
 /// Where notifications come from.
@@ -128,6 +131,34 @@ fn load_panel(args: &Args) -> anyhow::Result<Panel> {
   Ok(panel)
 }
 
+/// Starts the notification feed: fake data in demo mode, else the
+/// system's notifications and the Slack window watcher.
+fn start_feed(
+  args: &Args,
+  panel: &mut Panel,
+  images: &Images,
+  proxy: &EventLoopProxy<UserEvent>,
+) -> Feed {
+  if args.demo {
+    panel.set_status("Demo data".to_string());
+    panel.set_notifications(crate::demo::notifications(now_ms()));
+    share_images(images, panel);
+    return Feed::Demo;
+  }
+
+  let listener_proxy = proxy.clone();
+  let feed = Feed::Live(listener::spawn(move |event| {
+    let _ = listener_proxy.send_event(UserEvent::Listener(event));
+  }));
+
+  let slack_proxy = proxy.clone();
+  slack_window::spawn(move |view| {
+    let _ = slack_proxy.send_event(UserEvent::SlackRead(view));
+  });
+
+  feed
+}
+
 /// Runs the viewer until its window is closed.
 pub fn run(args: &Args) -> anyhow::Result<()> {
   tracing::info!("Starting (demo: {}).", args.demo);
@@ -159,18 +190,7 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
     }
   }
 
-  let feed = if args.demo {
-    panel.set_status("Demo data".to_string());
-    panel.set_notifications(crate::demo::notifications(now_ms()));
-    share_images(&images, &panel);
-    Feed::Demo
-  } else {
-    let listener_proxy = proxy.clone();
-    Feed::Live(listener::spawn(move |event| {
-      let _ = listener_proxy.send_event(UserEvent::Listener(event));
-    }))
-  };
-
+  let feed = start_feed(args, &mut panel, &images, &proxy);
   let mut focused = false;
   tracing::info!("Event loop starting.");
 
@@ -188,6 +208,10 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
       }
       Event::UserEvent(UserEvent::Page(message)) => {
         tracing::info!("Event: page {message:?}.");
+      }
+      // Conversation names stay out of the log.
+      Event::UserEvent(UserEvent::SlackRead(_)) => {
+        tracing::info!("Event: conversation read in Slack.");
       }
       Event::UserEvent(other) => tracing::info!("Event: {other:?}."),
       Event::WindowEvent {
@@ -226,6 +250,11 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
           render(&webview, &panel);
         }
         UserEvent::HideFallback => window.set_minimized(true),
+        UserEvent::SlackRead(view) => {
+          for action in panel.read_in_slack(&view) {
+            perform(action, &window, &webview, &panel, &feed, &proxy);
+          }
+        }
         UserEvent::Page(message) => {
           for action in panel.handle(message) {
             perform(action, &window, &webview, &panel, &feed, &proxy);

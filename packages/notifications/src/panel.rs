@@ -11,6 +11,7 @@ use crate::{
   ipc::{PageMessage, PageState, SystemColors},
   model::RawNotification,
   settings::Settings,
+  slack_read::{read_notifications, SlackView},
   themes::{self, ThemeInfo, UserTheme},
   view::{build_groups, Arrangement, GroupView},
 };
@@ -245,6 +246,11 @@ impl Panel {
         self.regroup();
         vec![Action::Render]
       }
+      PageMessage::SetClearReadInSlack { on } => {
+        self.settings.clear_read_in_slack = on;
+        self.save();
+        vec![Action::Render]
+      }
       PageMessage::SetMyNames { names } => {
         self.settings.set_my_names(names);
         self.save();
@@ -298,6 +304,22 @@ impl Panel {
     }
   }
 
+  /// Dismisses the notifications of a Slack conversation the user has
+  /// been reading in Slack, if that setting is on.
+  #[must_use]
+  pub fn read_in_slack(&self, view: &SlackView) -> Vec<Action> {
+    if !self.settings.clear_read_in_slack {
+      return Vec::new();
+    }
+
+    let ids = read_notifications(&self.notifications, view);
+    if ids.is_empty() {
+      Vec::new()
+    } else {
+      vec![Action::Dismiss(ids)]
+    }
+  }
+
   /// Returns the script that renders the current state in the page.
   pub fn render_script(&self) -> anyhow::Result<String> {
     let user_css = self
@@ -316,6 +338,7 @@ impl Panel {
       system: &self.system,
       status: &self.status,
       slack_photos: self.settings.slack_photos,
+      clear_read_in_slack: self.settings.clear_read_in_slack,
       my_names: self.my_names(),
     }
     .to_script()
@@ -571,6 +594,23 @@ mod plugin_tests {
       Panel::new(Settings::default(), None, Vec::new(), None);
     panel.set_notifications(list);
     panel
+  }
+
+  #[test]
+  fn clears_conversations_read_in_slack() {
+    let general = "slack://channel?id=C1&team=T1&message=1.2";
+    let mut panel = panel_with(vec![
+      toast(1, SLACK_AUMID, Some(general), None),
+      toast(2, "Some.Other.App", None, None),
+    ]);
+    let view = SlackView {
+      name: "general".to_string(),
+      channel: true,
+    };
+    assert_eq!(panel.read_in_slack(&view), [Action::Dismiss(vec![1])]);
+
+    panel.handle(PageMessage::SetClearReadInSlack { on: false });
+    assert_eq!(panel.read_in_slack(&view), []);
   }
 
   #[test]

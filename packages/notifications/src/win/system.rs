@@ -426,7 +426,7 @@ fn running_wm_dir() -> Option<PathBuf> {
 }
 
 /// Returns the full path of a process's exe.
-fn process_path(pid: u32) -> Option<PathBuf> {
+pub(super) fn process_path(pid: u32) -> Option<PathBuf> {
   // SAFETY: Opens a query-only handle, closed below.
   let handle =
     unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }

@@ -13,6 +13,7 @@ mod ipc;
 mod model;
 mod panel;
 mod settings;
+mod slack_read;
 mod themes;
 mod toast_xml;
 mod view;

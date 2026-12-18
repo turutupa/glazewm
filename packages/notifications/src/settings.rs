@@ -23,6 +23,10 @@ pub enum ViewMode {
 /// Persisted user settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(
+  clippy::struct_excessive_bools,
+  reason = "Independent on/off options, each saved as is."
+)]
 pub struct Settings {
   /// Theme ID (built-in ID or `user:<file stem>`).
   pub theme: String,
@@ -41,6 +45,9 @@ pub struct Settings {
   /// Whether senders' pictures hosted by Slack are loaded (the only
   /// network request the viewer can make; off by default).
   pub slack_photos: bool,
+  /// Whether a Slack conversation's notifications are dismissed once
+  /// it has been open in the Slack window for a moment.
+  pub clear_read_in_slack: bool,
   /// Names the user goes by, highlighted when a message mentions them.
   pub my_names: Vec<String>,
 }
@@ -55,6 +62,7 @@ impl Default for Settings {
       expand_all: false,
       clear_on_open: true,
       slack_photos: false,
+      clear_read_in_slack: true,
       my_names: Vec::new(),
     }
   }
@@ -192,6 +200,7 @@ mod tests {
       expand_all: true,
       clear_on_open: false,
       slack_photos: true,
+      clear_read_in_slack: false,
       my_names: vec!["Sam".to_string()],
     };
     let text = toml::to_string(&settings).expect("encode");

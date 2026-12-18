@@ -440,6 +440,7 @@
       return '<button type="button" role="menuitem" data-theme-id="' + esc(t.id) + '"' + (t.id === state.theme ? ' class="on"' : "") + ">" + esc(t.name) + "</button>";
     }).join("");
     $("opt-photos").checked = !!state.slackPhotos;
+    $("opt-slackread").checked = !!state.clearReadInSlack;
     var names = $("opt-names");
     if (document.activeElement !== names) { names.value = (state.myNames || []).join(", "); }
     $("status").textContent = state.status;
@@ -684,6 +685,10 @@
   $("opt-photos").addEventListener("change", function (ev) {
     state.slackPhotos = ev.target.checked;
     post({ type: "setSlackPhotos", on: state.slackPhotos });
+  });
+  $("opt-slackread").addEventListener("change", function (ev) {
+    state.clearReadInSlack = ev.target.checked;
+    post({ type: "setClearReadInSlack", on: state.clearReadInSlack });
   });
   /** Saves the names typed in the menu (comma separated). */
   function saveNames() {

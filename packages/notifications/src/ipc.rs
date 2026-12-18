@@ -34,6 +34,11 @@ pub enum PageMessage {
     /// Whether to load them.
     on: bool,
   },
+  /// Turn clearing conversations read in Slack on or off.
+  SetClearReadInSlack {
+    /// Whether to clear them.
+    on: bool,
+  },
   /// Save the names the user goes by, highlighted when mentioned.
   SetMyNames {
     /// Names, e.g. a first name and a full name.
@@ -126,6 +131,8 @@ pub struct PageState<'a> {
   pub status: &'a str,
   /// Whether pictures hosted by Slack are loaded.
   pub slack_photos: bool,
+  /// Whether conversations read in Slack are cleared.
+  pub clear_read_in_slack: bool,
   /// Names the user goes by, highlighted when mentioned.
   pub my_names: &'a [String],
 }
@@ -176,6 +183,7 @@ mod tests {
       system: &system,
       status: "ok",
       slack_photos: false,
+      clear_read_in_slack: true,
       my_names: &[],
     };
     let script = state.to_script().expect("script");

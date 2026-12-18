@@ -3,5 +3,6 @@
 
 pub mod app;
 pub mod listener;
+pub mod slack_window;
 pub mod store;
 pub mod system;
