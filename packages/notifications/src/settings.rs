@@ -112,6 +112,26 @@ impl Settings {
   }
 }
 
+/// Returns the names to highlight by default from an account's display
+/// name: the full name and the first name. A directory-style
+/// `Last, First` name is turned around first.
+#[must_use]
+pub fn names_from_display(display: &str) -> Vec<String> {
+  let display = display.trim();
+  let full = match display.split_once(',') {
+    Some((last, first)) if !first.trim().is_empty() => {
+      format!("{} {}", first.trim(), last.trim())
+    }
+    _ => display.to_string(),
+  };
+  let full = full.split_whitespace().collect::<Vec<_>>().join(" ");
+
+  let mut settings = Settings::default();
+  let first = full.split(' ').next().unwrap_or_default().to_string();
+  settings.set_my_names(vec![full, first]);
+  settings.my_names
+}
+
 /// Returns the viewer's directory, `~/.glzr/glazewm/notifications`.
 pub fn app_dir() -> anyhow::Result<PathBuf> {
   let home = home::home_dir().context("No home directory.")?;
@@ -215,6 +235,20 @@ mod tests {
     assert_eq!(settings.my_names.len(), MAX_NAMES);
     assert_eq!(settings.my_names[0], "Sam");
     assert_eq!(settings.my_names[1], "Name 0");
+  }
+
+  #[test]
+  fn default_names_from_display_names() {
+    assert_eq!(
+      names_from_display("Sam  Lee Ortiz"),
+      ["Sam Lee Ortiz", "Sam"]
+    );
+    assert_eq!(
+      names_from_display("Lee Ortiz, Sam"),
+      ["Sam Lee Ortiz", "Sam"]
+    );
+    assert_eq!(names_from_display("Sam"), ["Sam"]);
+    assert_eq!(names_from_display("  "), Vec::<String>::new());
   }
 
   #[test]

@@ -27,7 +27,7 @@ use crate::{
   images,
   ipc::{PageMessage, SystemColors},
   panel::{Action, Panel},
-  settings::{app_dir, Settings},
+  settings::{app_dir, names_from_display, Settings},
   themes::load_user_themes,
   Args,
 };
@@ -104,9 +104,8 @@ pub fn open_log_file() -> anyhow::Result<std::fs::File> {
   Ok(std::fs::File::create(dir.join("notifications.log"))?)
 }
 
-/// Runs the viewer until its window is closed.
-pub fn run(args: &Args) -> anyhow::Result<()> {
-  tracing::info!("Starting (demo: {}).", args.demo);
+/// Builds the `Panel` from the saved settings and user themes.
+fn load_panel(args: &Args) -> anyhow::Result<Panel> {
   let dir = app_dir()?;
   let settings_path = dir.join("settings.toml");
   let user_themes = load_user_themes(&dir.join("themes"));
@@ -117,6 +116,22 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
     user_themes,
     args.theme.as_deref(),
   );
+
+  // The account's own name marks mentions of the user until they save
+  // names of their own. Demo data uses made-up people, so it skips this.
+  if !args.demo {
+    if let Some(display) = system::account_display_name() {
+      panel.set_default_names(names_from_display(&display));
+    }
+  }
+
+  Ok(panel)
+}
+
+/// Runs the viewer until its window is closed.
+pub fn run(args: &Args) -> anyhow::Result<()> {
+  tracing::info!("Starting (demo: {}).", args.demo);
+  let mut panel = load_panel(args)?;
 
   let event_loop =
     EventLoopBuilder::<UserEvent>::with_user_event().build();

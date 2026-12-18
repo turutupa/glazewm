@@ -17,7 +17,19 @@
 ::-webkit-scrollbar-corner{background:transparent}
 
 html,body{height:100%}
-body{margin:0;background:var(--win);color:var(--tx);font:15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden;user-select:none}
+body{margin:0;background:var(--win);color:var(--tx);font:500 15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden;user-select:none}
+/* Text is 500; titles (conversations, senders, subjects) are 600. */
+.row .nm,.acc .ah .nm,.col .ch .nm,.sn{font-weight:600}
+
+/* Mentions of the user get their own colour, apart from the accent
+   used for everyone else's. */
+:root{--me:#e8875f}
+[data-theme="win-light"]{--me:#c2410c}
+[data-theme="gruvbox"]{--me:#fe8019}
+[data-theme="mocha"]{--me:#f38ba8}
+[data-theme="nord"]{--me:#d08770}
+[data-theme="tokyo"]{--me:#f7768e}
+[data-theme="sol-light"]{--me:#cb4b16}
 button,input,select{font:inherit;color:inherit}
 kbd{font:inherit;background:var(--surf);border-radius:5px;padding:0 5px}
 
@@ -140,7 +152,7 @@ body[data-layout="accordion"] #expand,body[data-layout="columns"] #expand{displa
 .acc .it.chat.cont{padding-top:0}
 .mh{display:flex;align-items:center;gap:8px;margin:0 0 2px -30px}
 .av.xs{width:22px;height:22px;font-size:10px;flex:none}
-.who{font-weight:650;font-size:14px;color:hsl(var(--h,40) 60% var(--name-l))}
+.who{font-weight:600;font-size:14px;color:hsl(var(--h,40) 60% var(--name-l))}
 .mt{font-size:12px;color:var(--mu)}
 .mb{line-height:1.5}
 /* Single items inside an open conversation: hover tint plus their own
@@ -191,18 +203,18 @@ body[data-layout="accordion"] #expand,body[data-layout="columns"] #expand{displa
 .mb code{font:13px/1.4 "Cascadia Code",Consolas,monospace;background:var(--surf2);border-radius:5px;padding:1px 5px}
 .mb pre.code{font:13px/1.45 "Cascadia Code",Consolas,monospace;background:var(--surf2);border-radius:8px;padding:8px 10px;margin:6px 0;white-space:pre-wrap;overflow-x:auto}
 .mb blockquote{margin:4px 0;padding:0 0 0 10px;border-left:3px solid var(--sb);color:var(--mu)}
-.mb b{font-weight:650;color:var(--tx)}
-.men.me{background:var(--ac);color:var(--tiletx);font-weight:600}
+.mb b{font-weight:700;color:var(--tx)}
+.men.me{background:var(--me);color:var(--tiletx);font-weight:600}
 .men.all{font-weight:600}
 .chn{color:var(--ac);font-weight:500}
 a.lnk{cursor:pointer}
 .subj{font-weight:600;color:var(--tx);flex:1;min-width:0}
 .chip{font-size:11px;line-height:16px;padding:0 6px;border-radius:8px;background:var(--surf2);color:var(--mu)}
-.atme{display:inline-grid;place-items:center;width:18px;height:18px;margin-left:6px;border-radius:50%;background:var(--ac);color:var(--tiletx);font-size:11px;font-weight:700;vertical-align:1px}
+.atme{display:inline-grid;place-items:center;width:18px;height:18px;margin-left:6px;border-radius:50%;background:var(--me);color:var(--tiletx);font-size:11px;font-weight:700;vertical-align:1px}
 img.av{object-fit:cover;background:var(--surf2)}
 .mh.solo{margin-left:0}
-/* A message that mentions the user gets an accent edge. */
-.it.me::before{content:"";position:absolute;left:2px;top:8px;bottom:8px;width:3px;border-radius:2px;background:var(--ac)}
+/* A message that mentions the user gets an edge in the user's colour. */
+.it.me::before{content:"";position:absolute;left:2px;top:8px;bottom:8px;width:3px;border-radius:2px;background:var(--me)}
 .acc .it.me{position:relative}
 
 /* Wide: the open conversation, through the same renderer. */

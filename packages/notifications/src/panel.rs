@@ -72,6 +72,7 @@ pub struct Panel {
   system: SystemColors,
   status: String,
   groups: Vec<GroupView>,
+  default_names: Vec<String>,
 }
 
 impl Panel {
@@ -106,6 +107,7 @@ impl Panel {
       system: SystemColors::default(),
       status: String::new(),
       groups: Vec::new(),
+      default_names: Vec::new(),
     }
   }
 
@@ -134,6 +136,21 @@ impl Panel {
   /// Sets the status line.
   pub fn set_status(&mut self, status: String) {
     self.status = status;
+  }
+
+  /// Sets the names used when the user has saved none (from the
+  /// Windows account's display name).
+  pub fn set_default_names(&mut self, names: Vec<String>) {
+    self.default_names = names;
+  }
+
+  /// The user's names: the saved ones, else the defaults.
+  fn my_names(&self) -> &[String] {
+    if self.settings.my_names.is_empty() {
+      &self.default_names
+    } else {
+      &self.settings.my_names
+    }
   }
 
   /// Current settings.
@@ -299,7 +316,7 @@ impl Panel {
       system: &self.system,
       status: &self.status,
       slack_photos: self.settings.slack_photos,
-      my_names: &self.settings.my_names,
+      my_names: self.my_names(),
     }
     .to_script()
   }
@@ -494,6 +511,21 @@ mod tests {
     };
     let panel = Panel::new(settings, None, Vec::new(), None);
     assert_eq!(panel.settings().theme, "windows");
+  }
+
+  #[test]
+  fn saved_names_override_account_names() {
+    let mut panel = panel();
+    panel.set_default_names(vec!["Ann Example".into(), "Ann".into()]);
+    assert_eq!(panel.my_names(), ["Ann Example", "Ann"]);
+
+    panel.handle(PageMessage::SetMyNames {
+      names: vec!["Sam Lee".into()],
+    });
+    assert_eq!(panel.my_names(), ["Sam Lee"]);
+
+    panel.handle(PageMessage::SetMyNames { names: Vec::new() });
+    assert_eq!(panel.my_names(), ["Ann Example", "Ann"]);
   }
 
   #[test]

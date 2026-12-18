@@ -113,6 +113,10 @@ pub fn render(size: u32) -> Vec<u8> {
 /// Encodes RGBA images (each `(size, pixels)`) as a Windows `.ico` file
 /// with 32-bit BMP entries.
 #[must_use]
+#[allow(
+  dead_code,
+  reason = "Used by `build.rs`, which includes this file."
+)]
 pub fn to_ico(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
   let mut out = Vec::new();
   let count = images.len() as u16;
@@ -143,6 +147,7 @@ pub fn to_ico(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// Encodes one icon image as a BMP (header, bottom-up BGRA, AND mask).
+#[allow(dead_code, reason = "Used by `to_ico`.")]
 fn bmp_entry(size: u32, rgba: &[u8]) -> Vec<u8> {
   let mask_row = (size.div_ceil(32) * 4) as usize;
   let mut out = Vec::new();

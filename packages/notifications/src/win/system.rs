@@ -16,6 +16,7 @@ use windows::{
   Management::Deployment::PackageManager,
   Win32::{
     Foundation::{CloseHandle, HWND},
+    Security::Authentication::Identity::{GetUserNameExW, NameDisplay},
     System::{
       Com::{
         CLSIDFromString, CoAllowSetForegroundWindow, CoCreateInstance,
@@ -260,6 +261,30 @@ fn registry_activator(aumid: &str) -> Option<String> {
         buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
       activator::normalize_clsid(&String::from_utf16_lossy(&buffer[..len]))
     })
+}
+
+/// Returns the signed-in account's display name (e.g. from the
+/// directory), or `None` if it has none.
+pub fn account_display_name() -> Option<String> {
+  let mut buffer = [0u16; 256];
+  let mut len = u32::try_from(buffer.len()).ok()?;
+
+  // SAFETY: `buffer` holds `len` UTF-16 units; the call writes at most
+  // that many and sets `len` to the length written.
+  let ok = unsafe {
+    GetUserNameExW(
+      NameDisplay,
+      Some(PWSTR(buffer.as_mut_ptr())),
+      &raw mut len,
+    )
+  };
+  if !ok {
+    return None;
+  }
+
+  let len = usize::try_from(len).ok()?.min(buffer.len());
+  let name = String::from_utf16_lossy(&buffer[..len]);
+  (!name.trim().is_empty()).then_some(name)
 }
 
 /// Runs `ShellExecuteW` with the `open` verb.

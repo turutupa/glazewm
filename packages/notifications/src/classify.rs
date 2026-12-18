@@ -126,15 +126,16 @@ pub fn conversation_kind(
   conversation_id: Option<&str>,
   title: &str,
 ) -> ConversationKind {
+  let title = title.trim();
   if let Some(id) = conversation_id {
     return match id.chars().next() {
       Some('D') => ConversationKind::Dm,
-      Some('C') => ConversationKind::Channel,
+      // Slack gives group DMs `C` IDs too; only channels have a `#` title.
+      Some('C') if title.starts_with('#') => ConversationKind::Channel,
       _ => ConversationKind::Group,
     };
   }
 
-  let title = title.trim();
   if title.starts_with('#') {
     ConversationKind::Channel
   } else if title.contains(", ") {
@@ -408,8 +409,12 @@ mod tests {
   fn conversation_kind_from_id() {
     assert_eq!(conversation_kind(Some("D123"), "x"), ConversationKind::Dm);
     assert_eq!(
-      conversation_kind(Some("C123"), "x"),
+      conversation_kind(Some("C123"), "#x"),
       ConversationKind::Channel
+    );
+    assert_eq!(
+      conversation_kind(Some("C123"), "Ann Example, Bo Sample"),
+      ConversationKind::Group
     );
     assert_eq!(
       conversation_kind(Some("G123"), "#x"),
