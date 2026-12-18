@@ -283,11 +283,12 @@ mod tests {
       }),
       vec![Action::Background([0x28, 0x28, 0x28])]
     );
-    assert!(panel
-      .handle(PageMessage::SetBackground {
+    assert_eq!(
+      panel.handle(PageMessage::SetBackground {
         color: "red".to_string()
-      })
-      .is_empty());
+      }),
+      Vec::new()
+    );
   }
 
   fn panel() -> Panel {
