@@ -666,26 +666,118 @@ pub struct WindowMatchConfig {
 pub enum MatchType {
   Equals { equals: String },
   Includes { includes: String },
-  Regex { regex: String },
+  Regex { regex: RegexPattern },
   NotEquals { not_equals: String },
-  NotRegex { not_regex: String },
+  NotRegex { not_regex: RegexPattern },
 }
 
 impl MatchType {
   /// Whether the given value is a match for the match type.
+  ///
+  /// An invalid `regex` or `not_regex` pattern never matches.
   #[must_use]
   pub fn is_match(&self, value: &str) -> bool {
     match self {
       MatchType::Equals { equals } => value == equals,
       MatchType::Includes { includes } => value.contains(includes),
-      MatchType::Regex { regex } => {
-        regex::Regex::new(regex).is_ok_and(|re| re.is_match(value))
-      }
+      MatchType::Regex { regex } => regex
+        .compiled()
+        .is_some_and(|compiled| compiled.is_match(value)),
       MatchType::NotEquals { not_equals } => value != not_equals,
-      MatchType::NotRegex { not_regex } => {
-        regex::Regex::new(not_regex).is_ok_and(|re| !re.is_match(value))
-      }
+      MatchType::NotRegex { not_regex } => not_regex
+        .compiled()
+        .is_some_and(|compiled| !compiled.is_match(value)),
     }
+  }
+}
+
+/// A regex pattern that is compiled once, when it is created.
+///
+/// (De)serializes as the plain pattern string, so config output is
+/// unchanged. An invalid pattern is kept as written, but has no compiled
+/// regex.
+#[derive(Clone, Debug)]
+pub struct RegexPattern {
+  /// The pattern as written by the user.
+  pattern: String,
+
+  /// The compiled regex, or `None` if the pattern is invalid.
+  compiled: Option<regex::Regex>,
+}
+
+impl RegexPattern {
+  /// Creates a `RegexPattern`, compiling the pattern once.
+  ///
+  /// An invalid pattern is kept, but has no compiled regex.
+  #[must_use]
+  pub fn new(pattern: impl Into<String>) -> Self {
+    let pattern = pattern.into();
+    let compiled = regex::Regex::new(&pattern).ok();
+
+    Self { pattern, compiled }
+  }
+
+  /// Creates a `RegexPattern`, failing if the pattern is invalid.
+  pub fn try_new(pattern: &str) -> Result<Self, regex::Error> {
+    let compiled = regex::Regex::new(pattern)?;
+
+    Ok(Self {
+      pattern: pattern.to_string(),
+      compiled: Some(compiled),
+    })
+  }
+
+  /// The pattern as written by the user.
+  #[must_use]
+  pub fn as_str(&self) -> &str {
+    &self.pattern
+  }
+
+  /// The compiled regex, or `None` if the pattern is invalid.
+  #[must_use]
+  pub fn compiled(&self) -> Option<&regex::Regex> {
+    self.compiled.as_ref()
+  }
+
+  /// Whether `value` matches the pattern.
+  ///
+  /// An invalid pattern never matches.
+  #[must_use]
+  pub fn is_match(&self, value: &str) -> bool {
+    self
+      .compiled
+      .as_ref()
+      .is_some_and(|compiled| compiled.is_match(value))
+  }
+}
+
+impl PartialEq for RegexPattern {
+  /// Compares the patterns as written; the compiled regex is derived
+  /// from the pattern.
+  fn eq(&self, other: &Self) -> bool {
+    self.pattern == other.pattern
+  }
+}
+
+impl Eq for RegexPattern {}
+
+impl Serialize for RegexPattern {
+  /// Serializes as the plain pattern string.
+  fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+  where
+    S: serde::Serializer,
+  {
+    serializer.serialize_str(&self.pattern)
+  }
+}
+
+impl<'de> Deserialize<'de> for RegexPattern {
+  /// Deserializes from a plain pattern string, compiling it once.
+  fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+  where
+    D: serde::Deserializer<'de>,
+  {
+    String::deserialize(deserializer).map(Self::new)
   }
 }
 
@@ -1192,5 +1284,116 @@ mod cursor_jump_tests {
       KINDS.map(|kind| config.jumps_on(kind)),
       [false, false, true]
     );
+  }
+}
+
+#[cfg(test)]
+mod match_type_tests {
+  use std::collections::BTreeMap;
+
+  use super::{MatchType, RegexPattern};
+
+  /// Parses a single matcher from YAML.
+  fn parse(yaml: &str) -> MatchType {
+    serde_yaml::from_str(yaml).expect("Matcher should parse.")
+  }
+
+  #[test]
+  fn regex_matches_and_rejects() {
+    let matcher = parse("{ regex: '^Inbox - .*Gmail$' }");
+
+    assert!(matcher.is_match("Inbox - Gmail"));
+    assert!(matcher.is_match("Inbox - work Gmail"));
+    assert!(!matcher.is_match("Docs"));
+  }
+
+  #[test]
+  fn not_regex_matches_and_rejects() {
+    let matcher = parse("{ not_regex: 'Gmail' }");
+
+    assert!(matcher.is_match("Docs"));
+    assert!(!matcher.is_match("Inbox - Gmail"));
+  }
+
+  #[test]
+  fn invalid_patterns_never_match() {
+    let regex = parse("{ regex: '(' }");
+    let not_regex = parse("{ not_regex: '(' }");
+
+    for value in ["", "(", "anything"] {
+      assert!(!regex.is_match(value), "{value}");
+      assert!(!not_regex.is_match(value), "{value}");
+    }
+  }
+
+  #[test]
+  fn string_matchers_are_unchanged() {
+    assert!(parse("{ equals: 'a' }").is_match("a"));
+    assert!(!parse("{ equals: 'a' }").is_match("ab"));
+    assert!(parse("{ includes: 'b' }").is_match("abc"));
+    assert!(parse("{ not_equals: 'a' }").is_match("ab"));
+    assert!(!parse("{ not_equals: 'a' }").is_match("a"));
+  }
+
+  #[test]
+  fn regex_is_compiled_once_when_parsed() {
+    let MatchType::Regex { regex } = parse("{ regex: 'a+' }") else {
+      panic!("Expected a regex matcher.");
+    };
+
+    let compiled = regex.compiled().expect("Pattern should be valid.");
+
+    // Every match reuses the regex compiled at parse time.
+    assert!(regex.is_match("aaa"));
+    assert!(std::ptr::eq(
+      compiled,
+      regex.compiled().expect("Pattern should be valid.")
+    ));
+
+    let MatchType::Regex { regex: invalid } = parse("{ regex: '(' }")
+    else {
+      panic!("Expected a regex matcher.");
+    };
+
+    assert!(invalid.compiled().is_none());
+    assert_eq!(invalid.as_str(), "(");
+  }
+
+  #[test]
+  fn serializes_patterns_as_written() {
+    for (key, yaml) in [
+      ("regex", "{ regex: '^a(' }"),
+      ("not_regex", "{ not_regex: 'b+' }"),
+    ] {
+      let matcher = parse(yaml);
+      let plain: BTreeMap<String, String> =
+        serde_yaml::from_str(yaml).expect("Map should parse.");
+
+      // Same output as the plain `{ key: pattern }` map, and round-trips.
+      assert_eq!(
+        serde_yaml::to_string(&matcher)
+          .expect("Matcher should serialize."),
+        serde_yaml::to_string(&plain).expect("Map should serialize."),
+        "{key}"
+      );
+      assert_eq!(
+        parse(
+          &serde_yaml::to_string(&matcher)
+            .expect("Matcher should serialize.")
+        ),
+        matcher,
+        "{key}"
+      );
+    }
+  }
+
+  #[test]
+  fn try_new_rejects_invalid_patterns() {
+    assert!(RegexPattern::try_new("(").is_err());
+    assert!(RegexPattern::try_new("a+").is_ok_and(|pattern| {
+      pattern.is_match("aa") && pattern.compiled().is_some()
+    }));
+    assert_eq!(RegexPattern::new("a"), RegexPattern::new("a"));
+    assert_ne!(RegexPattern::new("a"), RegexPattern::new("b"));
   }
 }

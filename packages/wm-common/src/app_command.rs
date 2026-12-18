@@ -8,7 +8,7 @@ use wm_platform::{
   Delta, Direction, LengthUnit, LengthValue, OpacityValue,
 };
 
-use crate::{TilingDirection, TilingLayoutArg};
+use crate::{RegexPattern, TilingDirection, TilingLayoutArg};
 
 const VERSION: &str = env!("VERSION_NUMBER");
 
@@ -496,15 +496,18 @@ pub struct WindowFilter {
 
   /// Regex matched against the window class.
   #[clap(long, value_parser = parse_regex)]
-  pub class: Option<String>,
+  pub class: Option<RegexPattern>,
 
   /// Regex matched against the window title.
   #[clap(long, value_parser = parse_regex)]
-  pub title: Option<String>,
+  pub title: Option<RegexPattern>,
 }
 
 impl WindowFilter {
   /// Whether a window with the given properties matches the filter.
+  ///
+  /// Checks the cheap process comparison first and stops at the first
+  /// field that does not match.
   ///
   /// # Platform-specific
   ///
@@ -517,34 +520,27 @@ impl WindowFilter {
     class: Option<&str>,
     title: &str,
   ) -> bool {
-    let is_process_match = self.process.as_ref().is_none_or(|expected| {
-      normalize_process(expected) == normalize_process(process)
-    });
-
-    let is_class_match = self.class.as_ref().is_none_or(|pattern| {
-      class.is_some_and(|class| is_regex_match(pattern, class))
-    });
-
-    let is_title_match = self
+    self.process.as_ref().is_none_or(|expected| {
+      normalized_process(expected).eq(normalized_process(process))
+    }) && self.class.as_ref().is_none_or(|pattern| {
+      class.is_some_and(|class| pattern.is_match(class))
+    }) && self
       .title
       .as_ref()
-      .is_none_or(|pattern| is_regex_match(pattern, title));
-
-    is_process_match && is_class_match && is_title_match
+      .is_none_or(|pattern| pattern.is_match(title))
   }
 }
 
-/// Normalizes a process name for comparison.
+/// Normalizes a process name for comparison, without allocating.
 ///
 /// Config commands are split on whitespace, so a name with spaces (e.g.
 /// `Hermes Agent`) can only be written with the spaces left out or
 /// replaced (e.g. `hermes-agent`).
-fn normalize_process(process: &str) -> String {
+fn normalized_process(process: &str) -> impl Iterator<Item = char> + '_ {
   strip_exe(process)
     .chars()
     .filter(|c| !matches!(c, ' ' | '-' | '_'))
     .flat_map(char::to_lowercase)
-    .collect()
 }
 
 /// Removes a trailing `.exe` extension (any case) from a process name.
@@ -561,18 +557,9 @@ fn strip_exe(process: &str) -> &str {
   }
 }
 
-/// Whether `value` matches the regex `pattern`.
-///
-/// Patterns are validated when parsed, so an invalid one never matches.
-fn is_regex_match(pattern: &str, value: &str) -> bool {
-  regex::Regex::new(pattern).is_ok_and(|re| re.is_match(value))
-}
-
-/// Validates a regex argument.
-fn parse_regex(value: &str) -> Result<String, String> {
-  regex::Regex::new(value)
-    .map(|_| value.to_string())
-    .map_err(|err| err.to_string())
+/// Validates and compiles a regex argument once, when it is parsed.
+fn parse_regex(value: &str) -> Result<RegexPattern, String> {
+  RegexPattern::try_new(value).map_err(|err| err.to_string())
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Serialize)]
@@ -1029,8 +1016,8 @@ mod focus_or_launch_tests {
   fn filter_requires_every_field() {
     let filter = WindowFilter {
       process: Some("chrome".to_string()),
-      class: Some("^Chrome_WidgetWin_1$".to_string()),
-      title: Some("Gmail".to_string()),
+      class: Some(RegexPattern::new("^Chrome_WidgetWin_1$")),
+      title: Some(RegexPattern::new("Gmail")),
     };
 
     assert!(filter.is_match(
@@ -1048,6 +1035,31 @@ mod focus_or_launch_tests {
       "msedge",
       Some("Chrome_WidgetWin_1"),
       "Gmail"
+    ));
+  }
+
+  #[test]
+  fn filter_regexes_are_compiled_when_parsed() {
+    let Ok(InvokeCommand::FocusOrLaunch(command)) =
+      parse("focus-or-launch --class ^Chrome --title Gmail$ chrome")
+    else {
+      panic!("Command should parse.");
+    };
+
+    let filter = command.filter;
+    let title = filter.title.as_ref().expect("Title should be set.");
+
+    assert!(title.compiled().is_some());
+    assert_eq!(title.as_str(), "Gmail$");
+    assert!(filter.is_match(
+      "chrome",
+      Some("Chrome_WidgetWin_1"),
+      "Gmail"
+    ));
+    assert!(!filter.is_match(
+      "chrome",
+      Some("Chrome_WidgetWin_1"),
+      "Gmail - Inbox"
     ));
   }
 
