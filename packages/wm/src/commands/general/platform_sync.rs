@@ -983,7 +983,7 @@ fn card_swap_overlay(
 #[cfg(target_os = "windows")]
 fn is_swappable(window: &TilingWindow) -> bool {
   matches!(window.display_state(), DisplayState::Shown)
-    && window.zoom().is_none()
+    && !window.is_zoomed()
 }
 
 /// Orders `window_ids` from the bottom up, given `order` from the top
@@ -1388,8 +1388,7 @@ fn reposition_window(
   #[cfg(target_os = "windows")]
   let rect = if window
     .as_tiling_window()
-    .and_then(TilingWindow::zoom)
-    .is_some()
+    .is_some_and(TilingWindow::is_zoomed)
   {
     rect.apply_delta(&zoom_frame_delta(window), None)
   } else {
@@ -2434,7 +2433,7 @@ fn apply_window_effects(
 #[cfg(target_os = "windows")]
 fn is_bare(window: &WindowContainer, scratchpads: &Scratchpads) -> bool {
   match window {
-    WindowContainer::TilingWindow(window) => window.zoom().is_some(),
+    WindowContainer::TilingWindow(window) => window.is_zoomed(),
     WindowContainer::NonTilingWindow(window) => {
       matches!(window.state(), WindowState::Fullscreen(_))
         || scratchpads.is_shown_panel(window.id())
@@ -2626,7 +2625,7 @@ mod tests {
     workspace.set_zoom(Some(Zoom {
       window_id: zoomed.id(),
       maximized: true,
-      tiling_window_ids: vec![zoomed.id(), tiled.id()],
+      tiling_window_ids: [zoomed.id(), tiled.id()].into(),
     }));
 
     let scratchpads = Scratchpads::default();

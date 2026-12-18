@@ -65,8 +65,23 @@ impl Workspace {
   }
 
   /// The zoomed tiling window of the workspace, if any.
+  ///
+  /// Clones the `Zoom`. Use `borrow_zoom` or `zoomed_window_id` where a
+  /// borrow or the window ID is enough.
   pub fn zoom(&self) -> Option<Zoom> {
     self.0.borrow().zoom.clone()
+  }
+
+  /// Borrows the zoom of the workspace, if it has one.
+  ///
+  /// The workspace can't be changed while the borrow is held.
+  pub fn borrow_zoom(&self) -> Option<Ref<'_, Zoom>> {
+    Ref::filter_map(self.0.borrow(), |inner| inner.zoom.as_ref()).ok()
+  }
+
+  /// Gets the ID of the zoomed tiling window of the workspace, if any.
+  pub fn zoomed_window_id(&self) -> Option<Uuid> {
+    self.0.borrow().zoom.as_ref().map(|zoom| zoom.window_id)
   }
 
   /// Sets or clears the zoomed tiling window of the workspace.
@@ -127,17 +142,14 @@ impl Workspace {
 
     let gaps_config = &self.0.borrow().gaps_config;
     let scale_factor = if gaps_config.scale_with_dpi {
-      monitor.native_properties().scale_factor
+      monitor.scale_factor()
     } else {
       1.
     };
 
     // Get the delta between the monitor's bounds and its working area.
-    let monitor_bounds = monitor.native_properties().bounds;
-    let working_area_delta = monitor
-      .native_properties()
-      .working_area
-      .delta(&monitor_bounds);
+    let monitor_bounds = monitor.bounds();
+    let working_area_delta = monitor.working_area().delta(&monitor_bounds);
 
     Ok(
       monitor_bounds
