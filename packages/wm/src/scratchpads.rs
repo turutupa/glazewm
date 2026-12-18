@@ -912,6 +912,12 @@ impl Scratchpads {
     self.released.contains(&window_id)
   }
 
+  /// Whether any window was released (see `mark_released`) and is still
+  /// remembered.
+  pub fn has_released(&self) -> bool {
+    !self.released.is_empty()
+  }
+
   /// Forgets released windows for which `is_valid` returns `false`, e.g.
   /// windows that are no longer managed.
   pub fn retain_released(&mut self, is_valid: impl Fn(Uuid) -> bool) {

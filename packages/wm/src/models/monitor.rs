@@ -55,8 +55,28 @@ impl Monitor {
     self.0.borrow_mut().native = native;
   }
 
+  /// Gets the monitor's native properties.
+  ///
+  /// Clones all of them, including strings. Use `bounds`, `working_area`
+  /// or `scale_factor` where only one of them is needed.
   pub fn native_properties(&self) -> NativeMonitorProperties {
     self.0.borrow().native_properties.clone()
+  }
+
+  /// Gets the monitor's bounds, including the taskbar's part of it.
+  pub fn bounds(&self) -> Rect {
+    self.0.borrow().native_properties.bounds.clone()
+  }
+
+  /// Gets the monitor's working area, i.e. its bounds without the
+  /// taskbar's part of it.
+  pub fn working_area(&self) -> Rect {
+    self.0.borrow().native_properties.working_area.clone()
+  }
+
+  /// Gets the monitor's scale factor (e.g. `1.5` at 150% scaling).
+  pub fn scale_factor(&self) -> f32 {
+    self.0.borrow().native_properties.scale_factor
   }
 
   pub fn set_native_properties(
@@ -140,7 +160,7 @@ impl_common_getters!(Monitor);
 
 impl PositionGetters for Monitor {
   fn to_rect(&self) -> anyhow::Result<Rect> {
-    Ok(self.0.borrow().native_properties.bounds.clone())
+    Ok(self.bounds())
   }
 }
 
@@ -151,5 +171,29 @@ impl std::fmt::Display for Monitor {
       "Monitor(device_name={})",
       self.native_properties().device_name,
     )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_platform::Rect;
+
+  use super::Monitor;
+
+  #[test]
+  fn borrowing_getters_match_native_properties() {
+    let monitor = Monitor::mock()
+      .bounds(Rect::from_xy(0, 0, 2000, 1000))
+      .working_area(Rect::from_xy(0, 0, 2000, 950))
+      .scale_factor(1.5)
+      .call();
+
+    let properties = monitor.native_properties();
+    assert_eq!(monitor.bounds(), properties.bounds);
+    assert_eq!(monitor.working_area(), properties.working_area);
+    assert!(
+      (monitor.scale_factor() - properties.scale_factor).abs()
+        < f32::EPSILON
+    );
   }
 }

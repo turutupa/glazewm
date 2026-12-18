@@ -1,4 +1,7 @@
-use std::{collections::HashSet, time::Instant};
+use std::{
+  collections::{HashSet, VecDeque},
+  time::Instant,
+};
 
 use anyhow::Context;
 use tokio::sync::mpsc::{self};
@@ -120,6 +123,11 @@ pub struct WmState {
   /// Live reflow preview of the tiling window being dragged, if any.
   pub drag_preview: Option<DragPreview>,
 
+  /// What the focus hooks read when they last ran, or `None` if they
+  /// have to run after the next event or command (see
+  /// `focus_hooks_due`).
+  focus_hook_inputs: Option<FocusHookInputs>,
+
   /// Whether the initial state has been populated.
   has_initialized: bool,
 
@@ -160,6 +168,7 @@ impl WmState {
       disconnected_monitors: DisconnectedMonitors::default(),
       cursor: CursorState::default(),
       drag_preview: None,
+      focus_hook_inputs: None,
       has_initialized: false,
       event_tx,
       exit_tx,
@@ -645,6 +654,44 @@ impl WmState {
     self.root_container.descendant_focus_order().next()
   }
 
+  /// Whether the focus hooks (`follow_workspace_switches` and
+  /// `hide_unfocused_scratchpads`) can have anything to do since they
+  /// last ran. If so, records what they read now, for the next call.
+  ///
+  /// They only act on changes to the container tree or to window states,
+  /// which are always queued for the platform sync, or on changes to the
+  /// focused container, the displayed workspaces or the shown
+  /// scratchpads, which are compared against what they read last time.
+  /// So they're skipped for events that change none of these, e.g.
+  /// animation frames, mouse moves and most title changes.
+  ///
+  /// What they read is recorded before they run, so that a change they
+  /// make themselves (e.g. hiding a scratchpad moves focus) makes them
+  /// run once more after the next event.
+  pub fn focus_hooks_due(&mut self) -> bool {
+    let is_unchanged = !self.pending_sync.has_changes()
+      && self
+        .focus_hook_inputs
+        .as_ref()
+        .is_some_and(|inputs| inputs.matches(self));
+
+    if is_unchanged {
+      return false;
+    }
+
+    self.focus_hook_inputs = Some(FocusHookInputs::capture(self));
+    true
+  }
+
+  /// Makes the focus hooks run after the next event or command.
+  ///
+  /// For when they failed, and for changes that are synced to the
+  /// platform without running them, which then no longer show as queued
+  /// changes.
+  pub fn invalidate_focus_hook_inputs(&mut self) {
+    self.focus_hook_inputs = None;
+  }
+
   /// Emits a WM event through an MSPC channel.
   ///
   /// Does not emit events while the WM is paused or populating initial
@@ -760,10 +807,10 @@ impl WmState {
   ///
   /// See: <https://github.com/glzr-io/glazewm/issues/1219>
   pub fn cleanup_invalid_windows(&mut self) -> anyhow::Result<()> {
-    let invalid_windows = self
+    let (invalid_windows, valid_windows) = self
       .windows()
       .into_iter()
-      .filter(|window| !window.native().is_valid());
+      .partition::<Vec<_>, _>(|window| !window.native().is_valid());
 
     for window in invalid_windows {
       tracing::info!("Removing invalid window: {}", window);
@@ -782,15 +829,19 @@ impl WmState {
       self.emit_stashed_window_removed(&entry);
     }
 
-    // Forget released scratchpad windows that are no longer managed.
-    let managed_ids = self
-      .windows()
-      .iter()
-      .map(CommonGetters::id)
-      .collect::<std::collections::HashSet<_>>();
-    self
-      .scratchpads
-      .retain_released(|window_id| managed_ids.contains(&window_id));
+    // Forget released scratchpad windows that are no longer managed. The
+    // windows that were valid are the ones still managed, since only the
+    // invalid ones were unmanaged.
+    if self.scratchpads.has_released() {
+      let managed_ids = valid_windows
+        .iter()
+        .map(CommonGetters::id)
+        .collect::<HashSet<_>>();
+
+      self
+        .scratchpads
+        .retain_released(|window_id| managed_ids.contains(&window_id));
+    }
 
     // A launched scratchpad whose window never appeared usually has a
     // `match` that doesn't fit the app's window.
@@ -833,6 +884,78 @@ impl WmState {
         MonitorIdentity::from_properties(&monitor.native_properties())
       })
       .collect()
+  }
+}
+
+/// What the focus hooks read from `WmState`, other than the container
+/// tree and window states (see `WmState::focus_hooks_due`).
+#[derive(Debug, PartialEq, Eq)]
+struct FocusHookInputs {
+  /// ID of the focused container.
+  focused_id: Option<Uuid>,
+
+  /// ID of the workspace each monitor displays, in monitor order.
+  displayed_workspace_ids: Vec<Option<Uuid>>,
+
+  /// Window IDs of the shown scratchpads.
+  shown_scratchpad_ids: Vec<Uuid>,
+}
+
+impl FocusHookInputs {
+  /// Gets what the focus hooks read from the current state.
+  fn capture(state: &WmState) -> Self {
+    Self {
+      focused_id: state.focused_container().map(|focused| focused.id()),
+      displayed_workspace_ids: Self::displayed_workspace_ids(
+        &state.root_container.borrow_children(),
+      )
+      .collect(),
+      shown_scratchpad_ids: Self::shown_scratchpad_ids(&state.scratchpads)
+        .collect(),
+    }
+  }
+
+  /// Whether these are still what the focus hooks would read from the
+  /// state. Compares without allocating, since it runs after every event.
+  fn matches(&self, state: &WmState) -> bool {
+    self.focused_id
+      == state.focused_container().map(|focused| focused.id())
+      && self
+        .shown_scratchpad_ids
+        .iter()
+        .copied()
+        .eq(Self::shown_scratchpad_ids(&state.scratchpads))
+      && self.displayed_workspace_ids.iter().copied().eq(
+        Self::displayed_workspace_ids(
+          &state.root_container.borrow_children(),
+        ),
+      )
+  }
+
+  /// Gets the ID of the workspace each of the given root children (i.e.
+  /// monitors) displays.
+  fn displayed_workspace_ids(
+    monitors: &VecDeque<Container>,
+  ) -> impl Iterator<Item = Option<Uuid>> + '_ {
+    monitors
+      .iter()
+      .filter_map(Container::as_monitor)
+      .map(|monitor| {
+        monitor
+          .displayed_workspace()
+          .map(|workspace| workspace.id())
+      })
+  }
+
+  /// Gets the window IDs of the shown scratchpads.
+  fn shown_scratchpad_ids(
+    scratchpads: &Scratchpads,
+  ) -> impl Iterator<Item = Uuid> + '_ {
+    scratchpads
+      .entries()
+      .iter()
+      .filter(|entry| !entry.is_stashed())
+      .map(|entry| entry.window_id)
   }
 }
 
@@ -895,7 +1018,8 @@ mod tests {
 
   use super::*;
   use crate::{
-    commands::container::attach_container, models::DisconnectedMonitor,
+    commands::container::attach_container,
+    models::{DisconnectedMonitor, NonTilingWindow, TilingWindow},
   };
 
   /// Creates a `WmState` with the given monitors attached.
@@ -913,6 +1037,114 @@ mod tests {
     }
 
     Ok(state)
+  }
+
+  /// Creates a state with one monitor that has two workspaces, each with
+  /// a tiling window, where the first window (and so the first
+  /// workspace) is focused. The focus hooks have just run.
+  fn hooks_ran_state(
+  ) -> anyhow::Result<(WmState, Vec<Workspace>, Vec<TilingWindow>)> {
+    let windows = (0..2)
+      .map(|_| TilingWindow::mock().call())
+      .collect::<Vec<_>>();
+
+    let workspaces = windows
+      .iter()
+      .enumerate()
+      .map(|(index, window)| {
+        Workspace::mock()
+          .name(index.to_string())
+          .tiling_containers(vec![window.clone().into()])
+          .call()
+      })
+      .collect::<Vec<_>>();
+
+    let monitor = Monitor::mock().workspaces(workspaces.clone()).call();
+    let mut state = mock_state(&[monitor])?;
+    set_focused_descendant(&windows[0].clone().into(), None);
+
+    assert!(state.focus_hooks_due(), "Hooks first run after startup.");
+    assert!(!state.focus_hooks_due());
+
+    Ok((state, workspaces, windows))
+  }
+
+  #[test]
+  fn focus_hooks_skip_when_nothing_changed() -> anyhow::Result<()> {
+    let (mut state, _workspaces, windows) = hooks_ran_state()?;
+
+    // E.g. an animation frame or a mouse move.
+    assert!(!state.focus_hooks_due());
+
+    // Focusing the window that's already focused changes nothing.
+    set_focused_descendant(&windows[0].clone().into(), None);
+    assert!(!state.focus_hooks_due());
+    Ok(())
+  }
+
+  #[test]
+  fn focus_hooks_run_after_focus_change() -> anyhow::Result<()> {
+    let (mut state, workspaces, windows) = hooks_ran_state()?;
+
+    // Focusing the other workspace's window also displays it.
+    set_focused_descendant(&windows[1].clone().into(), None);
+    assert!(workspaces[1].is_displayed());
+    assert!(state.focus_hooks_due());
+    assert!(!state.focus_hooks_due());
+    Ok(())
+  }
+
+  #[test]
+  fn focus_hooks_run_after_queued_change() -> anyhow::Result<()> {
+    let (mut state, _workspaces, windows) = hooks_ran_state()?;
+
+    // E.g. a sticky window moved to another workspace, without a focus
+    // change.
+    state
+      .pending_sync
+      .queue_container_to_redraw(windows[1].clone());
+    assert!(state.focus_hooks_due());
+
+    state.pending_sync.clear();
+    assert!(!state.focus_hooks_due());
+    Ok(())
+  }
+
+  #[test]
+  fn focus_hooks_run_after_scratchpad_shown_or_hidden(
+  ) -> anyhow::Result<()> {
+    let (mut state, workspaces, _windows) = hooks_ran_state()?;
+
+    let scratchpad = NonTilingWindow::mock().call();
+    attach_container(
+      &scratchpad.clone().into(),
+      &workspaces[0].clone().into(),
+      None,
+    )?;
+
+    // Shown, but not focused.
+    state.scratchpads.insert(ScratchpadEntry::new(
+      None,
+      scratchpad.id(),
+      scratchpad.native().clone(),
+    ));
+    assert!(state.focus_hooks_due());
+    assert!(!state.focus_hooks_due());
+
+    state.scratchpads.stash(scratchpad.id(), scratchpad.clone());
+    assert!(state.focus_hooks_due());
+    assert!(!state.focus_hooks_due());
+    Ok(())
+  }
+
+  #[test]
+  fn focus_hooks_run_after_invalidation() -> anyhow::Result<()> {
+    let (mut state, _workspaces, _windows) = hooks_ran_state()?;
+
+    state.invalidate_focus_hook_inputs();
+    assert!(state.focus_hooks_due());
+    assert!(!state.focus_hooks_due());
+    Ok(())
   }
 
   #[test]

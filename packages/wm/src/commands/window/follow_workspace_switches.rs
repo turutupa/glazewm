@@ -22,38 +22,42 @@ use crate::{
 ///
 /// Called after each event and command, before the platform sync, so
 /// that they are never hidden along with the workspace they were on.
+///
+/// Only the direct children of workspaces that aren't displayed are
+/// looked at, since non-tiling windows are always direct children of
+/// their workspace.
 pub fn follow_workspace_switches(
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
-  let windows = state
-    .windows()
-    .into_iter()
-    .filter_map(|window| window.as_non_tiling_window().cloned())
-    .filter(|window| {
-      matches!(window.state(), WindowState::Floating(_))
-        && !hides_on_focus_loss(window, state, config)
-        && (window.is_sticky()
-          || follows_as_scratchpad(window, state, config))
-    })
-    .collect::<Vec<_>>();
+  let mut moves = Vec::new();
 
-  for window in windows {
-    let Some(workspace) = window.workspace() else {
+  for monitor in state.monitors() {
+    let Some(target_workspace) = monitor.displayed_workspace() else {
       continue;
     };
 
-    if workspace.is_displayed() {
-      continue;
+    for workspace in monitor.workspaces() {
+      if workspace.id() == target_workspace.id() {
+        continue;
+      }
+
+      moves.extend(
+        workspace
+          .borrow_children()
+          .iter()
+          .filter_map(|child| child.as_non_tiling_window())
+          .filter(|window| {
+            follows_workspace_switches(window, state, config)
+          })
+          .map(|window| {
+            (window.clone(), workspace.clone(), target_workspace.clone())
+          }),
+      );
     }
+  }
 
-    let Some(target_workspace) = workspace
-      .monitor()
-      .and_then(|monitor| monitor.displayed_workspace())
-    else {
-      continue;
-    };
-
+  for (window, workspace, target_workspace) in moves {
     info!(
       "Moving window along to workspace {}: {}",
       target_workspace.config().name,
@@ -85,38 +89,41 @@ pub fn follow_workspace_switches(
   Ok(())
 }
 
-/// Whether the window is a shown scratchpad that follows workspace
-/// switches.
-fn follows_as_scratchpad(
-  window: &NonTilingWindow,
-  state: &WmState,
-  config: &UserConfig,
-) -> bool {
-  state
-    .scratchpads
-    .by_window_id(window.id())
-    .and_then(|entry| entry.name.as_deref())
-    .and_then(|name| config.scratchpad_config(name))
-    .is_some_and(|scratchpad| {
-      scratchpad.on_workspace_switch == ScratchpadWorkspaceSwitch::Follow
-    })
-}
-
-/// Whether the window is a shown scratchpad with `hide_on_focus_loss`.
+/// Whether the window follows workspace switches: it's floating, and
+/// either sticky or a shown scratchpad with `on_workspace_switch:
+/// follow`.
 ///
-/// Those never follow workspace switches, even when sticky: switching
-/// workspace moves focus away from them, so they're hidden instead (by
-/// `hide_unfocused_scratchpads`). Moving one along first would make it
-/// the focused window of an empty workspace, and keep it shown.
-fn hides_on_focus_loss(
+/// Scratchpads with `hide_on_focus_loss` never follow, even when sticky:
+/// switching workspace moves focus away from them, so they're hidden
+/// instead (by `hide_unfocused_scratchpads`). Moving one along first
+/// would make it the focused window of an empty workspace, and keep it
+/// shown.
+fn follows_workspace_switches(
   window: &NonTilingWindow,
   state: &WmState,
   config: &UserConfig,
 ) -> bool {
-  state
-    .scratchpads
-    .by_window_id(window.id())
+  let is_sticky = window.is_sticky();
+  let entry = state.scratchpads.by_window_id(window.id());
+
+  // Most windows are neither, so this is all that's checked for them.
+  if !is_sticky && entry.is_none() {
+    return false;
+  }
+
+  let scratchpad = entry
     .and_then(|entry| entry.name.as_deref())
-    .and_then(|name| config.scratchpad_config(name))
-    .is_some_and(|scratchpad| scratchpad.hide_on_focus_loss)
+    .and_then(|name| config.scratchpad_config(name));
+
+  let follows = match scratchpad {
+    Some(scratchpad) => {
+      !scratchpad.hide_on_focus_loss
+        && (is_sticky
+          || scratchpad.on_workspace_switch
+            == ScratchpadWorkspaceSwitch::Follow)
+    }
+    None => is_sticky,
+  };
+
+  follows && matches!(window.state(), WindowState::Floating(_))
 }

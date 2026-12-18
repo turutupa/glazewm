@@ -109,11 +109,33 @@ impl TilingWindow {
 
   /// Gets the zoom of the window's workspace if this window is the zoomed
   /// one.
+  ///
+  /// Clones the `Zoom`. Use `is_zoomed` or `zoom_maximized` where that's
+  /// enough.
   pub fn zoom(&self) -> Option<Zoom> {
     self
       .workspace()?
       .zoom()
       .filter(|zoom| zoom.window_id == self.id())
+  }
+
+  /// Whether the window is the zoomed window of its workspace.
+  pub fn is_zoomed(&self) -> bool {
+    self.zoom_maximized().is_some()
+  }
+
+  /// Gets whether the window's zoom fills the monitor's working area
+  /// instead of the whole monitor (`Zoom::maximized`).
+  ///
+  /// Returns `None` if the window isn't zoomed.
+  pub fn zoom_maximized(&self) -> Option<bool> {
+    let workspace = self.workspace()?;
+    let maximized = workspace
+      .borrow_zoom()
+      .filter(|zoom| zoom.window_id == self.id())
+      .map(|zoom| zoom.maximized);
+
+    maximized
   }
 
   /// Gets where the window is shown: its monitor while zoomed, otherwise
@@ -124,16 +146,16 @@ impl TilingWindow {
   /// - **macOS**: A zoom always fills the monitor's working area, since
   ///   the public APIs only allow window placement within it.
   pub fn display_rect(&self) -> anyhow::Result<Rect> {
-    let Some(zoom) = self.zoom() else {
+    let Some(maximized) = self.zoom_maximized() else {
       return self.to_rect();
     };
 
     let monitor = self.monitor().context("No monitor.")?;
 
-    if zoom.maximized || cfg!(target_os = "macos") {
-      Ok(monitor.native_properties().working_area)
+    if maximized || cfg!(target_os = "macos") {
+      Ok(monitor.working_area())
     } else {
-      monitor.to_rect()
+      Ok(monitor.bounds())
     }
   }
 
@@ -142,11 +164,11 @@ impl TilingWindow {
   /// This is also the case for a maximized zoom when the working area is
   /// the whole monitor (e.g. with an auto-hidden taskbar).
   pub fn is_zoomed_over_monitor(&self) -> bool {
-    self.zoom().is_some()
+    self.is_zoomed()
       && self.monitor().is_some_and(|monitor| {
         matches!(
-          (self.display_rect(), monitor.to_rect()),
-          (Ok(display_rect), Ok(monitor_rect)) if display_rect == monitor_rect
+          self.display_rect(),
+          Ok(display_rect) if display_rect == monitor.bounds()
         )
       })
   }
@@ -177,7 +199,7 @@ impl TilingWindow {
       active_drag: self.active_drag(),
       // Tiling windows are never sticky.
       is_sticky: false,
-      is_zoomed: self.zoom().is_some(),
+      is_zoomed: self.is_zoomed(),
     }))
   }
 }

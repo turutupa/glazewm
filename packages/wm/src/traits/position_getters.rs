@@ -5,7 +5,7 @@ use wm_common::TilingDirection;
 use wm_platform::Rect;
 
 use super::{CommonGetters, TilingDirectionGetters};
-use crate::models::DirectionContainer;
+use crate::models::{Container, DirectionContainer};
 
 #[delegatable_trait]
 pub trait PositionGetters {
@@ -26,21 +26,32 @@ pub fn accordion_child_rect(
   parent_rect: &Rect,
   padding: i32,
 ) -> anyhow::Result<Rect> {
-  let children = parent
-    .tiling_children()
-    .map(|child| child.id())
-    .collect::<Vec<_>>();
+  let (index, focused_index, child_count) = {
+    let children = parent.borrow_children();
 
-  let index = children
-    .iter()
-    .position(|id| *id == child_id)
-    .context("Child not found in accordion parent.")?;
+    // Index of the child with the given ID among the tiling children.
+    let tiling_index = |id: Uuid| {
+      children
+        .iter()
+        .filter(|child| is_tiling(child))
+        .position(|child| child.id() == id)
+    };
 
-  // Fall back to the first child if no child has been focused yet.
-  let focused_index = parent
-    .child_focus_order()
-    .find_map(|child| children.iter().position(|id| *id == child.id()))
-    .unwrap_or(0);
+    let index = tiling_index(child_id)
+      .context("Child not found in accordion parent.")?;
+
+    // Fall back to the first child if no child has been focused yet.
+    let focused_index = parent
+      .borrow_child_focus_order()
+      .iter()
+      .find_map(|id| tiling_index(*id))
+      .unwrap_or(0);
+
+    let child_count =
+      children.iter().filter(|child| is_tiling(child)).count();
+
+    (index, focused_index, child_count)
+  };
 
   let parent_length = match parent.tiling_direction() {
     TilingDirection::Horizontal => parent_rect.width(),
@@ -51,7 +62,7 @@ pub fn accordion_child_rect(
   let padding = padding.clamp(0, parent_length / 4);
 
   let (start_padding, end_padding) =
-    accordion_paddings(index, focused_index, children.len(), padding);
+    accordion_paddings(index, focused_index, child_count, padding);
 
   let rect = match parent.tiling_direction() {
     TilingDirection::Horizontal => Rect::from_xy(
@@ -69,6 +80,12 @@ pub fn accordion_child_rect(
   };
 
   Ok(rect)
+}
+
+/// Whether the container is a tiling container (see `TilingContainer`),
+/// without converting it.
+fn is_tiling(container: &Container) -> bool {
+  matches!(container, Container::Split(_) | Container::TilingWindow(_))
 }
 
 /// Gets the padding at the start and end of an accordion child.

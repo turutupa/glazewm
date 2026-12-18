@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Context;
 use uuid::Uuid;
 
@@ -19,10 +21,7 @@ pub fn zoom_window(
   maximized: bool,
   state: &mut WmState,
 ) -> anyhow::Result<()> {
-  if window
-    .zoom()
-    .is_some_and(|zoom| zoom.maximized == maximized)
-  {
+  if window.zoom_maximized() == Some(maximized) {
     return Ok(());
   }
 
@@ -62,14 +61,14 @@ pub fn zoom_window(
 /// Ends the zoom of a workspace, which puts the zoomed window back in its
 /// place in the layout. Does nothing if no window of it is zoomed.
 pub fn end_zoom(workspace: &Workspace, state: &mut WmState) {
-  let Some(zoom) = workspace.zoom() else {
+  let Some(window_id) = workspace.zoomed_window_id() else {
     return;
   };
 
   tracing::info!("Ending zoom on workspace: {workspace}");
   workspace.set_zoom(None);
 
-  if let Some(window) = state.container_by_id(zoom.window_id) {
+  if let Some(window) = state.container_by_id(window_id) {
     state.pending_sync.queue_container_to_redraw(window);
   }
 
@@ -77,22 +76,26 @@ pub fn end_zoom(workspace: &Workspace, state: &mut WmState) {
     .pending_sync
     .queue_workspace_to_reorder(workspace.clone());
 
-  state.pending_zoom_changes.push(zoom.window_id);
+  state.pending_zoom_changes.push(window_id);
 }
 
 /// Ends the zooms that no longer apply (see `is_zoom_valid`), and all of
 /// them when `window_behavior.fullscreen_as_zoom` is off.
 ///
-/// Runs after each event and command.
+/// Runs after each event and command. Only workspaces with a zoom are
+/// looked at, so this is cheap when nothing is zoomed.
 pub fn end_invalid_zooms(state: &mut WmState, config: &UserConfig) {
+  let fullscreen_as_zoom = config.value.window_behavior.fullscreen_as_zoom;
+
   for workspace in state.workspaces() {
-    let Some(zoom) = workspace.zoom() else {
-      continue;
+    let should_end = match workspace.borrow_zoom() {
+      Some(zoom) => {
+        !fullscreen_as_zoom || !is_zoom_valid(&workspace, &zoom)
+      }
+      None => false,
     };
 
-    if !config.value.window_behavior.fullscreen_as_zoom
-      || !is_zoom_valid(&workspace, &zoom)
-    {
+    if should_end {
       end_zoom(&workspace, state);
     }
   }
@@ -106,26 +109,34 @@ pub fn end_invalid_zooms(state: &mut WmState, config: &UserConfig) {
 /// zoom started. Floating windows (e.g. scratchpads and dialogs) can be
 /// focused without ending it.
 fn is_zoom_valid(workspace: &Workspace, zoom: &Zoom) -> bool {
-  let is_window_valid = workspace
-    .descendants()
-    .find(|descendant| descendant.id() == zoom.window_id)
-    .and_then(|descendant| descendant.as_tiling_window().cloned())
-    .is_some_and(|window| window.active_drag().is_none());
+  let mut is_window_valid = false;
 
-  let focused_tiling_window_id = workspace
-    .descendant_focus_order()
-    .find(Container::is_tiling_window)
-    .map(|window| window.id());
+  for descendant in workspace.descendants() {
+    let Some(window) = descendant.as_tiling_window() else {
+      continue;
+    };
+
+    let window_id = window.id();
+
+    // A tiling window joined the workspace since the zoom started.
+    if !zoom.tiling_window_ids.contains(&window_id) {
+      return false;
+    }
+
+    if window_id == zoom.window_id {
+      is_window_valid = window.active_drag().is_none();
+    }
+  }
 
   is_window_valid
-    && focused_tiling_window_id == Some(zoom.window_id)
-    && tiling_window_ids(workspace)
-      .iter()
-      .all(|id| zoom.tiling_window_ids.contains(id))
+    && workspace
+      .descendant_focus_order()
+      .find(Container::is_tiling_window)
+      .is_some_and(|window| window.id() == zoom.window_id)
 }
 
 /// Gets the IDs of the tiling windows of a workspace.
-fn tiling_window_ids(workspace: &Workspace) -> Vec<Uuid> {
+fn tiling_window_ids(workspace: &Workspace) -> HashSet<Uuid> {
   workspace
     .descendants()
     .filter(Container::is_tiling_window)
@@ -177,6 +188,28 @@ mod tests {
 
   fn zoom_of(workspace: &Workspace) -> Zoom {
     workspace.zoom().expect("Workspace has no zoom.")
+  }
+
+  #[test]
+  fn zoom_getters_only_report_the_zoomed_window() {
+    let (_monitor, workspace, windows, _floating) = zoomed_workspace();
+
+    assert_eq!(workspace.zoomed_window_id(), Some(windows[0].id()));
+    assert!(windows[0].is_zoomed());
+    assert_eq!(windows[0].zoom_maximized(), Some(false));
+    assert!(!windows[1].is_zoomed());
+    assert_eq!(windows[1].zoom_maximized(), None);
+
+    workspace.set_zoom(Some(Zoom {
+      maximized: true,
+      ..zoom_of(&workspace)
+    }));
+    assert_eq!(windows[0].zoom_maximized(), Some(true));
+
+    workspace.set_zoom(None);
+    assert_eq!(workspace.zoomed_window_id(), None);
+    assert!(workspace.borrow_zoom().is_none());
+    assert!(!windows[0].is_zoomed());
   }
 
   #[test]

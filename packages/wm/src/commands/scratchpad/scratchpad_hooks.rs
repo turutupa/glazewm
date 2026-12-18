@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use tracing::{info, warn};
+use uuid::Uuid;
 use wm_platform::NativeWindow;
 
 use super::{hide_scratchpad, release_scratchpad, show_scratchpad};
@@ -30,31 +31,34 @@ pub fn hide_unfocused_scratchpads(
   state: &mut WmState,
   config: &mut UserConfig,
 ) -> anyhow::Result<()> {
-  let focused = state.focused_container();
-  let focused_id = focused.as_ref().map(CommonGetters::id);
+  // Only the config is checked first, so that nothing else is looked up
+  // while no such scratchpad is shown, which is most of the time.
+  let hides_on_focus_loss = |entry: &&ScratchpadEntry| {
+    !entry.is_stashed()
+      && entry
+        .name
+        .as_deref()
+        .and_then(|name| config.scratchpad_config(name))
+        .is_some_and(|scratchpad| scratchpad.hide_on_focus_loss)
+  };
 
-  let focused_native = focused
-    .and_then(|focused| focused.as_window_container().ok())
-    .map(|window| window.native().clone());
+  if !state
+    .scratchpads
+    .entries()
+    .iter()
+    .any(|entry| hides_on_focus_loss(&entry))
+  {
+    return Ok(());
+  }
+
+  let focused = FocusedWindow::of(state);
 
   let windows_to_hide = state
     .scratchpads
     .entries()
     .iter()
-    .filter(|entry| {
-      !entry.is_stashed()
-        && Some(entry.window_id) != focused_id
-        && !focused_native
-          .as_ref()
-          .is_some_and(|focused| is_dialog_of(focused, &entry.native))
-    })
-    .filter(|entry| {
-      entry
-        .name
-        .as_deref()
-        .and_then(|name| config.scratchpad_config(name))
-        .is_some_and(|scratchpad| scratchpad.hide_on_focus_loss)
-    })
+    .filter(hides_on_focus_loss)
+    .filter(|entry| !focused.holds_focus_of(entry))
     .filter_map(|entry| state.container_by_id(entry.window_id))
     .filter_map(|container| container.as_window_container().ok())
     .collect::<Vec<_>>();
@@ -133,20 +137,7 @@ pub fn has_scratchpad_focus(
   entry: &ScratchpadEntry,
   state: &WmState,
 ) -> bool {
-  let Some(focused) = state.focused_container() else {
-    return false;
-  };
-
-  let focused_native = focused
-    .as_window_container()
-    .ok()
-    .map(|window| window.native().clone());
-
-  holds_focus(entry, focused.id(), |scratchpad| {
-    focused_native
-      .as_ref()
-      .is_some_and(|native| is_dialog_of(native, scratchpad))
-  })
+  !entry.is_stashed() && FocusedWindow::of(state).holds_focus_of(entry)
 }
 
 /// Whether any shown scratchpad window, or one of its dialogs, has focus.
@@ -156,12 +147,59 @@ pub fn has_scratchpad_focus(
 /// a nudge of the mouse right after it's shown, doesn't move focus to the
 /// window under the cursor (which would hide a scratchpad with
 /// `hide_on_focus_loss`). Clicking another window still focuses it.
+///
+/// Runs on every mouse move, so the focused window is only looked up when
+/// a scratchpad is shown, and only once.
 pub fn scratchpad_has_focus(state: &WmState) -> bool {
-  state
+  let mut shown = state
     .scratchpads
     .entries()
     .iter()
-    .any(|entry| has_scratchpad_focus(entry, state))
+    .filter(|entry| !entry.is_stashed())
+    .peekable();
+
+  if shown.peek().is_none() {
+    return false;
+  }
+
+  let focused = FocusedWindow::of(state);
+  shown.any(|entry| focused.holds_focus_of(entry))
+}
+
+/// The focused container, as the scratchpad hooks compare it against
+/// scratchpads.
+struct FocusedWindow {
+  /// ID of the focused container, if any.
+  id: Option<Uuid>,
+
+  /// Native window of the focused container, if it's a window.
+  native: Option<NativeWindow>,
+}
+
+impl FocusedWindow {
+  /// Gets the focused container of the state.
+  fn of(state: &WmState) -> Self {
+    let focused = state.focused_container();
+
+    Self {
+      id: focused.as_ref().map(CommonGetters::id),
+      native: focused
+        .and_then(|focused| focused.as_window_container().ok())
+        .map(|window| window.native().clone()),
+    }
+  }
+
+  /// Whether the scratchpad holds focus (see `holds_focus`).
+  ///
+  /// Asks the OS for dialogs only if the scratchpad itself isn't focused.
+  fn holds_focus_of(&self, entry: &ScratchpadEntry) -> bool {
+    holds_focus(entry, self.id, |scratchpad| {
+      self
+        .native
+        .as_ref()
+        .is_some_and(|native| is_dialog_of(native, scratchpad))
+    })
+  }
 }
 
 /// Whether the scratchpad holds focus: it's shown, and either it or a
@@ -169,11 +207,11 @@ pub fn scratchpad_has_focus(state: &WmState) -> bool {
 /// native window) has focus.
 fn holds_focus(
   entry: &ScratchpadEntry,
-  focused_id: uuid::Uuid,
+  focused_id: Option<Uuid>,
   is_dialog: impl Fn(&NativeWindow) -> bool,
 ) -> bool {
   !entry.is_stashed()
-    && (focused_id == entry.window_id || is_dialog(&entry.native))
+    && (focused_id == Some(entry.window_id) || is_dialog(&entry.native))
 }
 
 /// Makes a new window the scratchpad that was launched for it, if it
@@ -245,19 +283,33 @@ mod tests {
   #[test]
   fn shown_focused_scratchpad_holds_focus() {
     let entry = shown();
-    assert!(holds_focus(&entry, entry.window_id, |_| false));
+    assert!(holds_focus(&entry, Some(entry.window_id), |_| false));
+  }
+
+  #[test]
+  fn focused_scratchpad_skips_dialog_check() {
+    let entry = shown();
+    assert!(holds_focus(&entry, Some(entry.window_id), |_| {
+      panic!("Dialogs are checked although the scratchpad is focused.")
+    }));
   }
 
   #[test]
   fn focused_dialog_holds_focus_for_its_scratchpad() {
     let entry = shown();
-    assert!(holds_focus(&entry, Uuid::new_v4(), |_| true));
+    assert!(holds_focus(&entry, Some(Uuid::new_v4()), |_| true));
   }
 
   #[test]
   fn other_focused_window_does_not() {
     let entry = shown();
-    assert!(!holds_focus(&entry, Uuid::new_v4(), |_| false));
+    assert!(!holds_focus(&entry, Some(Uuid::new_v4()), |_| false));
+  }
+
+  #[test]
+  fn nothing_focused_does_not() {
+    let entry = shown();
+    assert!(!holds_focus(&entry, None, |_| false));
   }
 
   #[test]
@@ -265,6 +317,6 @@ mod tests {
     let mut entry = shown();
     entry.stashed = Some(NonTilingWindow::mock().call());
 
-    assert!(!holds_focus(&entry, entry.window_id, |_| true));
+    assert!(!holds_focus(&entry, Some(entry.window_id), |_| true));
   }
 }

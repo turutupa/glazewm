@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use uuid::Uuid;
 
 /// A tiling window zoomed to fill its monitor, over the other windows of
@@ -15,5 +17,5 @@ pub struct Zoom {
 
   /// Tiling windows of the workspace when the zoom started. A tiling
   /// window joining the workspace afterwards ends the zoom.
-  pub tiling_window_ids: Vec<Uuid>,
+  pub tiling_window_ids: HashSet<Uuid>,
 }
