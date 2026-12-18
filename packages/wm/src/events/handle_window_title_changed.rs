@@ -1,4 +1,4 @@
-use tracing::info;
+use tracing::debug;
 use wm_common::{try_warn, WindowRuleEvent};
 use wm_platform::NativeWindow;
 
@@ -12,6 +12,11 @@ use crate::{
   wm_state::WmState,
 };
 
+/// Handles a change of a window's title.
+///
+/// Updates the cached title, then claims the window for a launched
+/// scratchpad or runs `title_change` window rules. Does nothing when the
+/// title is the same as the cached one, since apps often re-send it.
 pub fn handle_window_title_changed(
   native_window: &NativeWindow,
   state: &mut WmState,
@@ -20,9 +25,13 @@ pub fn handle_window_title_changed(
   let found_window = state.window_from_native(native_window);
 
   if let Some(window) = found_window {
-    info!("Window title changed: {window}");
-
     let title = try_warn!(window.native().title());
+
+    if window.native_properties_ref().title == title {
+      return Ok(());
+    }
+
+    debug!("Window title changed: {window}");
 
     window.update_native_properties(|properties| {
       properties.title = title;

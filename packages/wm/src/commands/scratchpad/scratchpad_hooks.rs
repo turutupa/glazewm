@@ -191,6 +191,11 @@ pub fn claim_launched_scratchpad(
   state: &mut WmState,
   config: &UserConfig,
 ) -> bool {
+  // Nothing to claim; this runs on every title change, so skip the rest.
+  if !state.scratchpads.has_launches() {
+    return false;
+  }
+
   // A released window can still match (e.g. when its title changes), but
   // it's no longer the user's scratchpad.
   if state.scratchpads.by_window_id(window.id()).is_some()

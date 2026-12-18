@@ -150,6 +150,12 @@ pub trait WindowGetters: CommonGetters {
 
   fn done_window_rules(&self) -> Vec<WindowRuleConfig>;
 
+  /// Borrows the window rules that have already run on the window,
+  /// without cloning them.
+  ///
+  /// The borrow must be dropped before the window is mutated.
+  fn done_window_rules_ref(&self) -> Ref<'_, [WindowRuleConfig]>;
+
   fn set_done_window_rules(
     &self,
     done_window_rules: Vec<WindowRuleConfig>,
@@ -161,6 +167,11 @@ pub trait WindowGetters: CommonGetters {
 
   /// Gets the cached native window properties.
   fn native_properties(&self) -> NativeWindowProperties;
+
+  /// Borrows the cached native window properties, without cloning them.
+  ///
+  /// The borrow must be dropped before the window is mutated.
+  fn native_properties_ref(&self) -> Ref<'_, NativeWindowProperties>;
 
   /// Updates the cached native window properties using a closure.
   fn update_native_properties<F>(&self, updater: F)
@@ -251,6 +262,12 @@ macro_rules! impl_window_getters {
         self.0.borrow().done_window_rules.clone()
       }
 
+      fn done_window_rules_ref(&self) -> Ref<'_, [WindowRuleConfig]> {
+        Ref::map(self.0.borrow(), |inner| {
+          inner.done_window_rules.as_slice()
+        })
+      }
+
       fn set_done_window_rules(
         &self,
         done_window_rules: Vec<WindowRuleConfig>,
@@ -268,6 +285,10 @@ macro_rules! impl_window_getters {
 
       fn native_properties(&self) -> NativeWindowProperties {
         self.0.borrow().native_properties.clone()
+      }
+
+      fn native_properties_ref(&self) -> Ref<'_, NativeWindowProperties> {
+        Ref::map(self.0.borrow(), |inner| &inner.native_properties)
       }
 
       fn update_native_properties<F>(&self, updater: F)

@@ -8,7 +8,7 @@ use wm_common::{
 };
 
 use crate::{
-  models::{Monitor, WindowContainer, Workspace},
+  models::{Monitor, NativeWindowProperties, WindowContainer, Workspace},
   traits::{CommonGetters, WindowGetters},
 };
 
@@ -287,20 +287,23 @@ impl UserConfig {
     window: &WindowContainer,
     event: &WindowRuleEvent,
   ) -> Vec<WindowRuleConfig> {
-    let pending_window_rules = self
-      .window_rules_by_event
-      .get(event)
-      .unwrap_or(&Vec::new())
+    let Some(window_rules) = self.window_rules_by_event.get(event) else {
+      return Vec::new();
+    };
+
+    // Borrow (rather than clone) the window's state once for all rules.
+    let done_window_rules = window.done_window_rules_ref();
+    let properties = window.native_properties_ref();
+
+    window_rules
       .iter()
       .filter(|rule| {
         // Skip if window has already ran the rule.
-        !window.done_window_rules().contains(rule)
-          && Self::window_matches(window, &rule.match_window)
+        !done_window_rules.contains(rule)
+          && Self::properties_match(&properties, &rule.match_window)
       })
       .cloned()
-      .collect::<Vec<_>>();
-
-    pending_window_rules
+      .collect()
   }
 
   /// Whether the window matches any of the given match configs (as used
@@ -311,10 +314,21 @@ impl UserConfig {
     window: &WindowContainer,
     match_configs: &[WindowMatchConfig],
   ) -> bool {
-    let window_title = window.native_properties().title;
+    Self::properties_match(&window.native_properties_ref(), match_configs)
+  }
+
+  /// Whether a window with the given native properties matches any of
+  /// the given match configs.
+  ///
+  /// Returns `false` if `match_configs` is empty.
+  fn properties_match(
+    properties: &NativeWindowProperties,
+    match_configs: &[WindowMatchConfig],
+  ) -> bool {
+    let window_title = &properties.title;
     #[cfg(target_os = "windows")]
-    let window_class = window.native_properties().class_name;
-    let window_process = window.native_properties().process_name;
+    let window_class = &properties.class_name;
+    let window_process = &properties.process_name;
 
     match_configs.iter().any(|match_config| {
       let is_process_match = match_config
@@ -327,17 +341,18 @@ impl UserConfig {
           if window_process == "Zebar" {
             match_type.is_match("Zebar") || match_type.is_match("zebar")
           } else {
-            match_type.is_match(&window_process)
+            match_type.is_match(window_process)
           }
         });
 
-      let is_class_match = {
+      // Class and title are only checked when the previous fields match.
+      let is_class_match = || {
         #[cfg(target_os = "windows")]
         {
           match_config
             .window_class
             .as_ref()
-            .is_none_or(|match_type| match_type.is_match(&window_class))
+            .is_none_or(|match_type| match_type.is_match(window_class))
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -345,12 +360,14 @@ impl UserConfig {
         }
       };
 
-      let is_title_match = match_config
-        .window_title
-        .as_ref()
-        .is_none_or(|match_type| match_type.is_match(&window_title));
+      let is_title_match = || {
+        match_config
+          .window_title
+          .as_ref()
+          .is_none_or(|match_type| match_type.is_match(window_title))
+      };
 
-      is_process_match && is_class_match && is_title_match
+      is_process_match && is_class_match() && is_title_match()
     })
   }
 

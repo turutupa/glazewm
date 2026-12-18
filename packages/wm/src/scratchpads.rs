@@ -1083,6 +1083,14 @@ impl Scratchpads {
     });
   }
 
+  /// Whether any scratchpad launch is recorded, expired or not.
+  ///
+  /// Cheap check to skip `pending_launches` when nothing was launched.
+  #[must_use]
+  pub fn has_launches(&self) -> bool {
+    !self.pending_launches.is_empty()
+  }
+
   /// Gets the names of scratchpads launched within the last
   /// `LAUNCH_TIMEOUT`, oldest first.
   pub fn pending_launches(&self, now: Instant) -> Vec<String> {
@@ -1736,6 +1744,19 @@ mod tests {
       scratchpads.pending_launches(now),
       vec!["notes".to_string()]
     );
+  }
+
+  #[test]
+  fn has_launches_until_all_expire() {
+    let mut scratchpads = Scratchpads::default();
+    assert!(!scratchpads.has_launches());
+
+    let start = Instant::now();
+    scratchpads.start_launch("term", start);
+    assert!(scratchpads.has_launches());
+
+    scratchpads.expire_launches(start + LAUNCH_TIMEOUT);
+    assert!(!scratchpads.has_launches());
   }
 
   #[test]
