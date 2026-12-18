@@ -140,7 +140,7 @@ fn start_feed(
   proxy: &EventLoopProxy<UserEvent>,
 ) -> Feed {
   if args.demo {
-    panel.set_status("Demo data".to_string());
+    panel.set_status("Demo data".to_string(), false);
     panel.set_notifications(crate::demo::notifications(now_ms()));
     share_images(images, panel);
     return Feed::Demo;
@@ -173,11 +173,15 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
 
   let mut web_context = WebContext::new(Some(webview_data_dir()?));
   let images: Images = Arc::default();
+  let app_icons: AppIcons = Arc::default();
   let webview = build_webview(
     &window,
     &mut web_context,
     proxy.clone(),
-    images.clone(),
+    Served {
+      images: images.clone(),
+      app_icons: app_icons.clone(),
+    },
   )?;
   tracing::info!("WebView created.");
 
@@ -199,27 +203,7 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
 
     // Keep these alive for the life of the loop.
     let _ = (&web_context, &colors);
-
-    match &event {
-      Event::UserEvent(UserEvent::Listener(ListenerEvent::Snapshot(
-        list,
-      ))) => {
-        tracing::info!("Event: snapshot of {} notifications.", list.len());
-      }
-      Event::UserEvent(UserEvent::Page(message)) => {
-        tracing::info!("Event: page {message:?}.");
-      }
-      // Conversation names stay out of the log.
-      Event::UserEvent(UserEvent::SlackRead(_)) => {
-        tracing::info!("Event: conversation read in Slack.");
-      }
-      Event::UserEvent(other) => tracing::info!("Event: {other:?}."),
-      Event::WindowEvent {
-        event: WindowEvent::Focused(now),
-        ..
-      } => tracing::info!("Event: focused {now}."),
-      _ => {}
-    }
+    log_event(&event);
 
     match event {
       Event::WindowEvent { event, .. } => match event {
@@ -241,8 +225,15 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
           share_images(&images, &panel);
           render(&webview, &panel);
         }
-        UserEvent::Listener(ListenerEvent::Status(status)) => {
-          panel.set_status(status);
+        UserEvent::Listener(ListenerEvent::Status { text, problem }) => {
+          panel.set_status(text, problem);
+          render(&webview, &panel);
+        }
+        UserEvent::Listener(ListenerEvent::AppIcon { aumid, bytes }) => {
+          let id = panel.add_app_icon(&aumid);
+          if let Ok(mut icons) = app_icons.lock() {
+            icons.insert(id, bytes);
+          }
           render(&webview, &panel);
         }
         UserEvent::Colors(colors) => {
@@ -264,6 +255,33 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
       _ => {}
     }
   })
+}
+
+/// Logs an event, without notification text, conversation names or
+/// image bytes.
+fn log_event(event: &Event<UserEvent>) {
+  match event {
+    Event::UserEvent(UserEvent::Listener(ListenerEvent::Snapshot(
+      list,
+    ))) => {
+      tracing::info!("Event: snapshot of {} notifications.", list.len());
+    }
+    Event::UserEvent(UserEvent::Page(message)) => {
+      tracing::info!("Event: page {message:?}.");
+    }
+    Event::UserEvent(UserEvent::SlackRead(_)) => {
+      tracing::info!("Event: conversation read in Slack.");
+    }
+    Event::UserEvent(UserEvent::Listener(ListenerEvent::AppIcon {
+      ..
+    })) => tracing::info!("Event: app icon."),
+    Event::UserEvent(other) => tracing::info!("Event: {other:?}."),
+    Event::WindowEvent {
+      event: WindowEvent::Focused(now),
+      ..
+    } => tracing::info!("Event: focused {now}."),
+    _ => {}
+  }
 }
 
 /// Carries out an action requested by the panel state.
@@ -347,13 +365,17 @@ fn build_webview(
   window: &tao::window::Window,
   web_context: &mut WebContext,
   proxy: EventLoopProxy<UserEvent>,
-  images: Images,
+  served: Served,
 ) -> anyhow::Result<WebView> {
   WebViewBuilder::new_with_web_context(web_context)
     .with_custom_protocol(PROTOCOL.to_string(), move |_, request| {
-      match request.uri().path().strip_prefix("/img/") {
-        Some(id) => serve_image(id, &images),
-        None => serve(&request),
+      let path = request.uri().path();
+      if let Some(id) = path.strip_prefix("/img/") {
+        serve_image(id, &served.images)
+      } else if let Some(id) = path.strip_prefix("/appicon/") {
+        serve_app_icon(id, &served.app_icons)
+      } else {
+        serve(&request)
       }
     })
     .with_url(format!("{ORIGIN}/index.html"))
@@ -405,6 +427,50 @@ fn window_icon() -> Option<tao::window::Icon> {
 /// Local picture files of the current notifications by ID, shared with
 /// the page's request handler.
 type Images = Arc<Mutex<HashMap<u32, PathBuf>>>;
+
+/// Apps' icons by ID, as read from Windows.
+type AppIcons = Arc<Mutex<HashMap<usize, Vec<u8>>>>;
+
+/// What the page's request handler serves besides the embedded assets.
+struct Served {
+  /// Notifications' local pictures.
+  images: Images,
+  /// Apps' icons.
+  app_icons: AppIcons,
+}
+
+/// Serves an app's icon (`/appicon/<id>`).
+fn serve_app_icon(
+  id: &str,
+  icons: &AppIcons,
+) -> Response<Cow<'static, [u8]>> {
+  let bytes = id
+    .parse::<usize>()
+    .ok()
+    .and_then(|id| icons.lock().ok()?.get(&id).cloned());
+
+  let response = match bytes {
+    Some(bytes) => match images::sniff(&bytes) {
+      Some(content_type) => Response::builder()
+        .header(CONTENT_TYPE, content_type)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cache-Control", "max-age=3600")
+        .body(Cow::Owned(bytes)),
+      None => not_found_response(),
+    },
+    None => not_found_response(),
+  };
+
+  response.unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
+}
+
+/// An empty 404 response.
+fn not_found_response(
+) -> Result<Response<Cow<'static, [u8]>>, wry::http::Error> {
+  Response::builder()
+    .status(StatusCode::NOT_FOUND)
+    .body(Cow::Borrowed(&[][..]))
+}
 
 /// Shares the current notifications' picture files with the page.
 fn share_images(images: &Images, panel: &Panel) {

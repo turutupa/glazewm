@@ -37,6 +37,8 @@ pub struct Settings {
   /// App sections in the order the user dragged them into, top first.
   /// Sections not listed follow, newest first.
   pub order: Vec<String>,
+  /// App sections folded down to their header.
+  pub collapsed: Vec<String>,
   /// Whether every conversation is shown expanded instead of as a
   /// one-line preview (narrow and short layouts).
   pub expand_all: bool,
@@ -59,6 +61,7 @@ impl Default for Settings {
       view: ViewMode::Grouped,
       pinned: Vec::new(),
       order: Vec::new(),
+      collapsed: Vec::new(),
       expand_all: false,
       clear_on_open: true,
       slack_photos: false,
@@ -76,16 +79,25 @@ const MAX_NAME_LEN: usize = 64;
 /// file.
 const MAX_ORDER: usize = 200;
 
+/// Adds `section` to `list`, or removes it if present.
+fn toggle(list: &mut Vec<String>, section: &str) {
+  if let Some(index) = list.iter().position(|key| key == section) {
+    list.remove(index);
+  } else if !section.is_empty() {
+    list.push(section.to_string());
+    list.truncate(MAX_ORDER);
+  }
+}
+
 impl Settings {
   /// Pins `section` to the top, or unpins it.
   pub fn toggle_pin(&mut self, section: &str) {
-    if let Some(index) = self.pinned.iter().position(|key| key == section)
-    {
-      self.pinned.remove(index);
-    } else {
-      self.pinned.push(section.to_string());
-      self.pinned.truncate(MAX_ORDER);
-    }
+    toggle(&mut self.pinned, section);
+  }
+
+  /// Folds `section` down to its header, or unfolds it.
+  pub fn toggle_collapsed(&mut self, section: &str) {
+    toggle(&mut self.collapsed, section);
   }
 
   /// Sets the order from a drag: the given sections first, in that
@@ -197,6 +209,7 @@ mod tests {
       view: ViewMode::Timeline,
       pinned: vec!["outlook".to_string()],
       order: vec!["slack".to_string()],
+      collapsed: vec!["app:Contoso.App".to_string()],
       expand_all: true,
       clear_on_open: false,
       slack_photos: true,
@@ -216,6 +229,17 @@ mod tests {
     settings.toggle_pin("slack");
     assert_eq!(settings.pinned, ["outlook"]);
     assert!(settings.order.is_empty(), "pins leave the drag order alone");
+  }
+
+  #[test]
+  fn folds_and_unfolds_sections() {
+    let mut settings = Settings::default();
+    settings.toggle_collapsed("outlook");
+    settings.toggle_collapsed("");
+    assert_eq!(settings.collapsed, ["outlook"]);
+    settings.toggle_collapsed("outlook");
+    assert_eq!(settings.collapsed, Vec::<String>::new());
+    assert_eq!(settings.pinned, Vec::<String>::new());
   }
 
   #[test]

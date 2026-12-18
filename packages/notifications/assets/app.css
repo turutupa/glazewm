@@ -51,7 +51,7 @@ kbd{font:inherit;background:var(--surf);border-radius:5px;padding:0 5px}
 .menu button:hover{background:color-mix(in srgb,var(--tx) 10%,transparent)}
 .menu button.on{color:var(--ac)}
 .status{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-body[data-bar="compact"] .bar .lbl,body[data-bar="compact"] .status{display:none}
+body[data-bar="compact"] .bar .lbl,body[data-bar="compact"] .status.dot{display:none}
 .status{font-size:12px;color:var(--mu);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .hints{padding:6px 16px 10px;font-size:12px;color:var(--mu);opacity:.6;flex:none;white-space:nowrap;overflow:hidden}
 main{flex:1;min-height:0;display:flex}
@@ -232,6 +232,45 @@ img.av{object-fit:cover;background:var(--surf2)}
 .stage .cards .it:hover{background:color-mix(in srgb,var(--tx) 6%,var(--surf))}
 .stage .cards .mb{color:var(--mu);font-size:14px;margin-top:4px}
 .stage .hd .av,.stage .hd .avs{flex:none}
+
+/* Apps' own icons in place of the letter tiles. */
+img.tile{object-fit:contain;background:transparent}
+
+/* Rows: title and time on the first line, preview and badge on the
+   second, so names get the full width. */
+.row .tx2{display:flex;flex-direction:column;gap:1px}
+.l1,.l2{display:flex;align-items:center;gap:8px;min-width:0}
+.l1 .nm{flex:1;min-width:0}
+.l1 .tm,.acc .ah .tm{font-size:12px}
+.l2 .pv{flex:1;min-width:0}
+.l2 .bd{min-width:0}
+.pvwho{color:var(--tx);opacity:.85}
+.chip.teams{background:color-mix(in srgb,#7b83eb 22%,transparent);color:color-mix(in srgb,#7b83eb 70%,var(--tx))}
+
+/* Mail conversations: the latest sender, the others small at the
+   corner. */
+.pile{position:relative;width:34px;height:34px;flex:none}
+.pile .minis{position:absolute;right:-9px;bottom:-6px;display:flex}
+.av.mini{width:17px;height:17px;font-size:7px;margin-left:-6px;box-shadow:0 0 0 2px var(--card,var(--surf))}
+.pile .minis .av.mini:first-child{margin-left:0}
+.stage .pile .av.mini{box-shadow:0 0 0 2px var(--win)}
+.sender{font-weight:600;color:var(--tx);flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stage .cards .mh .av.xs{width:24px;height:24px}
+
+/* Folding app sections: the header's chevron turns, and a folded one
+   shows its count. */
+.sec.app .chev{width:14px;height:14px;flex:none;fill:none;stroke:var(--mu);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;transition:transform .15s;margin-left:2px}
+.sec.app.folded .chev{transform:rotate(-90deg)}
+.sec.app{cursor:pointer}
+.sec.app .sn{flex:0 1 auto}
+.sec.app .pin{margin-left:auto}
+.sec.app:hover .sn{text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--tx) 30%,transparent);text-underline-offset:3px}
+.cnt{font-size:12px;font-weight:500;color:var(--mu);background:var(--surf2);border-radius:10px;padding:0 8px}
+.cnt.new{background:var(--acbg);color:var(--ac)}
+
+/* Status: a quiet dot unless something is wrong. */
+.status.dot{width:8px;height:8px;border-radius:50%;background:var(--mu);opacity:.45;flex:none;margin-left:auto}
+.status.warn{color:var(--me);margin-left:auto}
 
 #toast{position:fixed;left:50%;bottom:44px;transform:translate(-50%,8px);background:var(--surf2);color:var(--tx);padding:6px 14px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .15s,transform .15s}
 #toast.show{opacity:1;transform:translate(-50%,0)}

@@ -94,18 +94,41 @@
   /** Marker shown on rows whose messages mention the user. */
   function meMark(g) { return groupMentionsMe(g) ? '<span class="atme" title="Mentions you">@</span>' : ""; }
 
-  function tile(app, big) {
+  /** An app's tile: its own icon when Windows has one, else its first
+   *  letter. An icon that fails to load becomes the letter. */
+  function tile(app, big, icon) {
+    if (icon) {
+      return '<img class="tile img' + (big ? " big" : "") + '" src="' + esc(icon) + '" alt="" data-tile="' + esc(app) + '">';
+    }
     return '<span class="tile c' + (hash(app) % 5 + 1) + (big ? " big" : "") + '">' +
       esc(app.charAt(0).toUpperCase()) + "</span>";
   }
 
+  /** Newest picture of `name` in a mail conversation. */
+  function personImage(g, name) {
+    for (var i = g.items.length - 1; i >= 0; i--) {
+      if (g.items[i].sender === name && g.items[i].image) { return g.items[i].image; }
+    }
+    return null;
+  }
+
+  /** A mail conversation's icon: the latest sender, with the others who
+   *  wrote in it tucked in small at the corner. */
+  function mailIcon(g) {
+    var main = avatar(g.people[0], personImage(g, g.people[0]));
+    if (g.people.length < 2) { return main; }
+    return '<div class="pile">' + main + '<div class="minis">' +
+      g.people.slice(1, 3).map(function (p) { return avatar(p, personImage(g, p), "mini"); }).join("") + "</div></div>";
+  }
+
   function groupIcon(g) {
+    if (g.source === "outlook" && g.sub === "Mail" && g.people.length) { return mailIcon(g); }
     if (g.kind === "channel") { return '<div class="av ch">#</div>'; }
     if (g.people.length > 1) { return '<div class="avs">' + avatar(g.people[0]) + avatar(g.people[1]) + "</div>"; }
     if (g.people.length === 1) { return avatar(g.people[0], groupImage(g)); }
     // In grouped view the card header already shows the app's tile.
     if (state.view === "grouped" && !g.low) { return ""; }
-    return tile(g.app, true);
+    return tile(g.app, true, g.icon);
   }
 
   function badge(n) {
@@ -117,7 +140,7 @@
     var d = new Date(ms), now = new Date();
     var day = function (x) { return new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime(); };
     var days = Math.round((day(now) - day(d)) / 86400000);
-    if (days <= 0) { return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); }
+    if (days <= 0) { return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); }
     if (days === 1) { return "Yesterday"; }
     if (days < 7) { return d.toLocaleDateString([], { weekday: "short" }); }
     return d.toLocaleDateString([], { month: "short", day: "numeric" });
@@ -151,8 +174,20 @@
     if (state.view === "timeline") {
       return timelineItems(groups).map(function (e) { return { key: "i" + e.it.id, g: e.g, it: e.it }; });
     }
-    return groups.filter(function (g) { return !g.low || lowOpen || query; })
+    return groups.filter(function (g) { return g.low ? lowOpen || query : !isCollapsed(g.section) || query; })
       .map(function (g) { return { key: "g" + g.key, g: g, it: null }; });
+  }
+
+  /** Whether an app section is folded down to its header. */
+  function isCollapsed(section) { return (state.collapsed || []).indexOf(section) !== -1; }
+
+  /** Folds an app section down to its header, or unfolds it (saved). */
+  function toggleCollapse(section) {
+    var list = (state.collapsed || []).slice(), at = list.indexOf(section);
+    if (at === -1) { list.push(section); } else { list.splice(at, 1); }
+    state.collapsed = list;
+    draw();
+    post({ type: "toggleCollapse", section: section });
   }
 
   function selected(entries) {
@@ -205,12 +240,35 @@
     if (e && !e.g.low) { post({ type: "togglePin", section: e.g.section }); }
   }
 
-  /** Wraps each app section in a card: a header (draggable, with a
-   *  pin), Outlook's Mail / Reminders sub-headings, then its groups. Low
-   *  priority apps share one collapsed card at the bottom. */
+  /** Number of notifications and of new ones per app section. */
+  function sectionCounts(groups) {
+    var out = {};
+    groups.forEach(function (g) {
+      var c = out[g.section] || (out[g.section] = { items: 0, badge: 0 });
+      c.items += g.items.length;
+      c.badge += g.badge;
+    });
+    return out;
+  }
+
+  /** Header of an app section: chevron, icon and name (click folds it,
+   *  drag moves it), then its count when folded, pin and "Clear all". */
+  function sectionHeader(g, counts) {
+    var folded = isCollapsed(g.section) && !query, c = counts[g.section];
+    var count = folded ? '<span class="cnt' + (c.badge ? " new" : "") + '">' + (c.badge || c.items) + "</span>" : "";
+    return '<div class="sec app' + (folded ? " folded" : "") + '" draggable="true" data-section="' + esc(g.section) + '" title="' + (folded ? "Show" : "Fold") + ' this app">' +
+      '<svg class="chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg>' + tile(g.section_name, false, g.icon) +
+      '<span class="sn">' + esc(g.section_name) + "</span>" + count +
+      '<button class="pin' + (g.pinned ? " on" : "") + '" data-pin="' + esc(g.section) + '" title="' + (g.pinned ? "Unpin" : "Pin to top") + ' (p)">&#128204;</button><button class="clr" data-clear="' + esc(g.section) + '" title="Dismiss all from this app">Clear all</button></div>';
+  }
+
+  /** Wraps each app section in a card: a header (folds on click, drags,
+   *  pins), Outlook's Mail / Reminders sub-headings, then its groups.
+   *  Low priority apps share one collapsed card at the bottom. */
   function withSections(groups, each) {
     var h = "", lastSec = null, lastSub = null, open = false;
     var lows = groups.filter(function (g) { return g.low; }).length;
+    var counts = sectionCounts(groups);
     groups.forEach(function (g) {
       var sec = g.low ? "\u0000low" : g.section;
       if (sec !== lastSec) {
@@ -218,14 +276,13 @@
         if (g.low) {
           h += '<section class="appcard low-card"><div class="sec toggle" data-low="1">Low priority &middot; ' + lows + " " + (lowOpen || query ? "&#9662;" : "&#9656;") + "</div>";
         } else {
-          h += '<section class="appcard"><div class="sec app" draggable="true" data-section="' + esc(g.section) + '">' + tile(g.section_name) +
-            '<span class="sn">' + esc(g.section_name) + "</span>" +
-            '<button class="pin' + (g.pinned ? " on" : "") + '" data-pin="' + esc(g.section) + '" title="' + (g.pinned ? "Unpin" : "Pin to top") + ' (p)">&#128204;</button><button class="clr" data-clear="' + esc(g.section) + '" title="Dismiss all from this app">Clear all</button></div>';
+          h += '<section class="appcard">' + sectionHeader(g, counts);
         }
         open = true;
         lastSec = sec;
         lastSub = null;
       }
+      if (!g.low && isCollapsed(g.section) && !query) { return; }
       if (!g.low && g.sub && g.sub !== lastSub) {
         h += '<div class="sub">' + esc(g.sub) + "</div>";
         lastSub = g.sub;
@@ -245,19 +302,41 @@
     return g.title;
   }
 
+  var TEAMS_MEETING = /microsoft teams meeting/ig;
+
+  /** One-line preview of an item under a row titled `shownTitle`, as
+   *  HTML: a mail's sender and new text; a reminder's time and place,
+   *  with a Teams chip for Teams meetings; else what the title leaves
+   *  out. */
+  function previewHtml(g, it, shownTitle) {
+    if (it.sender) { return '<span class="pvwho">' + esc(it.sender) + ":</span> " + rich(it.body || it.title); }
+    if (g.sub === "Reminders") {
+      var teams = TEAMS_MEETING.test(it.body);
+      TEAMS_MEETING.lastIndex = 0;
+      var text = it.body.replace(TEAMS_MEETING, "").split("\n").map(function (s) { return s.trim(); }).filter(Boolean).join(" · ");
+      return (teams ? '<span class="chip teams">Teams</span> ' : "") + rich(text);
+    }
+    return rich(it.title === shownTitle ? it.body : it.title);
+  }
+
+  /** A list row: icon, then the title with its time on the first line
+   *  and the preview with `extra` (badge or dot) on the second. */
+  function rowHtml(cls, key, icon, title, time, preview, extra) {
+    return '<div class="row' + cls + '" data-key="' + esc(key) + '">' + icon +
+      '<div class="tx2"><div class="l1"><span class="nm">' + title + '</span><span class="tm">' + esc(time) + "</span></div>" +
+      '<div class="l2"><span class="pv">' + preview + "</span>" + extra + "</div></div></div>";
+  }
+
   function sidebarRow(g, isSel) {
-    var last = newestItem(g), title = rowTitle(g);
-    return '<div class="row' + (isSel ? " sel" : "") + (g.low ? " low" : "") + '" data-key="g' + esc(g.key) + '">' +
-      groupIcon(g) + '<div class="tx2"><span class="nm">' + esc(title) + meMark(g) + '</span><div class="pv">' + rich(last.title === title ? last.body : last.title) + "</div></div>" +
-      '<div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>";
+    var title = rowTitle(g);
+    return rowHtml((isSel ? " sel" : "") + (g.low ? " low" : ""), "g" + g.key, groupIcon(g),
+      esc(title) + meMark(g), when(g.newest_ms), previewHtml(g, newestItem(g), title), g.badge ? badge(g.badge) : "");
   }
 
   function timelineRow(e, isSel) {
     var title = e.g.source === "slack" && e.g.kind !== "dm" ? e.g.title : (e.g.source === "app" ? e.g.app : e.g.title);
-    var pv = e.it.title === title ? e.it.body : e.it.title;
-    return '<div class="row' + (isSel ? " sel" : "") + (e.g.low ? " low" : "") + '" data-key="i' + e.it.id + '">' +
-      tile(e.g.app, true) + '<div class="tx2"><span class="nm">' + esc(title) + '</span><div class="pv">' + rich(pv) + "</div></div>" +
-      '<div class="tm">' + esc(when(e.it.time_ms)) + "</div>" + (e.it.new ? '<div class="dot"></div>' : "") + "</div>";
+    return rowHtml((isSel ? " sel" : "") + (e.g.low ? " low" : ""), "i" + e.it.id, tile(e.g.app, true, e.g.icon),
+      esc(title), when(e.it.time_ms), previewHtml(e.g, e.it, title), e.it.new ? '<div class="dot"></div>' : "");
   }
 
   var ICONS = {
@@ -307,8 +386,10 @@
           '<div class="mb">' + p.format(m.text, ctx) + "</div></div>";
       }
       prev = null;
+      // Cards: the sender (mail) or the subject, then the time.
       var subject = m.subject && m.subject !== o.shownTitle ? '<b class="subj">' + rich(m.subject) + "</b>" : "";
-      var top = subject || time ? '<div class="mh solo">' + subject + time + "</div>" : "";
+      var sender = m.who ? avatar(m.who, it.image, "xs") + '<b class="sender">' + esc(m.who) + "</b>" : "";
+      var top = sender || subject || time ? '<div class="mh solo">' + sender + subject + time + "</div>" : "";
       return '<div class="' + cls + " cardish" + '" data-iopen="' + it.id + '">' + acts + top +
         (m.text ? '<div class="mb">' + p.format(m.text, ctx) + "</div>" : "") + "</div>";
     }).join("");
@@ -345,6 +426,7 @@
    *  its title and body (minus what the row already shows). */
   function itemText(g, it, shownTitle) {
     if (g.source === "slack") { return it.body || it.title; }
+    if (it.sender) { return it.sender + ": " + (it.body || it.title); }
     return [it.title === shownTitle ? "" : it.title, it.body].filter(Boolean).join("\n");
   }
 
@@ -374,7 +456,7 @@
         // all": every item.
         var content = open || state.expandAll
           ? itemList(g, title)
-          : '<div class="it pv2">' + rich(itemText(g, newestItem(g), title)) + "</div>";
+          : '<div class="it pv2">' + previewHtml(g, newestItem(g), title) + "</div>";
         return '<div class="acc' + (open ? " sel" : "") + (g.low ? " low" : "") + '" data-key="g' + esc(g.key) + '"><div class="ah">' + groupIcon(g) +
           '<div class="nm">' + esc(title) + meMark(g) + '</div><div class="tm">' + esc(when(g.newest_ms)) + "</div>" + badge(g.badge) + "</div>" +
           content + (open ? actions() : "") + "</div>";
@@ -395,7 +477,7 @@
       // all" shows them all.
       var its = e.it ? [e.it] : (i === idx || state.expandAll ? newest : newest.slice(0, 1));
       var more = e.it ? 0 : newest.length - its.length;
-      return '<div class="col' + (i === idx ? " sel" : "") + (g.low ? " low" : "") + '" data-key="' + esc(e.key) + '"><div class="ch">' + tile(g.app) +
+      return '<div class="col' + (i === idx ? " sel" : "") + (g.low ? " low" : "") + '" data-key="' + esc(e.key) + '"><div class="ch">' + tile(g.app, false, g.icon) +
         '<span class="nm">' + esc(e.it ? g.title : g.section_name + " · " + rowTitle(g)) + "</span>" + (e.it ? "" : badge(g.badge)) + '</div><div class="cis">' +
         its.map(function (it) {
           return '<div class="ci"><span class="tm">' + esc(when(it.time_ms)) + "</span>" + rich(itemText(g, it, g.title)) + "</div>";
@@ -443,8 +525,12 @@
     $("opt-slackread").checked = !!state.clearReadInSlack;
     var names = $("opt-names");
     if (document.activeElement !== names) { names.value = (state.myNames || []).join(", "); }
-    $("status").textContent = state.status;
-    $("status").title = state.status;
+    // Routine status is a quiet dot with a tooltip; a problem is spelled
+    // out.
+    var status = $("status");
+    status.className = state.statusProblem ? "status warn" : "status dot";
+    status.textContent = state.statusProblem ? state.status : "";
+    status.title = state.status;
     // The bar drops its labels when the window is narrow.
     document.body.setAttribute("data-bar", window.innerWidth < 760 ? "compact" : "full");
   }
@@ -707,6 +793,10 @@
   // A picture that fails to load (offline, removed) becomes initials.
   document.addEventListener("error", function (ev) {
     var img = ev.target;
+    if (img && img.tagName === "IMG" && img.hasAttribute("data-tile")) {
+      img.outerHTML = tile(img.getAttribute("data-tile"), img.classList.contains("big"));
+      return;
+    }
     if (!img || img.tagName !== "IMG" || !img.hasAttribute("data-fallback")) { return; }
     var div = document.createElement("div");
     div.className = img.className.replace("photo", img.getAttribute("data-c"));
@@ -785,6 +875,8 @@
     var act = t.closest("[data-act]");
     if (act) { if (act.getAttribute("data-act") === "open") { openCurrent(); } else { dismissCurrent(); } return; }
     if (t.closest("[data-low]")) { lowOpen = !lowOpen; draw(); return; }
+    var head = t.closest(".sec.app[data-section]");
+    if (head) { toggleCollapse(head.getAttribute("data-section")); return; }
     var keyed = t.closest("[data-key]");
     if (keyed && keyed.getAttribute("data-key") !== selKey) { selectAnimated(keyed.getAttribute("data-key")); }
   });

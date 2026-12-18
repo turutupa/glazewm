@@ -72,8 +72,12 @@ pub struct Panel {
   themes: Vec<ThemeInfo>,
   system: SystemColors,
   status: String,
+  status_problem: bool,
   groups: Vec<GroupView>,
   default_names: Vec<String>,
+  /// AUMIDs of the apps whose icon was read, in the order read; the
+  /// index is the icon's ID.
+  app_icons: Vec<String>,
 }
 
 impl Panel {
@@ -107,9 +111,24 @@ impl Panel {
       themes,
       system: SystemColors::default(),
       status: String::new(),
+      status_problem: false,
       groups: Vec::new(),
       default_names: Vec::new(),
+      app_icons: Vec::new(),
     }
+  }
+
+  /// Records that an app's icon was read.
+  ///
+  /// Returns its ID, under which the page loads it (`/appicon/<id>`).
+  pub fn add_app_icon(&mut self, aumid: &str) -> usize {
+    let known = self.app_icons.iter().position(|known| known == aumid);
+    let id = known.unwrap_or_else(|| {
+      self.app_icons.push(aumid.to_string());
+      self.app_icons.len() - 1
+    });
+    self.regroup();
+    id
   }
 
   /// Replaces the notification list.
@@ -134,9 +153,11 @@ impl Panel {
     self.system = system;
   }
 
-  /// Sets the status line.
-  pub fn set_status(&mut self, status: String) {
+  /// Sets the status line; `problem` marks one the user must see (the
+  /// page shows it in full instead of as a quiet dot).
+  pub fn set_status(&mut self, status: String, problem: bool) {
     self.status = status;
+    self.status_problem = problem;
   }
 
   /// Sets the names used when the user has saved none (from the
@@ -295,6 +316,11 @@ impl Panel {
         self.regroup();
         vec![Action::Render]
       }
+      PageMessage::ToggleCollapse { section } => {
+        self.settings.toggle_collapsed(&section);
+        self.save();
+        vec![Action::Render]
+      }
       PageMessage::SetOrder { order } => {
         self.settings.set_order(order);
         self.save();
@@ -337,6 +363,8 @@ impl Panel {
       user_css,
       system: &self.system,
       status: &self.status,
+      status_problem: self.status_problem,
+      collapsed: &self.settings.collapsed,
       slack_photos: self.settings.slack_photos,
       clear_read_in_slack: self.settings.clear_read_in_slack,
       my_names: self.my_names(),
@@ -380,6 +408,7 @@ impl Panel {
         pinned: &self.settings.pinned,
         order: &self.settings.order,
         remote_images: self.settings.slack_photos,
+        icons: &self.app_icons,
       },
     );
   }
@@ -549,6 +578,27 @@ mod tests {
 
     panel.handle(PageMessage::SetMyNames { names: Vec::new() });
     assert_eq!(panel.my_names(), ["Ann Example", "Ann"]);
+  }
+
+  #[test]
+  fn collapsed_sections_are_saved_and_rendered() {
+    let mut panel = panel();
+    panel.handle(PageMessage::ToggleCollapse {
+      section: "outlook".to_string(),
+    });
+    assert_eq!(panel.settings().collapsed, ["outlook"]);
+    let script = panel.render_script().expect("script");
+    assert!(script.contains("\"collapsed\":[\"outlook\"]"));
+  }
+
+  #[test]
+  fn app_icons_get_stable_ids() {
+    let mut panel = panel();
+    assert_eq!(panel.add_app_icon("Demo.Codex"), 0);
+    assert_eq!(panel.add_app_icon("Demo.Terminal"), 1);
+    assert_eq!(panel.add_app_icon("Demo.Codex"), 0);
+    let codex = panel.groups.iter().find(|g| g.aumid == "Demo.Codex");
+    assert_eq!(codex.and_then(|g| g.icon.as_deref()), Some("/appicon/0"));
   }
 
   #[test]

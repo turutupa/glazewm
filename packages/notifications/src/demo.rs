@@ -138,6 +138,30 @@ pub fn notifications(now_ms: i64) -> Vec<RawNotification> {
       now_ms,
     ),
     fake(
+      14,
+      outlook,
+      "Outlook",
+      &[
+        "Tom Reyes",
+        "RE: Offsite dates",
+        "March is great for me too.\nGet Outlook for iOS\n\
+         ________________________________\n\
+         From: Priya Novak\nSent: Monday",
+      ],
+      None,
+      1900,
+      now_ms,
+    ),
+    fake(
+      15,
+      outlook,
+      "Outlook",
+      &["Design sync", "Microsoft Teams Meeting", "In 5 minutes"],
+      Some("notificationType=EventReminder&buttonId=Click&itemId=DEMO"),
+      3,
+      now_ms,
+    ),
+    fake(
       10,
       "Demo.Codex",
       "Codex",
@@ -194,7 +218,14 @@ mod tests {
       &BadgeTracker::new(),
       Arrangement::default(),
     );
-    assert_eq!(groups.len(), 9);
+    assert_eq!(groups.len(), 11);
     assert_eq!(groups.iter().filter(|g| g.low).count(), 2);
+
+    let offsite = groups
+      .iter()
+      .find(|g| g.title == "Offsite dates")
+      .expect("conversation");
+    assert_eq!(offsite.people, ["Tom Reyes", "Priya Novak"]);
+    assert!(groups.iter().any(|g| g.sub.as_deref() == Some("Reminders")));
   }
 }

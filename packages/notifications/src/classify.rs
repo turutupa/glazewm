@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::Serialize;
 use url::Url;
 
-use crate::model::RawNotification;
+use crate::{mail::thread_key, model::RawNotification};
 
 /// AUMID of the Slack desktop app.
 pub const SLACK_AUMID: &str = "com.tinyspeck.slackdesktop";
@@ -160,22 +160,47 @@ static TIME_LINE: LazyLock<Regex> = LazyLock::new(|| {
   .expect("valid regex")
 });
 
+/// Returns the value of `key` in an app's `launch` arguments when they
+/// are a query string (`a=1&b=2`).
+#[must_use]
+pub fn launch_arg(launch: &str, key: &str) -> Option<String> {
+  url::form_urlencoded::parse(launch.trim().as_bytes())
+    .find(|(name, _)| name == key)
+    .map(|(_, value)| value.into_owned())
+}
+
+/// Whether a time line (`Wed 3:00 PM`, `In 5 minutes`, `Now`) is the
+/// time of a meeting.
+#[must_use]
+pub fn is_time_line(text: &str) -> bool {
+  let text = text.trim();
+  let lower = text.to_lowercase();
+
+  text.len() <= 64 && TIME_LINE.is_match(text)
+    || lower == "now"
+    || (lower.starts_with("in ")
+      && (lower.ends_with("minutes") || lower.ends_with("minute")))
+}
+
 /// Whether an Outlook toast is a calendar reminder rather than mail.
 ///
-/// Reminders are meeting title, location and time: a text that is only
+/// The new Outlook says so in its `launch` arguments
+/// (`notificationType=EventReminder`). Otherwise reminders are told by
+/// their texts (meeting title, location and time): a text that is only
 /// a time, a Teams meeting location, or "In N minutes" / "Now" marks
 /// one.
 #[must_use]
 pub fn is_outlook_reminder(notification: &RawNotification) -> bool {
-  notification.texts.iter().skip(1).any(|text| {
-    let text = text.trim();
-    let lower = text.to_lowercase();
+  let kind = notification
+    .launch
+    .as_deref()
+    .and_then(|launch| launch_arg(launch, "notificationType"));
+  if let Some(kind) = kind {
+    return kind.eq_ignore_ascii_case("EventReminder");
+  }
 
-    text.len() <= 64 && TIME_LINE.is_match(text)
-      || lower.contains("teams meeting")
-      || lower == "now"
-      || (lower.starts_with("in ")
-        && (lower.ends_with("minutes") || lower.ends_with("minute")))
+  notification.texts.iter().skip(1).any(|text| {
+    is_time_line(text) || text.to_lowercase().contains("teams meeting")
   })
 }
 
@@ -220,12 +245,17 @@ pub fn group_key(notification: &RawNotification) -> String {
       "outlook-reminder:{}",
       notification.text(0).unwrap_or_default().to_lowercase()
     ),
-    Source::Outlook => format!(
-      "outlook:{}",
-      outlook_sender(notification)
-        .unwrap_or_default()
-        .to_lowercase()
-    ),
+    // Mail is grouped into conversations by subject; mail without a
+    // subject is grouped by sender.
+    Source::Outlook => match notification.text(1).and_then(thread_key) {
+      Some(thread) => format!("outlook-thread:{thread}"),
+      None => format!(
+        "outlook:{}",
+        outlook_sender(notification)
+          .unwrap_or_default()
+          .to_lowercase()
+      ),
+    },
     Source::App => format!("app:{}", notification.aumid),
   }
 }
@@ -365,6 +395,31 @@ mod tests {
   }
 
   #[test]
+  fn new_outlook_says_which_toasts_are_reminders() {
+    let outlook = "Microsoft.OutlookForWindows_8wekyb3d8bbwe!App";
+    let reminder = toast(
+      outlook,
+      &["Design sync", "Room 4"],
+      Some("notificationType=EventReminder&buttonId=Click&itemId=AA%3D"),
+    );
+    assert!(is_outlook_reminder(&reminder));
+
+    // Mail whose preview looks like a meeting time is still mail.
+    let mail = toast(
+      outlook,
+      &["Sample Sender", "Lunch", "3:00 PM"],
+      Some("notificationType=NewEmail&buttonId=Click&itemId=AA%3D"),
+    );
+    assert!(!is_outlook_reminder(&mail));
+
+    assert_eq!(
+      launch_arg("a=1&itemId=AA%3D", "itemId").as_deref(),
+      Some("AA=")
+    );
+    assert_eq!(launch_arg("a=1", "b"), None);
+  }
+
+  #[test]
   fn section_keys() {
     assert_eq!(section_key(&toast(SLACK_AUMID, &["x"], None)), "slack");
     assert_eq!(
@@ -491,17 +546,17 @@ mod tests {
     let by_title = toast(SLACK_AUMID, &["#general", "hi"], None);
     assert_eq!(group_key(&by_title), "slack-title:#general");
 
-    let mail_a = toast(
-      "Microsoft.Office.OUTLOOK.EXE.15",
-      &["Sample Sender", "a"],
-      None,
-    );
-    let mail_b = toast(
-      "Microsoft.Office.OUTLOOK.EXE.15",
-      &["sample sender", "b"],
-      None,
-    );
+    let outlook = "Microsoft.Office.OUTLOOK.EXE.15";
+    let mail_a = toast(outlook, &["Sample Sender", "Plan", "a"], None);
+    let mail_b = toast(outlook, &["Ann Example", "RE: plan", "b"], None);
+    assert_eq!(group_key(&mail_a), "outlook-thread:plan");
     assert_eq!(group_key(&mail_a), group_key(&mail_b));
+
+    let other = toast(outlook, &["Sample Sender", "Budget", "c"], None);
+    assert_ne!(group_key(&mail_a), group_key(&other));
+
+    let no_subject = toast(outlook, &["Sample Sender", " RE: "], None);
+    assert_eq!(group_key(&no_subject), "outlook:sample sender");
 
     let app = toast("Contoso.Modeller", &["Done"], None);
     assert_eq!(group_key(&app), "app:Contoso.Modeller");

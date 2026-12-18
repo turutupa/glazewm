@@ -10,6 +10,7 @@ mod demo;
 mod icon_art;
 mod images;
 mod ipc;
+mod mail;
 mod model;
 mod panel;
 mod settings;

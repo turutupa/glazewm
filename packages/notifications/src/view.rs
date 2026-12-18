@@ -8,9 +8,10 @@ use crate::{
   badges::BadgeTracker,
   classify::{
     conversation_kind, group_key, is_low_priority, is_outlook_reminder,
-    outlook_sender, page_image, parse_slack_launch, section_key,
-    slack_user, ConversationKind, Source,
+    is_time_line, outlook_sender, page_image, parse_slack_launch,
+    section_key, slack_user, ConversationKind, Source,
   },
+  mail::{new_text, thread_subject},
   model::RawNotification,
 };
 
@@ -38,6 +39,8 @@ pub struct ItemView {
   pub thread: bool,
   /// Whether a direct message to the sender can be opened.
   pub can_message: bool,
+  /// Sender of a mail, which the conversation's cards show.
+  pub sender: Option<String>,
 }
 
 /// A group of notifications (a conversation, a sender, a meeting or an
@@ -61,11 +64,14 @@ pub struct GroupView {
   pub aumid: String,
   /// App display name.
   pub app: String,
-  /// Group title (conversation, sender or app name).
+  /// Address of the app's own icon, when Windows has one.
+  pub icon: Option<String>,
+  /// Group title (conversation, mail subject, meeting or app name).
   pub title: String,
   /// Kind of a Slack conversation.
   pub kind: Option<ConversationKind>,
-  /// People shown as avatars (initials).
+  /// People shown as avatars; for mail, everyone who wrote in the
+  /// conversation, latest first.
   pub people: Vec<String>,
   /// Whether the group is low priority (collapsed by default).
   pub low: bool,
@@ -86,6 +92,9 @@ pub struct Arrangement<'a> {
   pub order: &'a [String],
   /// Whether pictures hosted by Slack may be loaded.
   pub remote_images: bool,
+  /// AUMIDs of the apps whose icon was read; an app's icon is served at
+  /// `/appicon/<index>`.
+  pub icons: &'a [String],
 }
 
 impl Arrangement<'_> {
@@ -159,6 +168,9 @@ pub fn build_groups(
     let group = &mut groups[index];
     group.newest_ms = group.newest_ms.max(item.time_ms);
     group.badge += usize::from(item.new);
+    if let Some(sender) = &item.sender {
+      put_first(&mut group.people, sender);
+    }
     group.items.push(item);
   }
 
@@ -188,6 +200,13 @@ pub fn build_groups(
   });
 
   groups
+}
+
+/// Moves `name` to the front of `people`, adding it if missing (names
+/// compared without case).
+fn put_first(people: &mut Vec<String>, name: &str) {
+  people.retain(|person| !person.eq_ignore_ascii_case(name));
+  people.insert(0, name.to_string());
 }
 
 /// Creates an empty group for the first notification of its key.
@@ -236,11 +255,15 @@ fn new_group(
       None,
       Vec::new(),
     ),
+    // A mail conversation is named by its subject (by its sender when
+    // it has none); its people are added as its mails are.
     Source::Outlook => {
-      let sender = outlook_sender(notification)
-        .unwrap_or("Outlook")
-        .to_string();
-      (sender.clone(), None, vec![sender])
+      let subject = notification.text(1).map(thread_subject);
+      let title = subject
+        .filter(|subject| !subject.is_empty())
+        .or_else(|| outlook_sender(notification).map(ToString::to_string))
+        .unwrap_or_else(|| "Outlook".to_string());
+      (title, None, Vec::new())
     }
     Source::App => (app.clone(), None, Vec::new()),
   };
@@ -252,6 +275,11 @@ fn new_group(
     section_name,
     sub,
     source,
+    icon: arrangement
+      .icons
+      .iter()
+      .position(|aumid| *aumid == notification.aumid)
+      .map(|index| format!("/appicon/{index}")),
     aumid: notification.aumid.clone(),
     app,
     title,
@@ -272,12 +300,25 @@ fn item_view(
   badges: &BadgeTracker,
   remote_images: bool,
 ) -> ItemView {
-  // Outlook mail texts are sender, subject, preview; the sender is the
-  // group. Elsewhere (reminders included) the first text is the title
-  // and the rest is the body.
-  let first = usize::from(source == Source::Outlook && !reminder);
+  // Outlook mail texts are sender, subject, preview: the item is the
+  // subject and the new text, from its sender. Reminders put the time
+  // before the place. Elsewhere the first text is the title and the
+  // rest is the body.
+  let mail = source == Source::Outlook && !reminder;
+  let first = usize::from(mail);
   let title = notification.text(first).unwrap_or_default().to_string();
-  let body = notification.texts_from(first + 1);
+  let body = if mail {
+    new_text(&notification.texts_from(2))
+  } else if reminder {
+    time_first(notification)
+  } else {
+    notification.texts_from(1)
+  };
+  let sender = if mail {
+    outlook_sender(notification).map(ToString::to_string)
+  } else {
+    None
+  };
   let image = notification.image.as_deref();
 
   ItemView {
@@ -299,7 +340,22 @@ fn item_view(
         .is_some_and(|link| link.thread_ts.is_some()),
     can_message: source == Source::Slack
       && image.and_then(slack_user).is_some(),
+    sender,
   }
+}
+
+/// Returns a reminder's lines after its title, the meeting time first.
+fn time_first(notification: &RawNotification) -> String {
+  let lines: Vec<&str> = notification
+    .texts
+    .iter()
+    .skip(1)
+    .map(|text| text.trim())
+    .filter(|text| !text.is_empty())
+    .collect();
+  let (times, rest): (Vec<&str>, Vec<&str>) =
+    lines.into_iter().partition(|line| is_time_line(line));
+  times.into_iter().chain(rest).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
@@ -388,7 +444,7 @@ mod tests {
     let arrangement = Arrangement {
       pinned: &pinned,
       order: &order,
-      remote_images: false,
+      ..Arrangement::default()
     };
     let groups =
       build_groups(&sample(), &BadgeTracker::new(), arrangement);
@@ -396,9 +452,8 @@ mod tests {
     assert!(groups[0].pinned && !groups[1].pinned);
 
     let arrangement = Arrangement {
-      pinned: &[],
       order: &order,
-      remote_images: false,
+      ..Arrangement::default()
     };
     let groups =
       build_groups(&sample(), &BadgeTracker::new(), arrangement);
@@ -409,7 +464,7 @@ mod tests {
       [
         "slack:T1:D1",
         "slack:T1:C1",
-        "outlook:sample sender",
+        "outlook-thread:subject",
         "app:Contoso.Modeller",
         "app:Windows.SystemToast.Example",
       ]
@@ -429,7 +484,9 @@ mod tests {
     assert_eq!(groups[1].kind, Some(ConversationKind::Channel));
 
     let mail = &groups[2];
-    assert_eq!(mail.title, "Sample Sender");
+    assert_eq!(mail.title, "Subject");
+    assert_eq!(mail.people, ["Sample Sender"]);
+    assert_eq!(mail.items[0].sender.as_deref(), Some("Sample Sender"));
     assert_eq!(mail.items[0].title, "Subject");
     assert_eq!(mail.items[0].body, "Preview");
     assert!(!mail.items[0].deep_link);
@@ -463,7 +520,7 @@ mod tests {
     let arrangement = Arrangement {
       pinned: &order,
       order: &order,
-      remote_images: false,
+      ..Arrangement::default()
     };
     let groups =
       build_groups(&sample(), &BadgeTracker::new(), arrangement);
@@ -509,8 +566,88 @@ mod tests {
     assert_eq!(groups[1].sub.as_deref(), Some("Reminders"));
     assert_eq!(groups[1].title, "Design sync");
     assert_eq!(groups[1].items[0].title, "Design sync");
-    assert_eq!(groups[1].items[0].body, "Room 4\nWed 3:00 PM");
+    assert_eq!(groups[1].items[0].body, "Wed 3:00 PM\nRoom 4");
+    assert_eq!(groups[1].items[0].sender, None);
     assert_eq!(groups[1].people, Vec::<String>::new());
+  }
+
+  #[test]
+  fn mail_groups_into_conversations() {
+    let outlook = "Microsoft.Office.OUTLOOK.EXE.15";
+    let notifications = vec![
+      toast(
+        1,
+        outlook,
+        "Outlook",
+        &["Ann Example", "Plan", "v1"],
+        None,
+        1,
+      ),
+      toast(
+        2,
+        outlook,
+        "Outlook",
+        &[
+          "Bo Sample",
+          "RE: Plan",
+          "Looks good\nGet Outlook for iOS\n________\nFrom: Ann Example",
+        ],
+        None,
+        2,
+      ),
+      toast(
+        3,
+        outlook,
+        "Outlook",
+        &["Ann Example", "FW: plan", "v2"],
+        None,
+        3,
+      ),
+      toast(
+        4,
+        outlook,
+        "Outlook",
+        &["Ann Example", "Budget", "x"],
+        None,
+        4,
+      ),
+    ];
+    let groups = build_groups(
+      &notifications,
+      &BadgeTracker::new(),
+      Arrangement::default(),
+    );
+    assert_eq!(groups.len(), 2);
+
+    let plan = &groups[1];
+    assert_eq!(plan.title, "Plan");
+    assert_eq!(plan.people, ["Ann Example", "Bo Sample"]);
+    assert_eq!(
+      plan.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+      [1, 2, 3]
+    );
+    assert_eq!(plan.items[1].body, "Looks good");
+    assert_eq!(plan.items[1].sender.as_deref(), Some("Bo Sample"));
+    assert_eq!(groups[0].title, "Budget");
+  }
+
+  #[test]
+  fn groups_carry_their_apps_icon() {
+    let icons = ["Contoso.Modeller".to_string()];
+    let arrangement = Arrangement {
+      icons: &icons,
+      ..Arrangement::default()
+    };
+    let groups =
+      build_groups(&sample(), &BadgeTracker::new(), arrangement);
+    let icon = |aumid: &str| {
+      groups
+        .iter()
+        .find(|g| g.aumid == aumid)
+        .and_then(|g| g.icon.clone())
+    };
+    assert_eq!(icon("Contoso.Modeller").as_deref(), Some("/appicon/0"));
+    assert_eq!(icon(SLACK_AUMID), None);
   }
 
   #[test]

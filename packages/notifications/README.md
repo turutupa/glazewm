@@ -8,7 +8,8 @@ It lists the toasts in the Windows action center with one section per
 app:
 
 - **Slack**: one entry per conversation (DM, channel or group).
-- **Outlook**: *Mail* by sender, *Reminders* by meeting.
+- **Outlook**: *Mail* by conversation (subject without `RE:`/`FW:`),
+  *Reminders* by meeting.
 - **Other apps**: one entry per app.
 - **Low priority** (Defender, Dell updates, `Windows.SystemToast.*`): one
   collapsed section at the bottom.
@@ -48,12 +49,24 @@ app uses the generic one.
   people names. A name that fits more than one conversation clears
   nothing, and thread replies stay (a thread can be closed while its
   channel is open).
-- **Outlook**: mail as cards, subject then preview, grouped by sender.
+- **Outlook**: a mail conversation shows the latest sender's picture with
+  the others who wrote in it tucked in at the corner, then one card per
+  mail with its sender. Mail toasts carry no conversation ID, so mails are
+  grouped by subject. A card shows only the new text: signature lines
+  ("Get Outlook for iOS") and the quoted history (from a `From:` header, a
+  separator line or "On … wrote:") are left out. Reminders show the time,
+  then the place, with a *Teams* chip for Teams meetings (the toast has no
+  join link, so Open shows the meeting in Outlook). The new Outlook marks
+  reminders in the toast (`notificationType=EventReminder`); the classic
+  one is told by its texts.
 - **Your names** (menu, saved as `my_names`): mentions of them are
   highlighted, marked on the message and shown as `@` on the conversation.
 
-Sections are sorted newest first. Pin one to the top (`p`, or the pin on
-its header) or drag headers to reorder; the order is saved.
+Each section shows its app's own icon, as Windows has it for Start and
+notifications (a letter tile when there is none). Sections are sorted
+newest first. Pin one to the top (`p`, or the pin on its header) or drag
+headers to reorder; click a header to fold the section down to its
+header and count. Order, pins and folds are saved.
 
 A Grouped / Timeline switch (`t`) is remembered. The layout follows the
 window size: sidebar plus content when wide and tall, an accordion when

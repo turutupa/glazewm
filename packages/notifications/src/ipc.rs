@@ -71,6 +71,11 @@ pub enum PageMessage {
     /// Section key.
     section: String,
   },
+  /// Fold an app section down to its header, or unfold it.
+  ToggleCollapse {
+    /// Section key.
+    section: String,
+  },
   /// Set the order of app sections (after a drag).
   SetOrder {
     /// Section keys, top first.
@@ -112,6 +117,10 @@ impl Default for SystemColors {
 /// The whole state the page renders.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(
+  clippy::struct_excessive_bools,
+  reason = "Independent flags the page reads, not a state machine."
+)]
 pub struct PageState<'a> {
   /// Notification groups.
   pub groups: &'a [GroupView],
@@ -129,6 +138,11 @@ pub struct PageState<'a> {
   pub system: &'a SystemColors,
   /// Short status line (e.g. how updates are received).
   pub status: &'a str,
+  /// Whether the status is a problem the user should see (no access,
+  /// cannot read), rather than routine information.
+  pub status_problem: bool,
+  /// App sections folded down to their header.
+  pub collapsed: &'a [String],
   /// Whether pictures hosted by Slack are loaded.
   pub slack_photos: bool,
   /// Whether conversations read in Slack are cleared.
@@ -167,6 +181,13 @@ mod tests {
         view: ViewMode::Timeline
       }
     );
+    assert_eq!(
+      PageMessage::parse(r#"{"type":"toggleCollapse","section":"slack"}"#)
+        .expect("collapse"),
+      PageMessage::ToggleCollapse {
+        section: "slack".to_string()
+      }
+    );
     assert!(PageMessage::parse(r#"{"type":"format","disk":"C"}"#).is_err());
   }
 
@@ -182,6 +203,8 @@ mod tests {
       user_css: None,
       system: &system,
       status: "ok",
+      status_problem: false,
+      collapsed: &[],
       slack_photos: false,
       clear_read_in_slack: true,
       my_names: &[],

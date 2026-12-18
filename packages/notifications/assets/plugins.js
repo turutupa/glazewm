@@ -181,14 +181,21 @@
     note: function () { return "Only messages that notified you"; }
   };
 
-  /** Outlook: mail is subject + preview from the sender (the group);
-   *  reminders are a meeting and its time. */
+  /** Outlook: a mail conversation (one subject) is a card per mail
+   *  with its sender; reminders are a meeting, its time and place. */
   var OUTLOOK = {
     id: "outlook",
     chat: false,
     match: function (g) { return g.source === "outlook"; },
-    message: function (g, it) { return { who: g.sub === "Mail" ? g.title : "", subject: it.title, text: it.body }; },
-    format: function (text, ctx) { return GENERIC.format(text, ctx); }
+    message: function (g, it) {
+      if (it.sender) { return { who: it.sender, subject: "", text: it.body }; }
+      return { who: "", subject: it.title, text: it.body };
+    },
+    format: function (text, ctx) { return GENERIC.format(text, ctx); },
+    note: function (g) {
+      if (g.sub !== "Mail" || g.items.length < 2) { return ""; }
+      return g.items.length + " emails from " + g.people.join(", ");
+    }
   };
 
   /** Microsoft Teams: like Slack, sender first. */

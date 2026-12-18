@@ -5,6 +5,7 @@
 //! unpackaged exe), the list is polled every 2 seconds instead.
 
 use std::{
+  collections::HashSet,
   sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
   thread,
   time::{Duration, Instant},
@@ -23,8 +24,9 @@ use windows::{
   },
 };
 
-use super::store;
+use super::{app_icon, store};
 use crate::{
+  images,
   model::{name_from_aumid, ticks_to_unix_ms, RawNotification},
   toast_xml::{self, StoredToast},
 };
@@ -50,7 +52,37 @@ pub enum ListenerEvent {
   /// The current notifications, sent when they change.
   Snapshot(Vec<RawNotification>),
   /// A status line for the panel.
-  Status(String),
+  Status {
+    /// The line.
+    text: String,
+    /// Whether it is a problem the user must see.
+    problem: bool,
+  },
+  /// An app's icon, read once per app.
+  AppIcon {
+    /// The app's AUMID.
+    aumid: String,
+    /// Image bytes (PNG for most apps).
+    bytes: Vec<u8>,
+  },
+}
+
+impl ListenerEvent {
+  /// A routine status line.
+  fn info(text: &str) -> Self {
+    Self::Status {
+      text: text.to_string(),
+      problem: false,
+    }
+  }
+
+  /// A status line the user must see.
+  fn problem(text: String) -> Self {
+    Self::Status {
+      text,
+      problem: true,
+    }
+  }
 }
 
 /// Starts the listener thread.
@@ -68,7 +100,7 @@ pub fn spawn(
     .spawn(move || {
       if let Err(err) = run(&receiver, event_sender, &on_event) {
         tracing::error!("Notification listener stopped: {err:#}");
-        on_event(ListenerEvent::Status(format!(
+        on_event(ListenerEvent::problem(format!(
           "Cannot read notifications: {err}"
         )));
       }
@@ -95,7 +127,7 @@ fn run(
     .context("Notification listener unavailable.")?;
 
   if !request_access(&listener)? {
-    on_event(ListenerEvent::Status(
+    on_event(ListenerEvent::problem(
       "No access to notifications. Allow it in Settings > Privacy & \
        security > Notifications, then restart."
         .to_string(),
@@ -111,7 +143,7 @@ fn run(
   let (timeout, status) = match listener.NotificationChanged(&handler) {
     Ok(_) => {
       tracing::info!("Using NotificationChanged for live updates.");
-      (EVENT_RESYNC_INTERVAL, "Live updates".to_string())
+      (EVENT_RESYNC_INTERVAL, "Live updates")
     }
     Err(err) => {
       tracing::info!(
@@ -121,17 +153,17 @@ fn run(
       );
       (
         POLL_INTERVAL,
-        "Checking every 2 s (live updates need a packaged app)"
-          .to_string(),
+        "Checking every 2 s (live updates need a packaged app)",
       )
     }
   };
 
-  on_event(ListenerEvent::Status(status));
+  on_event(ListenerEvent::info(status));
 
   let mut last: Option<Vec<RawNotification>> = None;
   let mut store = StoreCache::default();
-  refresh(&listener, &mut store, &mut last, on_event);
+  let mut icons = IconCache::default();
+  refresh(&listener, &mut store, &mut icons, &mut last, on_event);
 
   loop {
     match receiver.recv_timeout(timeout) {
@@ -155,7 +187,50 @@ fn run(
       }
     }
 
-    refresh(&listener, &mut store, &mut last, on_event);
+    refresh(&listener, &mut store, &mut icons, &mut last, on_event);
+  }
+}
+
+/// Apps whose icon was already looked up.
+#[derive(Default)]
+struct IconCache {
+  tried: HashSet<String>,
+}
+
+impl IconCache {
+  /// Reads the icon of each app not looked up yet and reports it.
+  fn update(
+    &mut self,
+    list: &[UserNotification],
+    on_event: &impl Fn(ListenerEvent),
+  ) {
+    for notification in list {
+      let Ok(info) = notification.AppInfo() else {
+        continue;
+      };
+      let Ok(aumid) = info.AppUserModelId().map(|id| id.to_string())
+      else {
+        continue;
+      };
+      if !self.tried.insert(aumid.clone()) {
+        continue;
+      }
+
+      // App IDs are logged; they name apps, not notifications.
+      match app_icon::read(&info, &aumid) {
+        Ok(bytes) if images::sniff(&bytes).is_some() => {
+          tracing::info!(
+            "Read the icon of {aumid} ({} bytes).",
+            bytes.len()
+          );
+          on_event(ListenerEvent::AppIcon { aumid, bytes });
+        }
+        Ok(_) => {
+          tracing::info!("The icon of {aumid} is not a known image.");
+        }
+        Err(err) => tracing::info!("No icon for {aumid}: {err:#}"),
+      }
+    }
   }
 }
 
@@ -236,10 +311,11 @@ fn request_access(
 fn refresh(
   listener: &UserNotificationListener,
   store: &mut StoreCache,
+  icons: &mut IconCache,
   last: &mut Option<Vec<RawNotification>>,
   on_event: &impl Fn(ListenerEvent),
 ) {
-  match read_all(listener) {
+  match read_all(listener, icons, on_event) {
     Ok(mut notifications) => {
       store.apply(&mut notifications);
       if last.as_ref() != Some(&notifications) {
@@ -252,17 +328,23 @@ fn refresh(
   }
 }
 
-/// Reads every toast notification currently in the action center.
+/// Reads every toast notification currently in the action center, and
+/// the icons of apps seen for the first time.
 fn read_all(
   listener: &UserNotificationListener,
+  icons: &mut IconCache,
+  on_event: &impl Fn(ListenerEvent),
 ) -> windows::core::Result<Vec<RawNotification>> {
-  let list = listener
+  let list: Vec<UserNotification> = listener
     .GetNotificationsAsync(NotificationKinds::Toast)?
-    .get()?;
+    .get()?
+    .into_iter()
+    .collect();
+  icons.update(&list, on_event);
 
   let mut notifications = Vec::new();
   for notification in &list {
-    match read_one(&notification) {
+    match read_one(notification) {
       Ok(notification) => notifications.push(notification),
       Err(err) => tracing::debug!("Skipping a notification: {err}"),
     }
