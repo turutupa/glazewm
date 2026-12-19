@@ -181,27 +181,35 @@ impl IpcServer {
         QueryCommand::Windows {
           include_hidden_scratchpads,
         } => {
-          let hidden_scratchpads = if include_hidden_scratchpads {
-            wm.state
+          let mut windows = wm
+            .state
+            .windows()
+            .into_iter()
+            .map(|window| window.to_dto())
+            .try_collect::<Vec<_>>()?;
+
+          // A hidden scratchpad that can't be described is left out
+          // rather than failing the query, which the watcher relies on.
+          if include_hidden_scratchpads {
+            let hidden_scratchpads = wm
+              .state
               .scratchpads
               .entries()
               .iter()
               .filter_map(|entry| entry.stashed.clone())
               .map(WindowContainer::from)
-              .collect()
-          } else {
-            Vec::new()
-          };
+              .filter_map(|window| match window.to_dto() {
+                Ok(dto) => Some(dto),
+                Err(err) => {
+                  warn!("Skipping hidden scratchpad in query: {err:?}");
+                  None
+                }
+              });
 
-          ClientResponseData::Windows(WindowsData {
-            windows: wm
-              .state
-              .windows()
-              .into_iter()
-              .chain(hidden_scratchpads)
-              .map(|window| window.to_dto())
-              .try_collect()?,
-          })
+            windows.extend(hidden_scratchpads);
+          }
+
+          ClientResponseData::Windows(WindowsData { windows })
         }
         QueryCommand::Workspaces => {
           ClientResponseData::Workspaces(WorkspacesData {
