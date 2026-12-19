@@ -63,6 +63,11 @@ impl NativeWindow {
       ))
   }
 
+  /// Implements [`NativeWindow::process_id`].
+  pub(crate) fn process_id(&self) -> crate::Result<u32> {
+    Ok(u32::try_from(self.application.pid)?)
+  }
+
   /// Implements [`NativeWindow::frame`].
   pub(crate) fn frame(&self) -> crate::Result<Rect> {
     // TODO: Consider refactoring this to use a single dispatch.

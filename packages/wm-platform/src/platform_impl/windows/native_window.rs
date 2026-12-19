@@ -89,6 +89,23 @@ impl NativeWindow {
     Ok(String::from_utf16_lossy(&text[..length as usize]))
   }
 
+  /// Implements [`NativeWindow::process_id`].
+  pub(crate) fn process_id(&self) -> crate::Result<u32> {
+    let mut process_id = 0u32;
+
+    // SAFETY: `process_id` is a valid pointer to write the ID to. An
+    // invalid window handle makes the call return 0.
+    let thread_id = unsafe {
+      GetWindowThreadProcessId(self.hwnd(), Some(&raw mut process_id))
+    };
+
+    if thread_id == 0 {
+      return Err(crate::Error::WindowNotFound);
+    }
+
+    Ok(process_id)
+  }
+
   /// Implements [`NativeWindow::process_name`].
   pub(crate) fn process_name(&self) -> crate::Result<String> {
     let mut process_id = 0u32;

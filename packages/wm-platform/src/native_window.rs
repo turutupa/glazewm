@@ -556,6 +556,15 @@ impl NativeWindow {
     self.inner.process_name()
   }
 
+  /// Gets the ID of the process that owns the window.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::WindowNotFound`] if the window is invalid.
+  pub fn process_id(&self) -> crate::Result<u32> {
+    self.inner.process_id()
+  }
+
   /// Gets a rectangle of the window's size and position.
   ///
   /// # Platform-specific
