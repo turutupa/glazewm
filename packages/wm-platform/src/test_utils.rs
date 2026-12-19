@@ -55,6 +55,9 @@ impl NativeWindow {
     }
     #[cfg(target_os = "macos")]
     {
+      // SAFETY: The zeroed elements are never dereferenced: mock windows
+      // are only compared by their ID and never passed to the
+      // Accessibility API (see the caveat above). Same as `mock`.
       #[allow(invalid_value)]
       platform_impl::NativeWindow::new(
         WindowId(id),

@@ -11,7 +11,10 @@ use crate::platform_impl;
 /// # Platform-specific
 ///
 /// - **Windows**: Combines the logon session's ID with the time of the
-///   logon.
+///   logon. With UAC, the elevated and the normal token of the same user
+///   are separate logon sessions, so a process started elevated gets
+///   another ID than one started normally. A restart that switches between
+///   the two is then treated like a new login session.
 /// - **macOS**: Not supported. Always returns [`crate::Error::Platform`].
 pub fn login_session_id() -> crate::Result<String> {
   platform_impl::login_session_id()
