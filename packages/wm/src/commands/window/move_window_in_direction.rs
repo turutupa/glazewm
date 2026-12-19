@@ -123,14 +123,26 @@ fn move_tiling_window(
   });
 
   match target_ancestor {
-    // If there is no suitable ancestor, then change the tiling direction
-    // of the workspace.
-    None => tile_beside_workspace_children(
-      window_to_move,
-      direction,
-      state,
-      gaps_config,
-    ),
+    // If there is no suitable ancestor, a window nested in a column of the
+    // workspace stays in that column, which is split along the move. Only
+    // a top-level window changes the tiling direction of the workspace.
+    None => match top_level_container(&window_to_move) {
+      Some(column) if column.id() != window_to_move.id() => {
+        tile_beside_column(
+          window_to_move,
+          &column,
+          direction,
+          state,
+          gaps_config,
+        )
+      }
+      _ => tile_beside_workspace_children(
+        window_to_move,
+        direction,
+        state,
+        gaps_config,
+      ),
+    },
     // Otherwise, move the container into the given ancestor. This could
     // simply be the container's direct parent.
     Some(target_ancestor) => insert_into_ancestor(
@@ -370,6 +382,79 @@ fn tile_beside_workspace_children(
   Ok(())
 }
 
+/// Gets the child of the workspace that holds the window, which is the
+/// window itself if it's a child of the workspace.
+fn top_level_container(window: &TilingWindow) -> Option<TilingContainer> {
+  std::iter::once(window.clone().into())
+    .chain(window.ancestors())
+    .find(|container| container.parent().is_some_and(|p| p.is_workspace()))
+    .and_then(|container| container.as_tiling_container().ok())
+}
+
+/// Tiles the window next to the rest of its column, in the given
+/// direction.
+///
+/// The column is the workspace child that holds the window, and none of
+/// its containers are tiled along the move. The column is wrapped in a
+/// split container tiled along the move, which the window joins, so the
+/// rest of the workspace keeps its place. This follows `AeroSpace`, whose
+/// nested containers are always tiled across their parent.
+///
+/// For example, in H[H-accordion[1 2] 3] where container 1 is moved down,
+/// the result is H[V[2 1] 3].
+fn tile_beside_column(
+  window_to_move: TilingWindow,
+  column: &TilingContainer,
+  direction: &Direction,
+  state: &mut WmState,
+  gaps_config: &GapsConfig,
+) -> anyhow::Result<()> {
+  let workspace = window_to_move.workspace().context("No workspace.")?;
+
+  let split_container = SplitContainer::new(
+    TilingDirection::from_direction(direction),
+    gaps_config.clone(),
+  );
+  split_container.set_tiling_layout(TilingLayout::Tiles);
+
+  wrap_in_split_container(
+    &split_container,
+    &workspace.clone().into(),
+    std::slice::from_ref(column),
+  )?;
+
+  let target_index = match direction {
+    Direction::Left | Direction::Up => 0,
+    _ => split_container.child_count(),
+  };
+
+  move_container_within_tree(
+    &window_to_move.clone().into(),
+    &split_container.clone().into(),
+    target_index,
+    state,
+  )?;
+
+  // The column might be left with a single child, e.g. the last window of
+  // an accordion, which then takes its place.
+  if let TilingContainer::Split(column) = column {
+    if column.child_count() == 1 {
+      flatten_split_container(column.clone())?;
+    }
+  }
+
+  flatten_child_split_containers(&split_container.clone().into())?;
+
+  // The rest of the column and the window are each 0.5.
+  resize_tiling_container(&window_to_move.into(), 0.5);
+
+  state
+    .pending_sync
+    .queue_containers_to_redraw(workspace.tiling_children());
+
+  Ok(())
+}
+
 fn insert_into_ancestor(
   window_to_move: &TilingWindow,
   target_ancestor: &DirectionContainer,
@@ -566,7 +651,7 @@ mod tests {
   use crate::{
     commands::container::set_focused_descendant,
     models::{Container, Monitor, TilingWindow, Workspace},
-    traits::{CommonGetters, TilingDirectionGetters},
+    traits::{CommonGetters, TilingDirectionGetters, TilingSizeGetters},
     wm_state::WmState,
   };
 
@@ -727,6 +812,84 @@ mod tests {
     assert_eq!(
       child_ids(&split.clone().into()),
       window_ids(&[&windows[0], &windows[2]])
+    );
+  }
+
+  #[test]
+  fn moving_across_a_nested_accordion_stays_in_its_column() {
+    let (_monitor, workspace, windows) = mock_workspace(
+      3,
+      TilingDirection::Horizontal,
+      TilingLayout::Accordion,
+    );
+
+    // H-tiles[H-accordion[0 1] 2], then 0 goes below 1 in the left column.
+    move_window(&windows[2], &Direction::Right);
+    move_window(&windows[0], &Direction::Down);
+
+    assert_eq!(workspace.tiling_direction(), TilingDirection::Horizontal);
+    assert_eq!(workspace.tiling_layout(), TilingLayout::Tiles);
+
+    let children = workspace.children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[1].id(), windows[2].id());
+
+    let column = children[0].as_split().unwrap();
+    assert_eq!(column.tiling_direction(), TilingDirection::Vertical);
+    assert_eq!(column.tiling_layout(), TilingLayout::Tiles);
+    assert_eq!(
+      child_ids(&column.clone().into()),
+      window_ids(&[&windows[1], &windows[0]])
+    );
+
+    // The two windows share the column equally.
+    assert!((windows[0].tiling_size() - 0.5).abs() < f32::EPSILON);
+    assert!((windows[1].tiling_size() - 0.5).abs() < f32::EPSILON);
+  }
+
+  #[test]
+  fn moving_up_across_a_nested_accordion_keeps_the_rest_of_it() {
+    let (_monitor, workspace, windows) = mock_workspace(
+      4,
+      TilingDirection::Horizontal,
+      TilingLayout::Accordion,
+    );
+
+    // H-tiles[H-accordion[0 1 2] 3], then 1 goes above the accordion.
+    move_window(&windows[3], &Direction::Right);
+    move_window(&windows[1], &Direction::Up);
+
+    let children = workspace.children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[1].id(), windows[3].id());
+
+    let column = children[0].as_split().unwrap();
+    assert_eq!(column.tiling_direction(), TilingDirection::Vertical);
+
+    let column_children = column.children();
+    assert_eq!(column_children.len(), 2);
+    assert_eq!(column_children[0].id(), windows[1].id());
+
+    let accordion = column_children[1].as_split().unwrap();
+    assert_eq!(accordion.tiling_direction(), TilingDirection::Horizontal);
+    assert_eq!(accordion.tiling_layout(), TilingLayout::Accordion);
+    assert_eq!(
+      child_ids(&accordion.clone().into()),
+      window_ids(&[&windows[0], &windows[2]])
+    );
+  }
+
+  #[test]
+  fn moving_a_top_level_window_across_still_spans_the_workspace() {
+    let (_monitor, workspace, windows) =
+      mock_workspace(2, TilingDirection::Horizontal, TilingLayout::Tiles);
+
+    move_window(&windows[0], &Direction::Down);
+
+    assert_eq!(workspace.tiling_direction(), TilingDirection::Vertical);
+    assert_eq!(
+      child_ids(&workspace.clone().into()),
+      window_ids(&[&windows[1], &windows[0]])
     );
   }
 
