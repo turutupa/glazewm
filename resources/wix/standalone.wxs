@@ -53,10 +53,11 @@
             />
           </Component>
 
-          <!-- Add main + watcher executable. -->
+          <!-- Add main, watcher and notifications executables. -->
           <Component Id="Custom_InstallRootFiles" Guid="73752F94-6589-4C7B-ABED-39D655A19714">
             <File Id="Custom_RootExe" Source="$(var.EXE_DIR)/glazewm.exe" KeyPath="yes" />
             <File Id="Custom_RootWatcherExe" Source="$(var.EXE_DIR)/glazewm-watcher.exe" />
+            <File Id="Custom_RootNotificationsExe" Source="$(var.EXE_DIR)/glazewm-notifications.exe" />
           </Component>
 
           <!-- Add CLI executable. -->

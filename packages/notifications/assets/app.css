@@ -1,0 +1,357 @@
+/* Every colour comes from these custom properties. `:root` holds the
+   defaults (Windows dark); a theme overrides them. */
+:root,[data-theme="win-dark"]{--win:#1f1f23;--side:#1b1b1f;--surf:#26262b;--surf2:#2d2d33;--tx:#e8e6e3;--mu:#a19e99;--ac:var(--sys-ac,#8fb3d9);--acbg:color-mix(in srgb,var(--ac) 16%,transparent);--tiletx:#26262b;--sb:#3a3a41;--sbh:#4a4a52;--p1:#c9d7e8;--p2:#e4cfd8;--p3:#d3e2cf;--p4:#eadcc4;--p5:#d8d0ea}
+[data-theme="win-light"]{--win:#faf9f7;--side:#f2f0ec;--surf:#ecebe7;--surf2:#e3e1dc;--tx:#2b2a28;--mu:#77736d;--ac:var(--sys-ac,#2f6fb8);--acbg:color-mix(in srgb,var(--ac) 12%,transparent);--tiletx:#2b2a28;--sb:#d3d0ca;--sbh:#bdb9b2}
+[data-theme="gruvbox"]{--win:#141617;--side:#1d2021;--surf:#252626;--surf2:#34312f;--tx:#fbf1c7;--mu:#bdae93;--ac:#fabd2f;--acbg:rgba(250,189,47,.14);--tiletx:#1d2021;--sb:#49443f;--sbh:#665c54;--card:#1d2021}
+[data-theme="mocha"]{--win:#1e1e2e;--side:#181825;--surf:#313244;--surf2:#45475a;--tx:#cdd6f4;--mu:#a6adc8;--ac:#cba6f7;--acbg:rgba(203,166,247,.16);--tiletx:#1e1e2e;--sb:#45475a;--sbh:#585b70}
+[data-theme="nord"]{--win:#2e3440;--side:#2b303b;--surf:#3b4252;--surf2:#434c5e;--tx:#eceff4;--mu:#a3abba;--ac:#88c0d0;--acbg:rgba(136,192,208,.16);--tiletx:#2e3440;--sb:#4c566a;--sbh:#5d6880}
+[data-theme="tokyo"]{--win:#1a1b26;--side:#16161e;--surf:#24283b;--surf2:#2f3549;--tx:#c0caf5;--mu:#9aa5ce;--ac:#7aa2f7;--acbg:rgba(122,162,247,.16);--tiletx:#1a1b26;--sb:#2f3549;--sbh:#414868}
+[data-theme="sol-light"]{--win:#fdf6e3;--side:#f5efdc;--surf:#eee8d5;--surf2:#e4ddc8;--tx:#586e75;--mu:#839496;--ac:#268bd2;--acbg:rgba(38,139,210,.13);--tiletx:#073642;--sb:#d9d2bd;--sbh:#c5bea8}
+
+/* Scrollbars follow the theme. */
+*{box-sizing:border-box;scrollbar-color:var(--sb) transparent;scrollbar-width:thin}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--sb);border-radius:10px;border:2px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:var(--sbh);background-clip:padding-box}
+::-webkit-scrollbar-corner{background:transparent}
+
+html,body{height:100%}
+body{margin:0;background:var(--win);color:var(--tx);font:500 15px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden;user-select:none}
+/* Text is 500; titles (conversations, senders, subjects) are 600. */
+.row .nm,.acc .ah .nm,.col .ch .nm,.sn{font-weight:600}
+
+/* Mentions of the user get their own colour, apart from the accent
+   used for everyone else's. */
+:root{--me:#e8875f}
+[data-theme="win-light"]{--me:#c2410c}
+[data-theme="gruvbox"]{--me:#fe8019}
+[data-theme="mocha"]{--me:#f38ba8}
+[data-theme="nord"]{--me:#d08770}
+[data-theme="tokyo"]{--me:#f7768e}
+[data-theme="sol-light"]{--me:#cb4b16}
+button,input,select{font:inherit;color:inherit}
+kbd{font:inherit;background:var(--surf);border-radius:5px;padding:0 5px}
+
+.bar{display:flex;align-items:center;gap:10px;padding:12px 16px 8px;flex:none}
+.search{flex:1;min-width:80px;max-width:300px;background:var(--surf);border:0;border-radius:12px;padding:8px 14px;font-size:14px;outline:none}
+.search::placeholder{color:var(--mu)}
+.search:focus{box-shadow:inset 0 0 0 1px var(--ac)}
+.seg{display:inline-flex;background:var(--surf);border-radius:12px;padding:4px;flex:none}
+.seg button{background:transparent;border:0;color:var(--mu);font-size:13px;padding:4px 14px;border-radius:9px;cursor:pointer}
+.seg button.on{background:var(--win);color:var(--tx)}
+.bar svg{width:15px;height:15px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.seg button,.ibtn{display:inline-flex;align-items:center;gap:6px}
+.ibtn{background:var(--surf);border:0;border-radius:10px;padding:6px 10px;font-size:13px;flex:none;cursor:pointer}
+.ibtn:hover{background:color-mix(in srgb,var(--tx) 10%,var(--surf))}
+.menuwrap{position:relative;flex:none}
+.menu{position:absolute;right:0;top:calc(100% + 6px);z-index:10;min-width:150px;padding:4px;background:var(--surf);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.35);display:flex;flex-direction:column}
+.menu[hidden]{display:none}
+.menu button{background:none;border:0;border-radius:7px;padding:6px 10px;text-align:left;font-size:13px;cursor:pointer}
+.menu button:hover{background:color-mix(in srgb,var(--tx) 10%,transparent)}
+.menu button.on{color:var(--ac)}
+.status{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+body[data-bar="compact"] .bar .lbl,body[data-bar="compact"] .status.dot{display:none}
+.status{font-size:12px;color:var(--mu);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.hints{padding:6px 16px 10px;font-size:12px;color:var(--mu);opacity:.6;flex:none;white-space:nowrap;overflow:hidden}
+main{flex:1;min-height:0;display:flex}
+.empty{margin:auto;color:var(--mu);font-size:14px}
+
+/* Shared pieces. */
+.tile{width:22px;height:22px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;color:var(--tiletx);flex:none}
+.tile.big{width:30px;height:30px;border-radius:9px;font-size:13px}
+.av{width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:600;color:var(--tiletx);flex:none}
+.av.ch{background:var(--surf2);color:var(--mu)}
+.avs{position:relative;width:34px;height:34px;flex:none}
+.avs .av{width:24px;height:24px;font-size:10px;position:absolute;border:2px solid var(--side)}
+.avs .av:last-child{right:0;bottom:0}
+.c1{background:var(--p1,#c9d7e8)}.c2{background:var(--p2,#e4cfd8)}.c3{background:var(--p3,#d3e2cf)}.c4{background:var(--p4,#eadcc4)}.c5{background:var(--p5,#d8d0ea)}
+.nm{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px}
+.tx2{flex:1;min-width:0}.tx2 .nm{display:block}
+.pv{font-size:13px;color:var(--mu);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tm{font-size:13px;color:var(--mu);flex:none}
+.bd{min-width:30px;text-align:right;flex:none}
+.bd span{background:var(--acbg);color:var(--ac);font-size:12px;border-radius:10px;padding:1px 8px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ac);flex:none}
+.low{opacity:.7}
+.sec{font-size:13px;color:var(--mu);margin:14px 10px 6px;display:flex;align-items:center;gap:8px}
+.sec.toggle{cursor:pointer}
+.sec.app{cursor:grab;border-radius:8px;padding:2px 0}
+.sec.app .sn{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sec.app.dragging{opacity:.4}
+.sec.app.drop{box-shadow:inset 0 2px 0 var(--ac)}
+.pin{background:transparent;border:0;cursor:pointer;font-size:12px;padding:0 4px;border-radius:6px;filter:grayscale(1);opacity:0}
+.sec.app:hover .pin{opacity:.5}
+.pin.on{opacity:.9;filter:none}
+.sub{font-size:12px;color:var(--mu);margin:6px 10px 2px;opacity:.8;text-transform:uppercase;letter-spacing:.04em}
+
+/* One card per app section, a step lighter than the list behind it.
+   `--card` can be set by a theme; by default it is `--surf`, with a
+   faint border so it stands out on any background. */
+.appcard{background:var(--card,var(--surf));border:1px solid color-mix(in srgb,var(--tx) 7%,transparent);box-shadow:0 1px 3px rgba(0,0,0,.18);border-radius:14px;padding:4px 4px 6px;margin:0 0 12px}
+.appcard .sec{margin:6px 8px 4px}
+.appcard .sec.app{color:var(--tx);font-size:14px;font-weight:600}
+.appcard .row:hover{background:color-mix(in srgb,var(--tx) 7%,transparent)}
+/* Each conversation in an app card is a faint tile; hovering lights up
+   the whole tile (name and message), not just its header. */
+.appcard .acc{background:color-mix(in srgb,var(--tx) 3%,transparent);margin:0 4px 6px;transition:background .12s}
+.appcard .acc:hover{background:color-mix(in srgb,var(--tx) 8%,transparent)}
+.appcard .acc.sel{background:color-mix(in srgb,var(--tx) 5%,transparent)}
+.appcard .row{margin-bottom:2px}
+.appcard .row{min-height:52px}
+.low-card{background:transparent;border-color:transparent;box-shadow:none}
+.low-card .sec{color:var(--mu)}
+.clr{background:transparent;border:0;color:var(--mu);cursor:pointer;font-size:12px;padding:0 6px;border-radius:6px;opacity:0}
+.sec.app:hover .clr{opacity:.8}
+.clr:hover{color:var(--tx)}
+.acc .it.pv2{color:var(--mu);font-size:13px;padding-top:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:normal}
+.col .more{font-size:12px;color:var(--mu);padding:0 4px}
+#expand{display:none}
+body[data-layout="accordion"] #expand,body[data-layout="columns"] #expand{display:inline-block}
+.row{display:flex;align-items:center;gap:12px;min-height:58px;padding:0 10px;border-radius:12px;cursor:pointer}
+.row:hover{background:var(--surf)}
+.row.sel{background:var(--acbg)}
+.btn{background:var(--surf);border:0;border-radius:10px;padding:7px 14px;font-size:13px;cursor:pointer;flex:none}
+.btn.pri{background:var(--acbg);color:var(--ac)}
+.x{background:transparent;border:0;color:var(--mu);cursor:pointer;border-radius:8px;padding:0 6px;font-size:15px;visibility:hidden}
+.card:hover .x,.msg:hover .x{visibility:visible}
+
+/* Wide and tall: sidebar plus content. */
+.side{width:300px;flex:none;background:var(--side);padding:10px 10px 12px;overflow:auto;border-radius:0 14px 0 0}
+.stage{flex:1;display:flex;flex-direction:column;min-width:0}
+.hd{display:flex;align-items:center;gap:12px;padding:16px 24px 8px}
+.hd h2{margin:0;font-size:19px;font-weight:600;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.note{padding:0 24px 6px;color:var(--mu);font-size:13px}
+.body{flex:1;overflow:auto;padding:6px 24px 16px}
+.msg{display:flex;gap:14px;padding:10px;border-radius:12px}
+.msg .who{font-weight:600;font-size:14px;display:flex;align-items:center}
+.msg .who span{color:var(--mu);font-weight:400;font-size:13px;margin-left:8px;flex:1}
+.msg p{margin:4px 0 0;white-space:pre-wrap;word-break:break-word;user-select:text}
+.msg.cont{padding-top:0}.msg .gap{width:34px;flex:none}
+.hl{background:var(--acbg);box-shadow:inset 3px 0 0 var(--ac)}
+.card{background:var(--surf);border-radius:14px;padding:14px 18px;margin-bottom:12px}
+.card.hl{background:var(--acbg)}
+.card .s{font-weight:600;display:flex;align-items:center;gap:8px}
+.card .s .t{flex:1;min-width:0}
+.card .s .tm{font-weight:400}
+.card p{margin:6px 0 0;color:var(--mu);font-size:14px;white-space:pre-wrap;word-break:break-word;user-select:text}
+
+/* Narrow: accordion. */
+.acc-list{flex:1;overflow:auto;padding:4px 12px 12px}
+.acc{background:var(--side);border-radius:12px;margin-bottom:8px;padding:4px;cursor:pointer}
+.acc.sel{box-shadow:inset 0 0 0 1px var(--ac)}
+.acc .ah{display:flex;align-items:center;gap:10px;padding:8px;cursor:pointer;min-height:50px}
+.acc .ah .nm{font-weight:600}
+.acc .it{padding:6px 10px 8px 52px;font-size:14px;white-space:pre-wrap;word-break:break-word}
+.acc .it .tm{display:block;font-size:12px}
+/* Chat messages: a header with a small avatar, the sender in their own
+   colour and the time; text below, slightly softer than the names. */
+:root{--name-l:74%}
+[data-theme="win-light"],[data-theme="sol-light"]{--name-l:36%}
+.acc .it.chat{padding-top:10px;color:color-mix(in srgb,var(--tx) 88%,var(--mu))}
+.acc .it.chat.cont{padding-top:0}
+.mh{display:flex;align-items:center;gap:8px;margin:0 0 2px -30px}
+.av.xs{width:22px;height:22px;font-size:10px;flex:none}
+.who{font-weight:600;font-size:14px;color:hsl(var(--h,40) 60% var(--name-l))}
+.mt{font-size:12px;color:var(--mu)}
+.mb{line-height:1.5}
+/* Single items inside an open conversation: hover tint plus their own
+   Open and Dismiss buttons. */
+.acc .it.one{position:relative;border-radius:8px;margin:0 4px;transition:background .12s}
+.acc.sel .it.one{cursor:pointer}
+.acc.sel .it.one:hover{background:color-mix(in srgb,var(--tx) 5%,transparent)}
+.iacts{position:absolute;top:6px;right:6px;display:flex;gap:2px;opacity:0;transition:opacity .12s;background:var(--surf);border-radius:8px;padding:2px;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+.acc.sel .it.one:hover .iacts{opacity:1}
+.acc:not(.sel) .iacts{display:none}
+.ib{background:none;border:0;border-radius:6px;width:26px;height:26px;display:grid;place-items:center;cursor:pointer;color:var(--mu)}
+.ib:hover{background:color-mix(in srgb,var(--tx) 10%,transparent);color:var(--tx)}
+.ib svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.men{color:var(--ac);background:var(--acbg);border-radius:4px;padding:0 3px}
+.lnk{color:var(--ac);text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--ac) 40%,transparent);text-underline-offset:2px;word-break:break-all}
+.acc.reveal>:not(.ah){animation:reveal .26s ease-out both}
+@keyframes reveal{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.acc.reveal>*{animation:none}}
+.acc .acts{display:flex;gap:8px;padding:4px 8px 8px 52px}
+
+/* Wide and short: columns. */
+.cols{flex:1;display:flex;gap:12px;overflow-x:auto;overflow-y:hidden;padding:4px 16px 12px}
+.col{flex:1 0 190px;max-width:320px;background:var(--side);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;min-height:0;cursor:pointer}
+.col.sel{box-shadow:inset 0 0 0 1px var(--ac)}
+.col .ch{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:8px;flex:none}
+.col .cis{overflow:auto;min-height:0}
+.col .ci{background:var(--surf);border-radius:10px;padding:6px 10px;margin-bottom:8px;font-size:13px;white-space:pre-wrap;word-break:break-word}
+.col .ci .tm{font-size:12px;display:block}
+
+/* Logo and the settings part of the menu. */
+.bar .logo{width:26px;height:26px;flex:none;stroke:none}
+.mlist{display:flex;flex-direction:column}
+.msep{height:1px;background:var(--surf2);margin:4px 6px}
+.mopt{display:flex;align-items:center;gap:8px;padding:6px 10px;font-size:13px;cursor:pointer;border-radius:7px}
+.mopt:hover{background:color-mix(in srgb,var(--tx) 6%,transparent)}
+.mopt.col{flex-direction:column;align-items:stretch;gap:4px;cursor:default}
+.mopt input[type=checkbox]{accent-color:var(--ac);margin:0}
+.mopt input[type=text]{background:var(--win);border:0;border-radius:7px;padding:5px 8px;font-size:13px;outline:none;min-width:190px}
+.mopt input[type=text]:focus{box-shadow:inset 0 0 0 1px var(--ac)}
+
+/* Message text formatted by the app plugins. */
+.mb{white-space:normal;word-break:break-word;user-select:text}
+.mb p.ln{margin:0;white-space:pre-wrap}
+.mb p.ln+p.ln{margin-top:4px}
+.mb ol,.mb ul{margin:4px 0;padding-left:22px}
+.mb li{margin:2px 0}
+.mb li::marker{color:var(--mu)}
+.mb code{font:13px/1.4 "Cascadia Code",Consolas,monospace;background:var(--surf2);border-radius:5px;padding:1px 5px}
+.mb pre.code{font:13px/1.45 "Cascadia Code",Consolas,monospace;background:var(--surf2);border-radius:8px;padding:8px 10px;margin:6px 0;white-space:pre-wrap;overflow-x:auto}
+.mb blockquote{margin:4px 0;padding:0 0 0 10px;border-left:3px solid var(--sb);color:var(--mu)}
+.mb b{font-weight:700;color:var(--tx)}
+.men.me{background:var(--me);color:var(--tiletx);font-weight:600}
+.men.all{font-weight:600}
+.chn{color:var(--ac);font-weight:500}
+a.lnk{cursor:pointer}
+.subj{font-weight:600;color:var(--tx);flex:1;min-width:0}
+.chip{font-size:11px;line-height:16px;padding:0 6px;border-radius:8px;background:var(--surf2);color:var(--mu)}
+.atme{display:inline-grid;place-items:center;width:18px;height:18px;margin-left:6px;border-radius:50%;background:var(--me);color:var(--tiletx);font-size:11px;font-weight:700;vertical-align:1px}
+img.av{object-fit:cover;background:var(--surf2)}
+.mh.solo{margin-left:0}
+/* A message that mentions the user gets an edge in the user's colour. */
+.it.me::before{content:"";position:absolute;left:2px;top:8px;bottom:8px;width:3px;border-radius:2px;background:var(--me)}
+.acc .it.me{position:relative}
+
+/* Wide: the open conversation, through the same renderer. */
+.stage .it{position:relative;border-radius:10px;transition:background .12s;cursor:pointer}
+.stage .it:hover{background:color-mix(in srgb,var(--tx) 5%,transparent)}
+.stage .it:hover .iacts{opacity:1}
+.stage .it.hl{background:var(--acbg)}
+.stage .chatlog .it{padding:8px 12px 6px 50px;color:color-mix(in srgb,var(--tx) 90%,var(--mu));font-size:15px}
+.stage .chatlog .it.cont{padding-top:0}
+.stage .chatlog .mh{margin-left:-38px;gap:10px}
+.stage .chatlog .mh.solo{margin-left:0}
+.stage .chatlog .av.xs{width:28px;height:28px;font-size:11px}
+.stage .chatlog .who{font-size:15px}
+.stage .cards .it{background:var(--surf);padding:12px 16px;margin-bottom:10px}
+.stage .cards .it:hover{background:color-mix(in srgb,var(--tx) 6%,var(--surf))}
+.stage .cards .mb{color:var(--mu);font-size:14px;margin-top:4px}
+.stage .hd .av,.stage .hd .avs{flex:none}
+
+/* Apps' own icons in place of the letter tiles. */
+img.tile{object-fit:contain;background:transparent}
+
+/* Rows: title and time on the first line, preview and badge on the
+   second, so names get the full width. */
+.row .tx2{display:flex;flex-direction:column;gap:1px}
+.l1,.l2{display:flex;align-items:center;gap:8px;min-width:0}
+.l1 .nm{flex:1;min-width:0}
+.l1 .tm,.acc .ah .tm{font-size:12px}
+.l2 .pv{flex:1;min-width:0}
+.l2 .bd{min-width:0}
+.pvwho{color:var(--tx);opacity:.85}
+.chip.teams{background:color-mix(in srgb,#7b83eb 22%,transparent);color:color-mix(in srgb,#7b83eb 70%,var(--tx))}
+
+/* Mail conversations: the latest sender, the others small at the
+   corner. */
+.pile{position:relative;width:34px;height:34px;flex:none}
+.pile .minis{position:absolute;right:-9px;bottom:-6px;display:flex}
+.av.mini{width:17px;height:17px;font-size:7px;margin-left:-6px;box-shadow:0 0 0 2px var(--card,var(--surf))}
+.pile .minis .av.mini:first-child{margin-left:0}
+.stage .pile .av.mini{box-shadow:0 0 0 2px var(--win)}
+.sender{font-weight:600;color:var(--tx);flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stage .cards .mh .av.xs{width:24px;height:24px}
+
+/* Folding app sections: the header's chevron turns, and a folded one
+   shows its count. */
+.sec.app .chev{width:14px;height:14px;flex:none;fill:none;stroke:var(--mu);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;transition:transform .15s;margin-left:2px}
+.sec.app.folded .chev{transform:rotate(-90deg)}
+.sec.app{cursor:pointer}
+.sec.app .sn{flex:0 1 auto}
+.sec.app .pin{margin-left:auto}
+.sec.app:hover .sn{text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--tx) 30%,transparent);text-underline-offset:3px}
+.cnt{font-size:12px;font-weight:500;color:var(--mu);background:var(--surf2);border-radius:10px;padding:0 8px}
+.cnt.new{background:var(--acbg);color:var(--ac)}
+
+/* Status: a quiet dot unless something is wrong. */
+.status.dot{width:8px;height:8px;border-radius:50%;background:var(--mu);opacity:.45;flex:none;margin-left:auto}
+.status.warn{color:var(--me);margin-left:auto}
+
+/* Full mails read from classic Outlook: one card per message, newest
+   first, full text, quoted history folded away. */
+.mail{position:relative;background:var(--surf);border-radius:10px;padding:12px 16px;margin-bottom:10px;cursor:auto}
+.mail .mb{color:color-mix(in srgb,var(--tx) 85%,var(--mu));font-size:14px;line-height:1.6;margin-top:8px;max-width:78ch}
+.mail .mb p.ln+p.ln{margin-top:10px}
+.mail .mb li{margin:4px 0}
+.mail .mb b{font-weight:650}
+.mail .mb b.mhead{display:block;margin-top:6px;font-size:12px;letter-spacing:.06em;color:var(--mu)}
+.mail .mb .mh1,.mail .mb .mh2{color:var(--tx);font-weight:700;line-height:1.3;text-wrap:balance}
+.mail .mb .mh1{font-size:19px;margin:16px 0 6px}
+.mail .mb .mh2{font-size:15.5px;margin:14px 0 4px}
+.mail .mb>.mh1:first-child,.mail .mb>.mh2:first-child{margin-top:2px}
+.mail .mb .mh1+p.ln,.mail .mb .mh2+p.ln{margin-top:0}
+.mail .mb .mh1 .lnk,.mail .mb .mh2 .lnk{color:inherit}
+.mail .mh .sender{flex:0 1 auto}
+.mail .mh .mt{margin-left:auto}
+.mail .lnk{word-break:break-word}
+a.lnk.chiplink{display:inline-block;text-decoration:none;font-size:12px;line-height:18px;padding:0 7px;border-radius:9px;background:var(--acbg);vertical-align:1px;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+a.lnk.chiplink:hover{background:color-mix(in srgb,var(--ac) 26%,transparent)}
+.chip.ext{background:color-mix(in srgb,var(--me) 16%,transparent);color:var(--me)}
+.mail .mh .av.xs{width:24px;height:24px}
+.mail.mine{background:color-mix(in srgb,var(--ac) 9%,var(--surf))}
+.mail.me::before{content:"";position:absolute;left:2px;top:10px;bottom:10px;width:3px;border-radius:2px;background:var(--me)}
+.quoted{margin-top:8px}
+.quoted summary{cursor:pointer;color:var(--mu);font-size:12px;width:max-content;list-style:none;border-radius:6px;padding:2px 6px;margin-left:-6px}
+.quoted summary::before{content:"\25B8  "}
+.quoted[open] summary::before{content:"\25BE  "}
+.quoted summary:hover{background:color-mix(in srgb,var(--tx) 6%,transparent)}
+.quoted .mb{font-size:13px;color:var(--mu);border-left:3px solid var(--sb);padding-left:10px;margin-top:4px}
+.tnote{color:var(--mu);font-size:13px;padding:2px 0 10px}
+.tnote.failed{color:var(--me)}
+.tnote.loading::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ac);margin-right:8px;vertical-align:1px;animation:pulse 1s ease-in-out infinite alternate}
+@keyframes pulse{from{opacity:.25}to{opacity:1}}
+.linkbtn{background:none;border:0;padding:0;color:var(--ac);font:inherit;cursor:pointer}
+.linkbtn:hover{text-decoration:underline}
+.acc .note{padding:0 14px 6px 52px}
+.acc .mails{padding:2px 10px 4px;white-space:normal}
+.acc .mails .mail{background:color-mix(in srgb,var(--tx) 4%,transparent)}
+.acc .mails .mail.mine{background:color-mix(in srgb,var(--ac) 10%,transparent)}
+#toast{position:fixed;left:50%;bottom:44px;transform:translate(-50%,8px);background:var(--surf2);color:var(--tx);padding:6px 14px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .15s,transform .15s}
+#toast.show{opacity:1;transform:translate(-50%,0)}
+
+/* Today: a column of the day's meetings beside the conversation (wide
+   windows), else a one-line strip under the bar. */
+.today{width:288px;flex:none;background:var(--side);padding:14px 12px 12px;overflow:auto;border-radius:14px 0 0 0}
+.tdh{display:flex;align-items:baseline;gap:8px;padding:0 4px 10px}
+.tdh b{font-size:16px;font-weight:650}
+.tdh span{color:var(--mu);font-size:13px}
+.tdl{width:7px;height:7px;border-radius:50%;background:var(--ac);align-self:center;animation:pulse 1s ease-in-out infinite alternate}
+.today .tnote{padding:2px 4px 10px}
+.tsub{color:var(--mu);font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;padding:14px 4px 6px}
+.tsub span{text-transform:none;letter-spacing:0;font-weight:500;margin-left:4px}
+.allday{background:var(--surf);border-radius:10px;padding:6px 12px;margin:0 0 8px;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ev{display:flex;gap:12px;align-items:flex-start;padding:10px 12px;border-radius:10px;margin-bottom:8px;background:var(--surf)}
+.ev.live{background:var(--acbg)}
+.ev.next{background:color-mix(in srgb,var(--ac) 8%,var(--surf))}
+.ev.past{opacity:.5}
+.ev.tent{background:color-mix(in srgb,var(--surf) 55%,transparent)}
+.ev.free{background:color-mix(in srgb,var(--surf) 55%,transparent)}
+.ev.free .evn{color:var(--mu);font-weight:500}
+.ev.rem{cursor:pointer}
+.ev.rem:hover{background:var(--surf2)}
+.evt{width:64px;flex:none;display:flex;flex-direction:column;font-size:13px;font-variant-numeric:tabular-nums;line-height:1.35;white-space:nowrap}
+.evt small{color:var(--mu);font-size:12px}
+.evb{flex:1;min-width:0}
+.evn{font-size:14px;font-weight:600;line-height:1.35;overflow-wrap:anywhere}
+.evm{color:var(--mu);font-size:12.5px;line-height:1.4;margin-top:1px;overflow-wrap:anywhere}
+.rel{color:var(--ac);font-weight:600}
+.evnone{color:var(--mu);font-size:13px;padding:6px 10px}
+.nowline{position:relative;height:0;border-top:1.5px solid var(--ac);margin:6px 0 14px 4px}
+.nowline::before{content:"";position:absolute;left:-4px;top:-5px;width:8px;height:8px;border-radius:50%;background:var(--ac)}
+.nowline span{position:absolute;right:0;top:-9px;font-size:11px;line-height:16px;padding:0 6px;border-radius:8px;background:var(--side);color:var(--ac);font-variant-numeric:tabular-nums}
+.evs.tmr .ev{padding-top:8px;padding-bottom:8px}
+.join{flex:none;align-self:center;border:0;border-radius:8px;padding:4px 10px;font-family:inherit;font-size:12px;font-weight:600;line-height:1.4;cursor:pointer;background:color-mix(in srgb,var(--tx) 12%,transparent);color:var(--tx)}
+.join:hover{filter:brightness(1.15)}
+.join.pri{background:var(--ac);color:var(--win)}
+.nextbar{display:flex;align-items:center;gap:8px;margin:0 16px 8px;padding:6px 8px 6px 12px;border-radius:10px;background:var(--surf);font-size:13px;flex:none;white-space:nowrap;min-width:0}
+.nextbar[hidden]{display:none}
+.nbl{color:var(--ac);font-weight:650;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+.nbt{color:var(--mu);font-variant-numeric:tabular-nums}
+.nbn{font-weight:600;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
+.nextbar .rel{margin-right:auto}
+@media (prefers-reduced-motion:reduce){.tdl,.tnote.loading::before{animation:none}}

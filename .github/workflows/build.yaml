@@ -49,7 +49,7 @@ jobs:
           VERSION_NUMBER: ${{ inputs.version_number }}
           # Conditionally enable UIAccess feature for Windows.
           FEATURES: ${{ matrix.platform == 'windows-latest' && inputs.enable_ui_access && '--features ui_access' || '' }}
-          # Include `wm-watcher` when building for Windows.
+          # Include `wm-watcher` and `notifications` when building for Windows.
           SCOPE: ${{ matrix.platform == 'windows-latest' && '--workspace' || '' }}
         shell: bash
         run: cargo build --locked --release --target ${{ matrix.target }} $SCOPE $FEATURES
@@ -63,7 +63,7 @@ jobs:
 
           # Move build artifacts. Suppress errors for missing platform-specific binaries.
           mv "$SOURCE_DIR"/glazewm{,-cli} \
-            "$SOURCE_DIR"/glazewm{,-cli,-watcher}.exe \
+            "$SOURCE_DIR"/glazewm{,-cli,-watcher,-notifications}.exe \
             "$UPLOAD_DIR/" 2>/dev/null || true
 
       - uses: actions/upload-artifact@v6
