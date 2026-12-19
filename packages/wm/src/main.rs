@@ -188,6 +188,7 @@ mod ipc_server;
 mod models;
 mod pending_sync;
 mod scratchpads;
+mod session;
 mod sys_tray;
 mod traits;
 mod user_config;
@@ -348,6 +349,9 @@ async fn start_wm(
     // so it commits even while the cursor rests.
     let drag_preview_deadline = wm.state.drag_preview_deadline();
 
+    // Wakes the loop when a debounced session save is due.
+    let session_save_deadline = wm.state.session.deadline();
+
     let res = tokio::select! {
       _ = signal::ctrl_c() => {
         tracing::info!("Received SIGINT signal.");
@@ -395,6 +399,12 @@ async fn start_wm(
         if drag_preview_deadline.is_some() =>
       {
         wm.process_drag_preview_tick(&config)
+      },
+      () = sleep_until_deadline(session_save_deadline),
+        if session_save_deadline.is_some() =>
+      {
+        wm.state.save_session_if_due();
+        Ok(())
       },
       _ = cleanup_interval.tick() => {
         if wm.state.is_paused {

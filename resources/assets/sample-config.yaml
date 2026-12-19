@@ -80,6 +80,15 @@ general:
   # - 'false': Only show windows from the currently shown workspaces.
   show_all_in_taskbar: false
 
+  # Whether to put everything back as it was when GlazeWM is restarted
+  # within the same login session (e.g. after an update, a crash or
+  # `wm-exit`): workspaces and the monitors they're on, layouts and sizes,
+  # floating, fullscreen and minimized windows, sticky windows, zoom,
+  # scratchpads (hidden ones stay hidden) and focus. The state is saved to
+  # `session-state.json` next to this config file. It's not used after a
+  # restart of the computer or a new login.
+  restore_session: true
+
 gaps:
   # Whether to scale the gaps with the DPI of the monitor.
   scale_with_dpi: true

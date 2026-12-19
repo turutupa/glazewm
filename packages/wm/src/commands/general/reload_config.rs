@@ -32,6 +32,9 @@ pub fn reload_config(
   // Re-evaluate user config file and set its values in state.
   config.reload()?;
 
+  // `general.restore_session` may have been turned on or off.
+  state.session.configure(config);
+
   update_scratchpads_on_reload(state, config);
 
   // A drag in progress continues without preview once it's turned off.

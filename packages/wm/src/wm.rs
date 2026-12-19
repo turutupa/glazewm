@@ -310,6 +310,10 @@ impl WindowManager {
       Self::run_hooks(state, config)?;
     }
 
+    // Commands can change what's saved with the session without anything
+    // to sync (e.g. a scratchpad's remembered placement).
+    state.session.mark_dirty();
+
     if state.pending_sync.has_changes() {
       platform_sync(state, config)?;
     }
@@ -1093,6 +1097,11 @@ impl WindowManager {
     ) {
       tracing::warn!("Failed to run shutdown commands: {:?}", err);
     }
+
+    // Save the session as it is now, before the windows are shown on
+    // drop, and wait until it's written.
+    self.state.save_session();
+    self.state.session.finish();
 
     // Emit remaining WM events before exiting.
     while let Ok(wm_event) = self.event_rx.try_recv() {

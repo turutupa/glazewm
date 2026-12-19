@@ -1,5 +1,5 @@
 use std::{
-  collections::{HashSet, VecDeque},
+  collections::{HashMap, HashSet, VecDeque},
   time::Instant,
 };
 
@@ -20,7 +20,8 @@ use crate::{
     container::set_focused_descendant,
     general::{platform_sync, PendingLaunch},
     monitor::{add_monitor, move_bounded_workspaces_to_new_monitor},
-    window::{manage_window, unmanage_window},
+    scratchpad::hide_restored_scratchpad,
+    window::{check_is_manageable, manage_window, unmanage_window},
   },
   cursor::CursorState,
   drag_preview::DragPreview,
@@ -31,6 +32,10 @@ use crate::{
   },
   pending_sync::PendingSync,
   scratchpads::{ScratchpadEntry, Scratchpads},
+  session::{
+    capture_snapshot, handle_of, restore_snapshot, LiveWindow,
+    SessionPersistence, SessionSnapshot,
+  },
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
 };
@@ -123,6 +128,9 @@ pub struct WmState {
   /// Live reflow preview of the tiling window being dragged, if any.
   pub drag_preview: Option<DragPreview>,
 
+  /// Saving of the state for the next start (`general.restore_session`).
+  pub session: SessionPersistence,
+
   /// What the focus hooks read when they last ran, or `None` if they
   /// have to run after the next event or command (see
   /// `focus_hooks_due`).
@@ -168,6 +176,7 @@ impl WmState {
       disconnected_monitors: DisconnectedMonitors::default(),
       cursor: CursorState::default(),
       drag_preview: None,
+      session: SessionPersistence::default(),
       focus_hook_inputs: None,
       has_initialized: false,
       event_tx,
@@ -196,11 +205,24 @@ impl WmState {
       }
     }
 
-    // Manage windows in reverse z-order (bottom to top). This helps to
-    // preserve the original stacking order.
-    for native_window in
-      self.dispatcher.visible_windows()?.into_iter().rev()
-    {
+    let visible_windows = self.dispatcher.visible_windows()?;
+
+    // Restore the previous session's windows (`general.restore_session`).
+    self.session.configure(config);
+    let saved_focus_id = self.session.load().and_then(|snapshot| {
+      self.restore_session(snapshot, &visible_windows, config)
+    });
+
+    // Manage the other windows in reverse z-order (bottom to top). This
+    // helps to preserve the original stacking order.
+    for native_window in visible_windows.into_iter().rev() {
+      let is_restored = self.window_from_native(&native_window).is_some()
+        || self.scratchpads.stashed_by_native(&native_window).is_some();
+
+      if is_restored {
+        continue;
+      }
+
       let nearest_workspace = self
         .nearest_monitor(&native_window)
         .and_then(|m| m.displayed_workspace());
@@ -215,9 +237,13 @@ impl WmState {
       }
     }
 
-    let container_to_focus = focused_window
-      .and_then(|focused_window| {
-        self.window_from_native(&focused_window).map(Into::into)
+    let container_to_focus = saved_focus_id
+      .and_then(|id| self.container_by_id(id))
+      .filter(|container| container.as_window_container().is_ok())
+      .or_else(|| {
+        focused_window.and_then(|focused_window| {
+          self.window_from_native(&focused_window).map(Into::into)
+        })
       })
       .or_else(|| self.windows().pop().map(Into::into))
       .or_else(|| self.workspaces().pop().map(Into::into))
@@ -239,6 +265,123 @@ impl WmState {
     self.has_initialized = true;
 
     Ok(())
+  }
+
+  /// Restores a saved session at startup, before any window is managed
+  /// (see `restore_snapshot`).
+  ///
+  /// Restored windows don't run their `on: manage` window rules again:
+  /// their saved state is the result of those rules plus whatever the
+  /// user changed since, which running them again would undo (and a
+  /// `run_once` rule would run twice). Rules they already ran stay done,
+  /// unless they were changed in the config meanwhile.
+  ///
+  /// Returns the ID of the window that was focused, to focus it again
+  /// once every window is managed.
+  fn restore_session(
+    &mut self,
+    snapshot: SessionSnapshot,
+    visible_windows: &[NativeWindow],
+    config: &UserConfig,
+  ) -> Option<Uuid> {
+    let mut live_windows = HashMap::new();
+
+    for native in visible_windows {
+      let Some(handle) = handle_of(native.id()) else {
+        continue;
+      };
+
+      let Ok(Some(properties)) = check_is_manageable(native) else {
+        continue;
+      };
+
+      let Ok(process_id) = native.process_id() else {
+        continue;
+      };
+
+      live_windows.insert(
+        handle,
+        LiveWindow {
+          native: native.clone(),
+          properties,
+          process_id,
+        },
+      );
+    }
+
+    let focused_window_id = snapshot.focused_window_id;
+
+    let fallback_monitor = self
+      .dispatcher
+      .primary_display()
+      .ok()
+      .and_then(|display| self.monitor_from_native(&display));
+
+    restore_snapshot(
+      snapshot,
+      &mut live_windows,
+      fallback_monitor,
+      self,
+      config,
+    );
+
+    // The OS might have put a window on another monitor than the one it's
+    // restored to, so adjustments might need to be made because of DPI.
+    for window in self.windows() {
+      let has_dpi_difference = self
+        .nearest_monitor(&window.native())
+        .is_some_and(|monitor| {
+          monitor
+            .has_dpi_difference(&window.clone().into())
+            .unwrap_or(false)
+        });
+
+      if has_dpi_difference {
+        window.set_has_pending_dpi_adjustment(true);
+      }
+    }
+
+    // Scratchpads that were hidden are hidden again. They were shown when
+    // the WM exited (or by the watcher, if it crashed).
+    let hidden_scratchpads = self
+      .scratchpads
+      .entries()
+      .iter()
+      .filter_map(|entry| entry.stashed.clone())
+      .collect::<Vec<_>>();
+
+    for window in &hidden_scratchpads {
+      hide_restored_scratchpad(window, self, config);
+    }
+
+    tracing::info!(
+      "Restored the saved session: {} windows, {} hidden scratchpads.",
+      self.windows().len(),
+      hidden_scratchpads.len()
+    );
+
+    focused_window_id
+  }
+
+  /// Saves the session if a debounced save is due (see `SaveSchedule`).
+  pub fn save_session_if_due(&mut self) {
+    if self.session.take_due(Instant::now()) {
+      self.save_session();
+    }
+  }
+
+  /// Saves the session now. The snapshot is taken here, and written to
+  /// disk by the session writer thread.
+  pub fn save_session(&mut self) {
+    let Some(session_key) = self.session.session_key() else {
+      return;
+    };
+
+    let snapshot = capture_snapshot(self, session_key, &|native| {
+      native.process_id().ok()
+    });
+
+    self.session.save(snapshot);
   }
 
   pub fn monitors(&self) -> Vec<Monitor> {
@@ -812,6 +955,12 @@ impl WmState {
       .into_iter()
       .partition::<Vec<_>, _>(|window| !window.native().is_valid());
 
+    // Nothing here is synced right away, so a removal is saved with the
+    // session from here.
+    if !invalid_windows.is_empty() {
+      self.session.mark_dirty();
+    }
+
     for window in invalid_windows {
       tracing::info!("Removing invalid window: {}", window);
       unmanage_window(window, self)?;
@@ -827,6 +976,7 @@ impl WmState {
         entry.name
       );
       self.emit_stashed_window_removed(&entry);
+      self.session.mark_dirty();
     }
 
     // Forget released scratchpad windows that are no longer managed. The

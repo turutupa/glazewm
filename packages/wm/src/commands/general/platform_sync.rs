@@ -191,6 +191,10 @@ pub fn platform_sync(
 
   state.pending_sync.clear();
 
+  // Whatever was synced is saved with the session soon. This is the only
+  // cost per sync: nothing at all while a save is already pending.
+  state.session.mark_dirty();
+
   Ok(())
 }
 

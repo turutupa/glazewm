@@ -317,6 +317,11 @@ pub struct GeneralConfig {
 
   /// Affects which windows get shown in the native Windows taskbar.
   pub show_all_in_taskbar: bool,
+
+  /// Whether the WM saves its state (workspaces, layouts, window states,
+  /// scratchpads and focus) while it runs, and puts it back when it's
+  /// restarted within the same login session.
+  pub restore_session: bool,
 }
 
 impl Default for GeneralConfig {
@@ -341,6 +346,7 @@ impl Default for GeneralConfig {
         }
       },
       show_all_in_taskbar: false,
+      restore_session: true,
     }
   }
 }
@@ -1206,6 +1212,22 @@ mod tests {
     assert_eq!(grab_and_move.modifier, GrabAndMoveModifier::Alt);
     assert!(grab_and_move.resize);
     assert!(!config.general.drag_preview);
+  }
+
+  #[test]
+  fn restore_session_defaults_to_on() {
+    assert!(GeneralConfig::default().restore_session);
+    assert!(parse("gaps: {}").general.restore_session);
+
+    let config =
+      parse(include_str!("../../../resources/assets/sample-config.yaml"));
+    assert!(config.general.restore_session);
+  }
+
+  #[test]
+  fn restore_session_can_be_turned_off() {
+    let config = parse("general:\n  restore_session: false\n");
+    assert!(!config.general.restore_session);
   }
 }
 

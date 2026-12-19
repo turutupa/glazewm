@@ -21,7 +21,9 @@ use crate::{
     window::update_window_state,
     workspace::deactivate_workspace,
   },
-  models::{Container, NonTilingWindow, WindowContainer, Workspace},
+  models::{
+    Container, Monitor, NonTilingWindow, WindowContainer, Workspace,
+  },
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
   wm_state::WmState,
@@ -94,7 +96,7 @@ pub fn hide_scratchpad(
   let is_sliding_out = false;
 
   if !is_sliding_out {
-    hide_native_window(&window, &workspace, state, config);
+    hide_native_window(&window, workspace.monitor(), state, config);
   }
 
   detach_container(window.clone().into())?;
@@ -281,11 +283,27 @@ fn slide_out_drawer(
   true
 }
 
-/// Hides the native window with the configured hide method. Failures are
-/// logged, since the window might already be gone.
+/// Hides a scratchpad window that was hidden in the previous session and
+/// is restored hidden (see `restore_session`), without an animation.
+///
+/// The window isn't in the container tree. It's hidden where it is, with
+/// the configured hide method (in the corner of its nearest monitor for
+/// `HideMethod::PlaceInCorner`).
+pub fn hide_restored_scratchpad(
+  window: &NonTilingWindow,
+  state: &WmState,
+  config: &UserConfig,
+) {
+  let monitor = state.nearest_monitor(&window.native());
+  hide_native_window(window, monitor, state, config);
+}
+
+/// Hides the native window with the configured hide method, where the
+/// `HideMethod::PlaceInCorner` method uses a corner of `monitor`. Failures
+/// are logged, since the window might already be gone.
 fn hide_native_window(
   window: &NonTilingWindow,
-  workspace: &Workspace,
+  monitor: Option<Monitor>,
   state: &WmState,
   // LINT: `config` is only used on Windows.
   #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
@@ -307,14 +325,12 @@ fn hide_native_window(
     }
   }
 
-  let Some((monitor, hide_corner)) =
-    workspace.monitor().and_then(|monitor| {
-      state
-        .monitors_by_hide_corner()
-        .into_iter()
-        .find(|(other, _)| other.id() == monitor.id())
-    })
-  else {
+  let Some((monitor, hide_corner)) = monitor.and_then(|monitor| {
+    state
+      .monitors_by_hide_corner()
+      .into_iter()
+      .find(|(other, _)| other.id() == monitor.id())
+  }) else {
     warn!("No monitor to hide scratchpad window on.");
     return;
   };

@@ -39,7 +39,7 @@ GlazeWM lets you easily organize windows and adjust their layout on the fly by u
 
 ## What's added in this branch
 
-Everything below is off by default or only runs when you use its command, so an existing config behaves as before. The [sample config](resources/assets/sample-config.yaml) documents every option.
+Everything below is off by default or only runs when you use its command, so an existing config behaves as before. The exceptions are fixes and session restore, which is on by default and only changes what happens on a restart. The [sample config](resources/assets/sample-config.yaml) documents every option.
 
 | Feature | How to use it | Upstream PR |
 |---|---|---|
@@ -51,6 +51,7 @@ Everything below is off by default or only runs when you use its command, so an 
 | **Grab and move**: hold a modifier and drag a window from anywhere; right-drag resizes | `general.grab_and_move` | based on [#1407](https://github.com/glzr-io/glazewm/pull/1407) by @KhangHLe |
 | **Drag preview**: the other windows make room live while you drag a tiling window, like browser tabs | `general.drag_preview` | - |
 | **Monitor restore**: workspaces go back to their monitor when it's reconnected | automatic | based on [#1284](https://github.com/glzr-io/glazewm/pull/1284) by @durdn |
+| **Session restore**: a restart (new build, crash, `wm-exit`) keeps workspaces, layouts, window states, zoom and scratchpads as they were, hidden scratchpads included | `general.restore_session` (on by default) | - |
 | **Cursor jump per focus change**: e.g. follow window focus but not workspace switches; remember the cursor's place in each window | `general.cursor_jump.on_window_focus`, `on_workspace_focus`, `on_monitor_focus`, `remember_position`, `wm-set-cursor-jump`, `wm-set-focus-follows-cursor` | - |
 | **Edge-aware resize**: `resize-toward` moves a window's free edge the way the key points (a window on the right grows to the left); `resize` keeps a floating window against the workspace edge it touches, or resizes it around its center. Scratchpads keep their dock, panel or center | `resize-toward --direction <dir> [--step]`, `resize --width\|--height` | - |
 | **Focus or launch**: focus an app's window, or start it if it isn't running | `focus-or-launch --process <name> [--workspace <name>] <launch command>` | - |
@@ -177,7 +178,14 @@ general:
     # Whether to place the cursor back where it last was within a window,
     # instead of at its center.
     remember_position: false
+
+  # Whether a restart in the same Windows login session (a new build, a
+  # crash, or `wm-exit` and start) restores workspaces, layouts, window
+  # states, zoom and scratchpads (hidden ones stay hidden) as they were.
+  restore_session: true
 ```
+
+With `restore_session`, the state is saved to `session-state.json` next to the config file, at most every half second while it changes and once more on exit. It's only restored in the same login session (not after a reboot or sign-out), and only for windows that are still open. Restored windows don't run their `on: manage` window rules again; other windows are managed as usual. Turning the option off deletes the file.
 
 On a monitor change, the cursor goes to the focused window if it jumps on window focus, and otherwise to the center of the monitor. Focusing a workspace that's on another monitor counts as a monitor change.
 

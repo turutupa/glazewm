@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wm_platform::Rect;
 
@@ -14,7 +15,10 @@ pub const MAX_DISCONNECTED_MONITORS: usize = 16;
 /// reconnects.
 ///
 /// Fields that don't apply to the current platform are `None`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// Serializable, since it's also saved with the session (see
+/// `SessionSnapshot`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct MonitorIdentity {
   /// Stable UUID of the display (macOS only).
   pub device_uuid: Option<String>,

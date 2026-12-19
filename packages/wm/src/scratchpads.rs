@@ -3,6 +3,7 @@ use std::{
   time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wm_common::{
   InvokeResizeScratchpadCommand, InvokeScratchpadStep, ScratchpadPosition,
@@ -75,7 +76,21 @@ impl ScratchpadEntry {
 }
 
 /// Key under which a scratchpad's placement is remembered.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+///
+/// This and the other values that scratchpads remember are serializable,
+/// since they're saved with the session (see `SessionSnapshot`).
+#[derive(
+  Clone,
+  Debug,
+  Deserialize,
+  Eq,
+  Hash,
+  Ord,
+  PartialEq,
+  PartialOrd,
+  Serialize,
+)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum PlacementKey {
   /// A named scratchpad from the config.
   Name(String),
@@ -86,7 +101,7 @@ pub enum PlacementKey {
 
 /// A placement relative to a workspace, as fractions of its size, so that
 /// it fits workspaces of other sizes (e.g. on another monitor).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RelativePlacement {
   x: f32,
   y: f32,
@@ -145,7 +160,9 @@ impl RelativePlacement {
 ///
 /// An axis that wasn't resized is `None`, and keeps the configured or
 /// default size of the position, e.g. the height of a sidebar.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(
+  Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize,
+)]
 pub struct ResizedSize {
   width: Option<f32>,
   height: Option<f32>,
@@ -536,7 +553,7 @@ fn min_resized_length(total: i32, scale_factor: Option<f32>) -> i32 {
 }
 
 /// A scratchpad docked to an edge of the workspace with the keyboard.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Dock {
   /// The edge it's docked to, or `Center` once it's taken off an edge.
   pub edge: ScratchpadPosition,
@@ -1028,6 +1045,93 @@ impl Scratchpads {
     self.sizes.clear();
   }
 
+  /// Gets what the scratchpads remember besides their entries, to save
+  /// it with the session. Sorted, so that equal state gives an equal
+  /// result.
+  pub fn memory(&self) -> ScratchpadMemory {
+    let mut placements = self
+      .placements
+      .iter()
+      .map(|(key, placement)| (key.clone(), *placement))
+      .collect::<Vec<_>>();
+    placements.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    let mut docks = self
+      .docks
+      .iter()
+      .map(|(key, dock)| (key.clone(), *dock))
+      .collect::<Vec<_>>();
+    docks.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    let mut sizes = self
+      .sizes
+      .iter()
+      .map(|((key, position), size)| (key.clone(), *position, *size))
+      .collect::<Vec<_>>();
+    sizes.sort_by(|(key_a, position_a, _), (key_b, position_b, _)| {
+      key_a.cmp(key_b).then_with(|| {
+        position_rank(*position_a).cmp(&position_rank(*position_b))
+      })
+    });
+
+    let mut released = self.released.iter().copied().collect::<Vec<_>>();
+    released.sort();
+
+    ScratchpadMemory {
+      current: self.current,
+      placements,
+      docks,
+      sizes,
+      released,
+    }
+  }
+
+  /// Puts back what the scratchpads remembered in a previous session
+  /// (see `memory`), after their entries were added again.
+  ///
+  /// What was remembered for a window (an unnamed scratchpad's placement,
+  /// or a released window) is only kept if `has_window` returns `true`
+  /// for its ID, i.e. if the window was restored. Named scratchpads keep
+  /// theirs, which apply to whichever window they get next.
+  pub fn restore_memory(
+    &mut self,
+    memory: ScratchpadMemory,
+    has_window: impl Fn(Uuid) -> bool,
+  ) {
+    let keeps = |key: &PlacementKey| match key {
+      PlacementKey::Name(_) => true,
+      PlacementKey::Window(window_id) => has_window(*window_id),
+    };
+
+    for (key, placement) in memory.placements {
+      if keeps(&key) {
+        self.placements.insert(key, placement);
+      }
+    }
+
+    for (key, dock) in memory.docks {
+      if keeps(&key) {
+        self.docks.insert(key, dock);
+      }
+    }
+
+    for (key, position, size) in memory.sizes {
+      if keeps(&key) {
+        self.sizes.insert((key, position), size);
+      }
+    }
+
+    for window_id in memory.released {
+      if has_window(window_id) {
+        self.released.insert(window_id);
+      }
+    }
+
+    if let Some(current) = memory.current {
+      self.set_stash_current(current);
+    }
+  }
+
   /// Takes the hidden window of the given entry, which marks it as shown.
   pub fn take_stashed(
     &mut self,
@@ -1119,6 +1223,38 @@ impl Scratchpads {
 
     self.pending_launches = pending;
     expired.into_iter().map(|launch| launch.name).collect()
+  }
+}
+
+/// What `Scratchpads` remembers besides its entries, saved with the
+/// session (see `Scratchpads::memory`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ScratchpadMemory {
+  /// The stash's current window, if one was made current.
+  pub current: Option<Uuid>,
+
+  /// Placements that the user gave scratchpads.
+  pub placements: Vec<(PlacementKey, RelativePlacement)>,
+
+  /// Scratchpads docked to an edge.
+  pub docks: Vec<(PlacementKey, Dock)>,
+
+  /// Sizes that the user gave scratchpads at a position.
+  pub sizes: Vec<(PlacementKey, ScratchpadPosition, ResizedSize)>,
+
+  /// Windows that stopped being scratchpads because the user placed
+  /// them.
+  pub released: Vec<Uuid>,
+}
+
+/// Gets a rank of a position, to sort by.
+fn position_rank(position: ScratchpadPosition) -> u8 {
+  match position {
+    ScratchpadPosition::Center => 0,
+    ScratchpadPosition::Top => 1,
+    ScratchpadPosition::Bottom => 2,
+    ScratchpadPosition::Left => 3,
+    ScratchpadPosition::Right => 4,
   }
 }
 
