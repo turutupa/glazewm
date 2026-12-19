@@ -20,6 +20,7 @@ use wm_common::{
 };
 
 use crate::{
+  models::WindowContainer,
   traits::{CommonGetters, TilingDirectionGetters},
   user_config::UserConfig,
   wm::WindowManager,
@@ -177,12 +178,27 @@ impl IpcServer {
   ) -> anyhow::Result<ClientResponseData> {
     let response_data = match app_command {
       AppCommand::Query { command } => match command {
-        QueryCommand::Windows => {
+        QueryCommand::Windows {
+          include_hidden_scratchpads,
+        } => {
+          let hidden_scratchpads = if include_hidden_scratchpads {
+            wm.state
+              .scratchpads
+              .entries()
+              .iter()
+              .filter_map(|entry| entry.stashed.clone())
+              .map(WindowContainer::from)
+              .collect()
+          } else {
+            Vec::new()
+          };
+
           ClientResponseData::Windows(WindowsData {
             windows: wm
               .state
               .windows()
               .into_iter()
+              .chain(hidden_scratchpads)
               .map(|window| window.to_dto())
               .try_collect()?,
           })

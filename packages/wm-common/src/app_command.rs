@@ -127,7 +127,13 @@ pub enum QueryCommand {
   /// Outputs all monitors.
   Monitors,
   /// Outputs all windows.
-  Windows,
+  Windows {
+    /// Also outputs hidden scratchpad windows, which aren't part of the
+    /// container tree while hidden. Used by the watcher to restore them
+    /// if the WM crashes.
+    #[clap(long, action)]
+    include_hidden_scratchpads: bool,
+  },
   /// Outputs all active workspaces.
   Workspaces,
   /// Outputs whether the window manager is paused.

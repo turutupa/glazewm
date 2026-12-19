@@ -75,7 +75,10 @@ fn restore_windows(handles: Vec<isize>) {
 async fn query_initial_windows(
   client: &mut IpcClient,
 ) -> anyhow::Result<Vec<WindowDto>> {
-  let query_message = "query windows";
+  // Hidden scratchpad windows are included, since the WM can hide them
+  // while it starts (when it restores the previous session), before the
+  // watcher subscribes to window events.
+  let query_message = "query windows --include-hidden-scratchpads";
 
   client
     .send(query_message)
