@@ -135,11 +135,15 @@ pub struct MailMessage {
   pub body: String,
   /// The history it quotes, shown on request.
   pub quoted: String,
+  /// Whether the mail server marked it as from outside the
+  /// organization (its warning line is left out of the text).
+  pub external: bool,
 }
 
 impl MailMessage {
-  /// Builds a message from a full body, cut to `MAX_BODY_CHARS` and
-  /// split into new text and quoted history.
+  /// Builds a message from a full body, cut to `MAX_BODY_CHARS`, with
+  /// safe-link redirects unwrapped and an "external email" warning line
+  /// taken out, split into new text and quoted history.
   #[must_use]
   pub fn new(
     sender: String,
@@ -151,14 +155,79 @@ impl MailMessage {
       Some((end, _)) => &body[..end],
       None => body,
     };
-    let (body, quoted) = split_body(body);
+    let body = unwrap_safe_links(body);
+    let (body, external) = strip_external_banner(&body);
+    let (body, quoted) = split_body(&body);
     Self {
       sender,
       from_me,
       time_ms,
       body,
       quoted,
+      external,
     }
+  }
+}
+
+/// Matches Microsoft Defender "safe links": redirects that wrap every
+/// link of a mail.
+static SAFE_LINK: LazyLock<Regex> = LazyLock::new(|| {
+  Regex::new(
+    r"(?i)https?://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.safelinks\.protection\.outlook\.com/?\?[^\s<>]*",
+  )
+  .expect("valid regex")
+});
+
+/// Replaces safe-link redirects with the links they wrap; a redirect
+/// that wraps no web link is kept.
+#[must_use]
+pub fn unwrap_safe_links(text: &str) -> String {
+  SAFE_LINK
+    .replace_all(text, |caps: &regex::Captures<'_>| {
+      let link = &caps[0];
+      let query = link.split_once('?').map_or("", |(_, query)| query);
+      url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "url")
+        .map(|(_, target)| target.into_owned())
+        .filter(|target| {
+          url::Url::parse(target)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        })
+        .unwrap_or_else(|| link.to_string())
+    })
+    .into_owned()
+}
+
+/// Longest warning line mail servers put at the top of outside mail.
+const MAX_BANNER_CHARS: usize = 250;
+
+/// Takes out the warning line mail servers put at the top of mail from
+/// outside the organization ("External email: Use caution opening
+/// links or attachments").
+///
+/// Returns the rest of the body and whether there was one.
+#[must_use]
+pub fn strip_external_banner(body: &str) -> (String, bool) {
+  let mut lines = body.lines().skip_while(|line| line.trim().is_empty());
+  let Some(first) = lines.next().map(str::trim) else {
+    return (body.to_string(), false);
+  };
+
+  let lower = first.to_lowercase();
+  let opener = ["external", "[external]", "caution", "[caution]"]
+    .iter()
+    .any(|start| lower.starts_with(start));
+  let banner = first.chars().count() <= MAX_BANNER_CHARS
+    && opener
+    && (lower.contains("caution")
+      || lower.contains("originated outside")
+      || lower.contains("outside of the organization")
+      || lower.contains("outside your organization"));
+
+  if banner {
+    (lines.collect::<Vec<_>>().join("\n"), true)
+  } else {
+    (body.to_string(), false)
   }
 }
 
@@ -349,6 +418,48 @@ mod tests {
     assert_eq!(
       (message.body.as_str(), message.quoted.as_str()),
       ("Hi", "From: Bo Sample")
+    );
+  }
+
+  #[test]
+  fn unwraps_safe_links() {
+    let wrapped = "See the portal (portal.example.com \
+      <https://nam11.safelinks.protection.outlook.com/?url=https%3A%2F%2Fportal.example.com%2Fa%3Fb%3D1&data=05%7C02&reserved=0> )";
+    assert_eq!(
+      unwrap_safe_links(wrapped),
+      "See the portal (portal.example.com <https://portal.example.com/a?b=1> )"
+    );
+
+    let not_web = "https://eur01.safelinks.protection.outlook.com/?url=javascript%3Aalert(1)&data=1";
+    assert_eq!(unwrap_safe_links(not_web), not_web, "only web links");
+    assert_eq!(
+      unwrap_safe_links("https://example.com/?url=x"),
+      "https://example.com/?url=x"
+    );
+  }
+
+  #[test]
+  fn takes_out_external_warnings() {
+    let body = "\r\nExternal email: Use caution opening links or attachments\r\n\r\nHello Sam,";
+    assert_eq!(
+      strip_external_banner(body),
+      ("\nHello Sam,".to_string(), true)
+    );
+
+    let message = MailMessage::new("Ann Example".into(), false, 1, body);
+    assert!(message.external);
+    assert_eq!(message.body, "Hello Sam,");
+
+    let caution =
+      "CAUTION: This email originated outside of the organization.\nHi";
+    assert_eq!(strip_external_banner(caution), ("Hi".to_string(), true));
+
+    let normal =
+      "We have an external caution sign to order.\nThat is all.";
+    assert!(!strip_external_banner(normal).1, "a sentence about it");
+    assert!(
+      !strip_external_banner("Hello\nExternal email: use caution").1,
+      "not first"
     );
   }
 

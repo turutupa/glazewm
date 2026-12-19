@@ -275,7 +275,17 @@ img.tile{object-fit:contain;background:transparent}
 /* Full mails read from classic Outlook: one card per message, newest
    first, full text, quoted history folded away. */
 .mail{position:relative;background:var(--surf);border-radius:10px;padding:12px 16px;margin-bottom:10px;cursor:auto}
-.mail .mb{color:color-mix(in srgb,var(--tx) 85%,var(--mu));font-size:14px;margin-top:6px}
+.mail .mb{color:color-mix(in srgb,var(--tx) 85%,var(--mu));font-size:14px;line-height:1.6;margin-top:8px;max-width:78ch}
+.mail .mb p.ln+p.ln{margin-top:10px}
+.mail .mb li{margin:4px 0}
+.mail .mb b{font-weight:650}
+.mail .mb b.mhead{display:block;margin-top:6px;font-size:12px;letter-spacing:.06em;color:var(--mu)}
+.mail .mh .sender{flex:0 1 auto}
+.mail .mh .mt{margin-left:auto}
+.mail .lnk{word-break:break-word}
+a.lnk.chiplink{display:inline-block;text-decoration:none;font-size:12px;line-height:18px;padding:0 7px;border-radius:9px;background:var(--acbg);vertical-align:1px;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+a.lnk.chiplink:hover{background:color-mix(in srgb,var(--ac) 26%,transparent)}
+.chip.ext{background:color-mix(in srgb,var(--me) 16%,transparent);color:var(--me)}
 .mail .mh .av.xs{width:24px;height:24px}
 .mail.mine{background:color-mix(in srgb,var(--ac) 9%,var(--surf))}
 .mail.me::before{content:"";position:absolute;left:2px;top:10px;bottom:10px;width:3px;border-radius:2px;background:var(--me)}

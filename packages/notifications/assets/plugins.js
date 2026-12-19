@@ -181,6 +181,57 @@
     note: function () { return "Only messages that notified you"; }
   };
 
+  /** Longest link text shown before it is shortened with "…". */
+  var LINK_CHARS = 48;
+
+  /** A link's text: no scheme or "www.", shortened when long. */
+  function linkLabel(url) {
+    var s = url.replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "");
+    return s.length > LINK_CHARS ? s.slice(0, LINK_CHARS - 1) + "…" : s;
+  }
+
+  /** A link's site, for the chip Outlook's "text <link>" becomes. */
+  function linkHost(url) {
+    var m = /^https?:\/\/(?:www\.)?([^\/?#:]+)/i.exec(url);
+    return m ? m[1] : linkLabel(url);
+  }
+
+  /** A link the page opens in the browser. */
+  function linkHtml(url, label, cls, esc) {
+    return '<a class="lnk' + (cls ? " " + cls : "") + '" href="#" data-url="' + esc(url) + '" title="' + esc(url) + '">' + esc(label) + "</a>";
+  }
+
+  /**
+   * Formats the plain text of a full email (Outlook's text form of a
+   * mail): a linked text's `<link>` becomes a small chip with the link's
+   * site, an address's `<mailto:…>` is dropped, long links are
+   * shortened, and capitalised labels ("IMPORTANT:") and headings are
+   * bold.
+   */
+  function formatMail(text, ctx) {
+    var me = (ctx.me || []).filter(Boolean);
+    var rules = [
+      // "site.com <https://site.com/…>": the site's name becomes the link.
+      [/([\w-]+(?:\.[\w-]+)+)\s*<(https?:\/\/[^\s<>]+)>/g, function (m) {
+        var host = linkHost(m[2]).toLowerCase(), word = m[1].toLowerCase();
+        if (host === word || host.endsWith("." + word) || word.endsWith("." + host)) { return linkHtml(m[2], m[1], "", ctx.esc); }
+        return ctx.esc(m[1]) + " " + linkHtml(m[2], linkHost(m[2]) + " ↗", "chiplink", ctx.esc);
+      }],
+      [/\s*<(https?:\/\/[^\s<>]+)>/g, function (m) { return " " + linkHtml(m[1], linkHost(m[1]) + " ↗", "chiplink", ctx.esc); }],
+      [/\s*<mailto:[^\s<>]+>/g, function () { return ""; }],
+      [/\bhttps?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/g, function (m) { return linkHtml(m[0], linkLabel(m[0]), "", ctx.esc); }],
+      [/^[A-Z][A-Z0-9 &\/'’-]{1,60}[A-Z0-9]$/g, function (m) { return '<b class="mhead">' + ctx.esc(m[0]) + "</b>"; }],
+      [/^[A-Z][A-Z0-9 &\/'’-]{1,40}:/g, function (m) { return "<b>" + ctx.esc(m[0]) + "</b>"; }],
+      [/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, function (m) { return m[1] + "<b>" + ctx.esc(m[2]) + "</b>"; }]
+    ];
+    if (me.length) {
+      rules.push([new RegExp("\\b(?:" + me.map(reEsc).join("|") + ")\\b", "gi"), function (m) {
+        return '<span class="men me">' + ctx.esc(m[0]) + "</span>";
+      }]);
+    }
+    return renderBlocks(text, function (t) { return tokenize(t, rules, ctx.esc); }, ctx.esc);
+  }
+
   /** Outlook: a mail conversation (one subject) is a card per mail
    *  with its sender; reminders are a meeting, its time and place. */
   var OUTLOOK = {
@@ -221,6 +272,7 @@
     // For tests.
     _blocks: blocks,
     _inlineList: inlineList,
-    _tokenize: tokenize
+    _tokenize: tokenize,
+    formatMail: formatMail
   };
 })();

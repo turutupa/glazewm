@@ -481,12 +481,12 @@
       var who = m.fromMe ? "You" : m.sender;
       var quoted = m.quoted
         ? '<details class="quoted" data-quote="' + esc(qkey) + '"' + (openQuotes[qkey] ? " open" : "") + "><summary>Quoted text</summary>" +
-          '<div class="mb">' + p.format(m.quoted, ctx) + "</div></details>"
+          '<div class="mb">' + GlznPlugins.formatMail(m.quoted, ctx) + "</div></details>"
         : "";
       return '<div class="mail' + (m.fromMe ? " mine" : "") + (GlznPlugins.mentionsMe(m.body, ctx.me) ? " me" : "") + '">' +
-        '<div class="mh solo">' + avatar(m.sender, personImage(g, m.sender), "xs") + '<b class="sender">' + esc(who) + "</b>" +
+        '<div class="mh solo">' + avatar(m.sender, personImage(g, m.sender), "xs") + '<b class="sender">' + esc(who) + "</b>" + (m.external ? '<span class="chip ext" title="From outside your organization: take care with its links and attachments">External</span>' : "") +
         '<span class="mt">' + esc(when(m.timeMs)) + "</span></div>" +
-        '<div class="mb">' + p.format(m.body, ctx) + "</div>" + quoted + "</div>";
+        '<div class="mb">' + GlznPlugins.formatMail(m.body, ctx) + "</div>" + quoted + "</div>";
     }).join("");
   }
 
