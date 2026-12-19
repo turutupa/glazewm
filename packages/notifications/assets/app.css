@@ -280,6 +280,12 @@ img.tile{object-fit:contain;background:transparent}
 .mail .mb li{margin:4px 0}
 .mail .mb b{font-weight:650}
 .mail .mb b.mhead{display:block;margin-top:6px;font-size:12px;letter-spacing:.06em;color:var(--mu)}
+.mail .mb .mh1,.mail .mb .mh2{color:var(--tx);font-weight:700;line-height:1.3;text-wrap:balance}
+.mail .mb .mh1{font-size:19px;margin:16px 0 6px}
+.mail .mb .mh2{font-size:15.5px;margin:14px 0 4px}
+.mail .mb>.mh1:first-child,.mail .mb>.mh2:first-child{margin-top:2px}
+.mail .mb .mh1+p.ln,.mail .mb .mh2+p.ln{margin-top:0}
+.mail .mb .mh1 .lnk,.mail .mb .mh2 .lnk{color:inherit}
 .mail .mh .sender{flex:0 1 auto}
 .mail .mh .mt{margin-left:auto}
 .mail .lnk{word-break:break-word}

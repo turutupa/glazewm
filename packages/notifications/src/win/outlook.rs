@@ -438,7 +438,13 @@ impl Session {
     let from_me = !self.me.is_empty()
       && sender.trim().eq_ignore_ascii_case(self.me.trim());
 
-    Ok(Some(MailMessage::new(sender, from_me, time_ms, &body)))
+    let message = MailMessage::new(sender, from_me, time_ms, &body);
+    // Plain-text mails have no HTML form (empty).
+    let html = item.get("HTMLBody").and_then(|html| html.text());
+    Ok(Some(match html {
+      Ok(html) if !html.trim().is_empty() => message.with_html(&html),
+      _ => message,
+    }))
   }
 
   /// Finds the toast's mail: in the inbox, then in the folders under it;

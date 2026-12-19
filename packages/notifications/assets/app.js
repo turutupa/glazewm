@@ -479,14 +479,19 @@
     return t.messages.slice().reverse().map(function (m, i) {
       var qkey = key + ":" + (count - 1 - i);
       var who = m.fromMe ? "You" : m.sender;
-      var quoted = m.quoted
+      // The HTML form's blocks keep headings and link text; the plain
+      // text is the fallback.
+      var body = m.blocks ? GlznPlugins.formatMailBlocks(m.blocks, ctx) : GlznPlugins.formatMail(m.body, ctx);
+      var quotedHtml = m.quotedBlocks ? GlznPlugins.formatMailBlocks(m.quotedBlocks, ctx)
+        : m.quoted ? GlznPlugins.formatMail(m.quoted, ctx) : "";
+      var quoted = quotedHtml
         ? '<details class="quoted" data-quote="' + esc(qkey) + '"' + (openQuotes[qkey] ? " open" : "") + "><summary>Quoted text</summary>" +
-          '<div class="mb">' + GlznPlugins.formatMail(m.quoted, ctx) + "</div></details>"
+          '<div class="mb">' + quotedHtml + "</div></details>"
         : "";
       return '<div class="mail' + (m.fromMe ? " mine" : "") + (GlznPlugins.mentionsMe(m.body, ctx.me) ? " me" : "") + '">' +
         '<div class="mh solo">' + avatar(m.sender, personImage(g, m.sender), "xs") + '<b class="sender">' + esc(who) + "</b>" + (m.external ? '<span class="chip ext" title="From outside your organization: take care with its links and attachments">External</span>' : "") +
         '<span class="mt">' + esc(when(m.timeMs)) + "</span></div>" +
-        '<div class="mb">' + GlznPlugins.formatMail(m.body, ctx) + "</div>" + quoted + "</div>";
+        '<div class="mb">' + body + "</div>" + quoted + "</div>";
     }).join("");
   }
 

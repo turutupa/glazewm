@@ -2137,6 +2137,7 @@ dependencies = [
  "anyhow",
  "clap",
  "home",
+ "kuchikiki",
  "quick-xml",
  "regex",
  "rusqlite",

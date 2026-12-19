@@ -11,6 +11,7 @@ mod icon_art;
 mod images;
 mod ipc;
 mod mail;
+mod mail_html;
 mod model;
 mod panel;
 mod settings;

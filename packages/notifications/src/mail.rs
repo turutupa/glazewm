@@ -8,6 +8,8 @@ use std::{fmt, sync::LazyLock};
 use regex::Regex;
 use serde::Serialize;
 
+use crate::mail_html::Block;
+
 /// Matches the reply and forward prefixes mail apps put before a
 /// subject, in several languages, and `[External]` tags; repeated
 /// prefixes (`RE: FW: …`) match as one.
@@ -19,7 +21,7 @@ static PREFIXES: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Lines from which the rest of a message is quoted history.
-static QUOTE_START: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static QUOTE_START: LazyLock<Regex> = LazyLock::new(|| {
   Regex::new(
     r"(?i)^(?:_{8,}|-{2,}\s*original message\s*-{2,}|(?:from|de|von|da|van):\s+\S.*|on\s.{4,200}\swrote:)$",
   )
@@ -27,7 +29,7 @@ static QUOTE_START: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Lines mail apps add as a signature.
-static SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
   Regex::new(
     r"(?i)^(?:get outlook for (?:ios|android|windows|mac)|sent from (?:my )?(?:iphone|ipad|android|phone|mobile|outlook|mail for windows)\b.*)$",
   )
@@ -138,12 +140,19 @@ pub struct MailMessage {
   /// Whether the mail server marked it as from outside the
   /// organization (its warning line is left out of the text).
   pub external: bool,
+  /// Its new text with its structure (headings, lists, links), when it
+  /// has an HTML form; the page shows this over `body`.
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub blocks: Vec<Block>,
+  /// The quoted history with its structure.
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub quoted_blocks: Vec<Block>,
 }
 
 impl MailMessage {
-  /// Builds a message from a full body, cut to `MAX_BODY_CHARS`, with
-  /// safe-link redirects unwrapped and an "external email" warning line
-  /// taken out, split into new text and quoted history.
+  /// Builds a message from a full plain-text body, cut to
+  /// `MAX_BODY_CHARS`, with safe-link redirects unwrapped and warning
+  /// lines taken out, split into new text and quoted history.
   #[must_use]
   pub fn new(
     sender: String,
@@ -156,7 +165,7 @@ impl MailMessage {
       None => body,
     };
     let body = unwrap_safe_links(body);
-    let (body, external) = strip_external_banner(&body);
+    let (body, external) = strip_banners(&body);
     let (body, quoted) = split_body(&body);
     Self {
       sender,
@@ -165,7 +174,21 @@ impl MailMessage {
       body,
       quoted,
       external,
+      blocks: Vec::new(),
+      quoted_blocks: Vec::new(),
     }
+  }
+
+  /// Adds the structure of the mail's HTML form, when it has readable
+  /// text.
+  #[must_use]
+  pub fn with_html(mut self, html: &str) -> Self {
+    if let Some(rich) = crate::mail_html::convert(html) {
+      self.external |= rich.external;
+      self.blocks = rich.blocks;
+      self.quoted_blocks = rich.quoted;
+    }
+    self
   }
 }
 
@@ -201,34 +224,56 @@ pub fn unwrap_safe_links(text: &str) -> String {
 /// Longest warning line mail servers put at the top of outside mail.
 const MAX_BANNER_CHARS: usize = 250;
 
-/// Takes out the warning line mail servers put at the top of mail from
-/// outside the organization ("External email: Use caution opening
-/// links or attachments").
+/// Tells whether `line` is a warning line mail servers put at the top
+/// of a mail: "External email: Use caution opening links or
+/// attachments" (and the like) for mail from outside the organization,
+/// or Outlook's "You don't often get email from …" tip.
 ///
-/// Returns the rest of the body and whether there was one.
+/// Returns `Some(true)` for an outside-mail warning, `Some(false)` for
+/// the tip, `None` for anything else.
 #[must_use]
-pub fn strip_external_banner(body: &str) -> (String, bool) {
-  let mut lines = body.lines().skip_while(|line| line.trim().is_empty());
-  let Some(first) = lines.next().map(str::trim) else {
-    return (body.to_string(), false);
-  };
+pub fn is_banner(line: &str) -> Option<bool> {
+  let line = line.trim();
+  if line.chars().count() > MAX_BANNER_CHARS {
+    return None;
+  }
 
-  let lower = first.to_lowercase();
+  let lower = line.to_lowercase();
+  if lower.starts_with("you don't often get email from")
+    || lower.starts_with("you don’t often get email from")
+  {
+    return Some(false);
+  }
+
   let opener = ["external", "[external]", "caution", "[caution]"]
     .iter()
     .any(|start| lower.starts_with(start));
-  let banner = first.chars().count() <= MAX_BANNER_CHARS
-    && opener
+  let external = opener
     && (lower.contains("caution")
       || lower.contains("originated outside")
       || lower.contains("outside of the organization")
       || lower.contains("outside your organization"));
+  external.then_some(true)
+}
 
-  if banner {
-    (lines.collect::<Vec<_>>().join("\n"), true)
-  } else {
-    (body.to_string(), false)
+/// Takes out the warning lines at the top of a mail (see `is_banner`).
+///
+/// Returns the rest of the body and whether one was an outside-mail
+/// warning.
+#[must_use]
+pub fn strip_banners(body: &str) -> (String, bool) {
+  let mut lines: Vec<&str> = body.lines().collect();
+  let mut external = false;
+  while let Some(first) =
+    lines.iter().position(|line| !line.trim().is_empty())
+  {
+    let Some(outside) = is_banner(lines[first]) else {
+      break;
+    };
+    external |= outside;
+    lines.drain(..=first);
   }
+  (lines.join("\n"), external)
 }
 
 /// Puts a conversation's messages in order, oldest first, without
@@ -441,10 +486,7 @@ mod tests {
   #[test]
   fn takes_out_external_warnings() {
     let body = "\r\nExternal email: Use caution opening links or attachments\r\n\r\nHello Sam,";
-    assert_eq!(
-      strip_external_banner(body),
-      ("\nHello Sam,".to_string(), true)
-    );
+    assert_eq!(strip_banners(body), ("\nHello Sam,".to_string(), true));
 
     let message = MailMessage::new("Ann Example".into(), false, 1, body);
     assert!(message.external);
@@ -452,15 +494,21 @@ mod tests {
 
     let caution =
       "CAUTION: This email originated outside of the organization.\nHi";
-    assert_eq!(strip_external_banner(caution), ("Hi".to_string(), true));
+    assert_eq!(strip_banners(caution), ("Hi".to_string(), true));
 
     let normal =
       "We have an external caution sign to order.\nThat is all.";
-    assert!(!strip_external_banner(normal).1, "a sentence about it");
+    assert!(!strip_banners(normal).1, "a sentence about it");
     assert!(
-      !strip_external_banner("Hello\nExternal email: use caution").1,
+      !strip_banners("Hello\nExternal email: use caution").1,
       "not first"
     );
+
+    let both = "You don't often get email from a@example.com. Learn why this \
+                is important <https://aka.ms/x>\nExternal email: Use caution\nHi";
+    assert_eq!(strip_banners(both), ("Hi".to_string(), true));
+    let tip_only = "You don't often get email from a@example.com.\nHi";
+    assert_eq!(strip_banners(tip_only), ("Hi".to_string(), false));
   }
 
   #[test]

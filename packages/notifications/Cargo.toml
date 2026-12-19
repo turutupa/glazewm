@@ -17,6 +17,8 @@ tauri-winres = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 home = { workspace = true }
+# Reads mails' HTML for their structure (already in the tree through wry).
+kuchikiki = "0.8.8-speedreader"
 quick-xml = "0.42.0"
 regex = { workspace = true }
 serde = { workspace = true }

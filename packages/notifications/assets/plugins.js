@@ -232,6 +232,55 @@
     return renderBlocks(text, function (t) { return tokenize(t, rules, ctx.esc); }, ctx.esc);
   }
 
+  /** Escapes text and marks the user's own names in it. */
+  function markMe(text, ctx) {
+    var me = (ctx.me || []).filter(Boolean);
+    if (!me.length) { return ctx.esc(text); }
+    return tokenize(text, [[new RegExp("\\b(?:" + me.map(reEsc).join("|") + ")\\b", "gi"), function (m) {
+      return '<span class="men me">' + ctx.esc(m[0]) + "</span>";
+    }]], ctx.esc);
+  }
+
+  /** One span of a mail block: its text, bold or italic, or a link. */
+  function spanHtml(s, ctx) {
+    var html;
+    if (s.href) {
+      var label = /^\s*(https?:\/\/|www\.)/i.test(s.text) ? linkLabel(s.text.trim()) : s.text;
+      html = linkHtml(s.href, label, "", ctx.esc);
+    } else {
+      html = markMe(s.text, ctx).replace(/\n/g, "<br>");
+    }
+    if (s.bold) { html = "<b>" + html + "</b>"; }
+    if (s.italic) { html = "<i>" + html + "</i>"; }
+    return html;
+  }
+
+  /**
+   * Renders a full email's blocks (from its HTML form): headings,
+   * paragraphs, lists and quotes, with real link text and no other
+   * decoration.
+   */
+  function formatMailBlocks(blocks, ctx) {
+    var out = "", list = false;
+    blocks.forEach(function (b) {
+      var inner = b.spans.map(function (s) { return spanHtml(s, ctx); }).join("");
+      if (b.kind === "li") {
+        if (!list) { out += "<ul>"; list = true; }
+        out += "<li>" + inner + "</li>";
+        return;
+      }
+      if (list) { out += "</ul>"; list = false; }
+      if (b.kind === "h1" || b.kind === "h2") {
+        out += '<div class="m' + b.kind + '">' + inner + "</div>";
+      } else if (b.kind === "quote") {
+        out += "<blockquote>" + inner + "</blockquote>";
+      } else {
+        out += '<p class="ln">' + inner + "</p>";
+      }
+    });
+    return list ? out + "</ul>" : out;
+  }
+
   /** Outlook: a mail conversation (one subject) is a card per mail
    *  with its sender; reminders are a meeting, its time and place. */
   var OUTLOOK = {
@@ -273,6 +322,7 @@
     _blocks: blocks,
     _inlineList: inlineList,
     _tokenize: tokenize,
-    formatMail: formatMail
+    formatMail: formatMail,
+    formatMailBlocks: formatMailBlocks
   };
 })();

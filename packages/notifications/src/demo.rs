@@ -224,6 +224,25 @@ pub fn thread(query: &MailQuery) -> ThreadState {
               3. A shared dinner on the Tuesday evening.\n\n\
               Let me know by Friday if any of this does not work for you, \
               so I can book the rooms in time.\n\nThanks,";
+  // The newest mail also has an HTML form, so its headings and link
+  // text show as Outlook would give them.
+  let html = format!(
+    "<div style=\"font-size:15px\">\
+     <p style=\"font-size:28px;font-weight:bold\">Offsite plan</p>\
+     <p>Here is the full plan, which a toast could never show.</p>\
+     <h3>Schedule</h3>\
+     <ul><li>Travel on the Monday morning; the venue opens at ten.</li>\
+     <li>Two working days with the whole team, one for planning and one \
+     for demos.</li>\
+     <li>A shared dinner on the Tuesday evening.</li></ul>\
+     <p><b>Where</b></p>\
+     <p>The venue is on <a href=\"https://example.com/venue\">the map</a>. \
+     Let me know by Friday if any of this does not work for you.</p>\
+     <p>Thanks,<br>{}</p>\
+     <div id=\"divRplyFwdMsg\"><p>From: Priya Novak</p></div>\
+     <p>Earlier text of the conversation.</p></div>",
+    query.sender
+  );
 
   ThreadState::Ready {
     messages: vec![
@@ -250,7 +269,8 @@ pub fn thread(query: &MailQuery) -> ThreadState {
         false,
         query.time_ms,
         &format!("{long}\n{}{history}", query.sender),
-      ),
+      )
+      .with_html(&html),
     ],
   }
 }
@@ -260,6 +280,7 @@ mod tests {
   use super::*;
   use crate::{
     badges::BadgeTracker,
+    mail_html::BlockKind,
     view::{build_groups, Arrangement},
   };
 
@@ -279,5 +300,38 @@ mod tests {
       .expect("conversation");
     assert_eq!(offsite.people, ["Tom Reyes", "Priya Novak"]);
     assert!(groups.iter().any(|g| g.sub.as_deref() == Some("Reminders")));
+  }
+
+  #[test]
+  fn demo_thread_has_a_formatted_mail() {
+    let query = MailQuery {
+      id: 1,
+      sender: "Tom Reyes".to_string(),
+      subject: "Offsite dates".to_string(),
+      time_ms: 10_000_000,
+    };
+    let ThreadState::Ready { messages } = thread(&query) else {
+      panic!("demo thread is ready");
+    };
+    let newest = messages.last().expect("messages");
+    let kinds: Vec<_> = newest.blocks.iter().map(|b| b.kind).collect();
+    assert_eq!(
+      kinds,
+      [
+        BlockKind::H1,
+        BlockKind::P,
+        BlockKind::H2,
+        BlockKind::Li,
+        BlockKind::Li,
+        BlockKind::Li,
+        BlockKind::H2,
+        BlockKind::P,
+        BlockKind::P,
+      ]
+    );
+    assert!(newest
+      .quoted_blocks
+      .iter()
+      .any(|b| b.text().contains("Earlier text")));
   }
 }
