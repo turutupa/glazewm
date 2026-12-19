@@ -316,7 +316,7 @@ a.lnk.chiplink:hover{background:color-mix(in srgb,var(--ac) 26%,transparent)}
 
 /* Today: a column of the day's meetings beside the conversation (wide
    windows), else a one-line strip under the bar. */
-.today{width:264px;flex:none;background:var(--side);padding:14px 12px 12px;overflow:auto;border-radius:14px 0 0 0}
+.today{width:288px;flex:none;background:var(--side);padding:14px 12px 12px;overflow:auto;border-radius:14px 0 0 0}
 .tdh{display:flex;align-items:baseline;gap:8px;padding:0 4px 10px}
 .tdh b{font-size:16px;font-weight:650}
 .tdh span{color:var(--mu);font-size:13px}
@@ -324,28 +324,28 @@ a.lnk.chiplink:hover{background:color-mix(in srgb,var(--ac) 26%,transparent)}
 .today .tnote{padding:2px 4px 10px}
 .tsub{color:var(--mu);font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;padding:14px 4px 6px}
 .tsub span{text-transform:none;letter-spacing:0;font-weight:500;margin-left:4px}
-.allday{background:var(--surf);border-radius:8px;padding:3px 10px;margin:0 0 6px;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ev{display:flex;gap:10px;align-items:flex-start;padding:8px 8px 8px 10px;border-radius:10px;margin-bottom:2px;box-shadow:inset 3px 0 0 var(--sb)}
-.ev.live{background:var(--acbg);box-shadow:inset 3px 0 0 var(--ac)}
-.ev.next{background:var(--surf);box-shadow:inset 3px 0 0 var(--ac)}
+.allday{background:var(--surf);border-radius:10px;padding:6px 12px;margin:0 0 8px;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ev{display:flex;gap:12px;align-items:flex-start;padding:10px 12px;border-radius:10px;margin-bottom:8px;background:var(--surf)}
+.ev.live{background:var(--acbg)}
+.ev.next{background:color-mix(in srgb,var(--ac) 8%,var(--surf))}
 .ev.past{opacity:.5}
-.ev.tent{box-shadow:inset 3px 0 0 transparent;background-image:linear-gradient(var(--sb) 50%,transparent 0);background-size:3px 6px;background-repeat:repeat-y}
-.ev.tent.next,.ev.tent.live{background-color:var(--surf)}
+.ev.tent{background:color-mix(in srgb,var(--surf) 55%,transparent)}
+.ev.free{background:color-mix(in srgb,var(--surf) 55%,transparent)}
 .ev.free .evn{color:var(--mu);font-weight:500}
-.ev.rem{cursor:pointer;box-shadow:inset 3px 0 0 color-mix(in srgb,#7b83eb 60%,transparent)}
-.ev.rem:hover{background:var(--surf)}
-.evt{width:52px;flex:none;display:flex;flex-direction:column;font-size:13px;font-variant-numeric:tabular-nums;line-height:1.35}
+.ev.rem{cursor:pointer}
+.ev.rem:hover{background:var(--surf2)}
+.evt{width:64px;flex:none;display:flex;flex-direction:column;font-size:13px;font-variant-numeric:tabular-nums;line-height:1.35;white-space:nowrap}
 .evt small{color:var(--mu);font-size:12px}
 .evb{flex:1;min-width:0}
 .evn{font-size:14px;font-weight:600;line-height:1.35;overflow-wrap:anywhere}
 .evm{color:var(--mu);font-size:12.5px;line-height:1.4;margin-top:1px;overflow-wrap:anywhere}
 .rel{color:var(--ac);font-weight:600}
 .evnone{color:var(--mu);font-size:13px;padding:6px 10px}
-.nowline{position:relative;height:0;border-top:1.5px solid var(--ac);margin:9px 0 9px 4px}
+.nowline{position:relative;height:0;border-top:1.5px solid var(--ac);margin:6px 0 14px 4px}
 .nowline::before{content:"";position:absolute;left:-4px;top:-5px;width:8px;height:8px;border-radius:50%;background:var(--ac)}
 .nowline span{position:absolute;right:0;top:-9px;font-size:11px;line-height:16px;padding:0 6px;border-radius:8px;background:var(--side);color:var(--ac);font-variant-numeric:tabular-nums}
-.evs.tmr .ev{padding-top:6px;padding-bottom:6px}
-.join{flex:none;align-self:center;border:0;border-radius:8px;padding:4px 10px;font-family:inherit;font-size:12px;font-weight:600;line-height:1.4;cursor:pointer;background:var(--surf2);color:var(--tx)}
+.evs.tmr .ev{padding-top:8px;padding-bottom:8px}
+.join{flex:none;align-self:center;border:0;border-radius:8px;padding:4px 10px;font-family:inherit;font-size:12px;font-weight:600;line-height:1.4;cursor:pointer;background:color-mix(in srgb,var(--tx) 12%,transparent);color:var(--tx)}
 .join:hover{filter:brightness(1.15)}
 .join.pri{background:var(--ac);color:var(--win)}
 .nextbar{display:flex;align-items:center;gap:8px;margin:0 16px 8px;padding:6px 8px 6px 12px;border-radius:10px;background:var(--surf);font-size:13px;flex:none;white-space:nowrap;min-width:0}
