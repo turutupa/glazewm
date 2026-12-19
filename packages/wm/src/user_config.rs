@@ -256,6 +256,19 @@ impl UserConfig {
     window_rules
   }
 
+  /// Gets all window rules: the user-defined ones, then the default ones.
+  pub fn all_window_rules(&self) -> Vec<WindowRuleConfig> {
+    let default_window_rules = Self::default_window_rules(&self.value);
+
+    self
+      .value
+      .window_rules
+      .iter()
+      .cloned()
+      .chain(default_window_rules)
+      .collect()
+  }
+
   fn window_rules_by_event(
     config_value: &ParsedConfig,
   ) -> HashMap<WindowRuleEvent, Vec<WindowRuleConfig>> {

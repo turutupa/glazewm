@@ -22,9 +22,13 @@ use super::snapshot::{
 };
 use crate::{
   commands::{
-    container::flatten_child_split_containers,
+    container::{
+      flatten_child_split_containers, move_container_within_tree,
+    },
     monitor::move_workspace_to_monitor,
-    workspace::{activate_workspace, deactivate_workspace},
+    workspace::{
+      activate_workspace, deactivate_workspace, sort_workspaces,
+    },
   },
   models::{
     Container, Monitor, MonitorIdentity, NativeWindowProperties,
@@ -55,6 +59,11 @@ pub struct LiveWindow {
 
   /// ID of the process that owns it.
   pub process_id: u32,
+
+  /// Whether it's hidden, e.g. because a previous run of the WM hid it
+  /// and couldn't show it again. Such a window is shown again if it's
+  /// restored on a displayed workspace.
+  pub is_hidden: bool,
 }
 
 /// Restores a snapshot into the state.
@@ -62,19 +71,23 @@ pub struct LiveWindow {
 /// `live_windows` are the manageable windows that exist now, keyed by
 /// their native handle (see `handle_of`). Each is restored at most once.
 /// `fallback_monitor` gets the workspaces of saved monitors that aren't
-/// connected anymore (the first monitor if `None`).
+/// connected anymore (the first monitor if `None`), unless they're bound
+/// to another connected monitor (`bind_to_monitor`).
 ///
 /// Never leaves a half-restored window behind: a workspace that can't be
 /// restored is skipped (and logged), and its windows are left to
 /// `manage_window`, like any window that isn't in the tree afterwards.
-/// Doesn't set focus, which the caller does once every window is managed.
+/// Every monitor keeps a workspace. Doesn't set focus, which the caller
+/// does once every window is managed.
+///
+/// Returns the IDs of the restored windows, in the tree and hidden.
 pub fn restore_snapshot(
   snapshot: SessionSnapshot,
   live_windows: &mut HashMap<i64, LiveWindow>,
   fallback_monitor: Option<Monitor>,
   state: &mut WmState,
   config: &UserConfig,
-) {
+) -> HashSet<Uuid> {
   let mut restorer = Restorer::new(live_windows, config);
 
   let monitors = state.monitors();
@@ -89,7 +102,7 @@ pub fn restore_snapshot(
     fallback_monitor.or_else(|| monitors.first().cloned())
   else {
     warn!("No monitor to restore the session on.");
-    return;
+    return HashSet::new();
   };
 
   // Workspace names in their monitor's focus order, for each monitor the
@@ -102,7 +115,8 @@ pub fn restore_snapshot(
 
     if matched.is_none() {
       info!(
-        "Monitor {} is gone. Restoring its workspaces on {}.",
+        "Monitor {} is gone. Restoring its workspaces on {}, or on the \
+         monitor they're bound to.",
         saved_monitor.identity.device_name, fallback_monitor
       );
     }
@@ -123,11 +137,15 @@ pub fn restore_snapshot(
       }
     }
 
-    let target_monitor =
-      matched.clone().unwrap_or(fallback_monitor.clone());
-
     for saved_workspace in workspaces {
       let name = saved_workspace.name.clone();
+
+      // A workspace of a monitor that's gone goes to the monitor it's
+      // bound to, if that one is connected.
+      let target_monitor = matched.clone().unwrap_or_else(|| {
+        bound_monitor(&name, &monitors, config)
+          .unwrap_or_else(|| fallback_monitor.clone())
+      });
 
       if let Err(err) = restore_workspace(
         saved_workspace,
@@ -160,11 +178,45 @@ pub fn restore_snapshot(
       restored_ids.contains(&window_id)
     });
 
-  state.recent_workspace_name = snapshot.recent_workspace_name;
+  // Only a workspace that's still configured can be toggled back to.
+  state.recent_workspace_name =
+    snapshot.recent_workspace_name.filter(|name| {
+      config
+        .value
+        .workspaces
+        .iter()
+        .any(|workspace| workspace.name == *name)
+    });
+
+  if let Err(err) = ensure_monitors_have_workspace(state, config) {
+    warn!("Failed to give every monitor a workspace: {err:?}");
+  }
 
   if let Err(err) = deactivate_unused_workspaces(state) {
     warn!("Failed to deactivate unused workspaces: {err:?}");
   }
+
+  restored_ids
+}
+
+/// Gets the connected monitor that the named workspace is bound to
+/// (`bind_to_monitor`), if any.
+fn bound_monitor(
+  name: &str,
+  monitors: &[Monitor],
+  config: &UserConfig,
+) -> Option<Monitor> {
+  let index = config
+    .value
+    .workspaces
+    .iter()
+    .find(|workspace| workspace.name == name)?
+    .bind_to_monitor?;
+
+  monitors
+    .iter()
+    .find(|monitor| monitor.index() == index as usize)
+    .cloned()
 }
 
 /// Finds the connected monitor that a saved monitor identity refers to.
@@ -197,9 +249,9 @@ pub fn match_monitor(
 /// Keeps the windows that `keep` accepts, drops splits left empty and
 /// replaces splits left with one child by that child (which takes the
 /// split's place and size). Non-tiling windows are only kept as
-/// children of a workspace, and a window is only kept if its state
-/// matches whether it has a tiling size. Tiling sizes of the remaining
-/// siblings are normalized to sum to 1.
+/// children of a workspace. Tiling sizes of the remaining siblings are
+/// normalized to sum to 1; a missing or invalid one (e.g. `null`, which
+/// is how JSON saves a size that isn't finite) is replaced.
 pub fn prune_children(
   children: Vec<SavedNode>,
   is_workspace: bool,
@@ -223,14 +275,19 @@ fn prune_node(
   keep: &mut dyn FnMut(&SavedWindow) -> bool,
 ) -> Option<SavedNode> {
   match node {
-    SavedNode::Window(window) => {
+    SavedNode::Window(mut window) => {
       let is_tiling =
         matches!(window.window.state, SavedWindowState::Tiling);
 
-      let is_consistent = is_tiling == window.tiling_size.is_some()
-        && (is_tiling || is_workspace_child);
+      // Whether a window is tiling follows its state. A tiling window
+      // without a size gets an invalid one, which is then replaced.
+      window.tiling_size = if is_tiling {
+        Some(window.tiling_size.unwrap_or(f32::NAN))
+      } else {
+        None
+      };
 
-      (is_consistent && keep(&window.window))
+      ((is_tiling || is_workspace_child) && keep(&window.window))
         .then_some(SavedNode::Window(window))
     }
     SavedNode::Split(mut split) => {
@@ -307,12 +364,10 @@ impl<'a> Restorer<'a> {
     config: &UserConfig,
   ) -> Self {
     let rules = config
-      .value
-      .window_rules
-      .iter()
+      .all_window_rules()
+      .into_iter()
       .filter_map(|rule| {
-        rule_fingerprint(rule)
-          .map(|fingerprint| (fingerprint, rule.clone()))
+        rule_fingerprint(&rule).map(|fingerprint| (fingerprint, rule))
       })
       .collect();
 
@@ -403,6 +458,7 @@ impl<'a> Restorer<'a> {
     let prev_state = saved.prev_state.as_ref().map(WindowState::from);
     let border_delta = (&saved.border_delta).into();
     let floating_placement = (&saved.floating_placement).into();
+    let is_hidden = live.is_hidden;
 
     let window: WindowContainer = if let Some(tiling_size) = tiling_size {
       let window = TilingWindow::new(
@@ -441,6 +497,12 @@ impl<'a> Restorer<'a> {
 
       window.into()
     };
+
+    // The redraw shows a hidden window if its workspace is displayed, and
+    // leaves it hidden otherwise.
+    if is_hidden {
+      window.set_display_state(DisplayState::Hidden);
+    }
 
     Some(window)
   }
@@ -489,8 +551,10 @@ impl<'a> Restorer<'a> {
 /// Restores a workspace and its windows onto the given monitor.
 ///
 /// The workspace is moved there if it's active elsewhere, and activated
-/// there if it isn't active. A workspace that's no longer in the config
-/// is skipped, and so is one that already has windows.
+/// there if it isn't active. It stays where it is if moving it would
+/// leave its monitor without a workspace (see `ensure_workspace`). A
+/// workspace that's no longer in the config is skipped, and so is one
+/// that already has windows.
 fn restore_workspace(
   saved: SavedWorkspace,
   monitor: &Monitor,
@@ -516,6 +580,13 @@ fn restore_workspace(
     );
     return Ok(());
   }
+
+  // A workspace that stayed on another monitor is restored there, like
+  // one whose monitor is gone.
+  let is_relocated = is_relocated
+    || workspace
+      .monitor()
+      .is_none_or(|other| other.id() != monitor.id());
 
   workspace.set_tiling_direction(saved.tiling_direction);
   workspace.set_tiling_layout(saved.tiling_layout);
@@ -572,6 +643,10 @@ fn restore_workspace(
 /// Gets the workspace with the given name on the given monitor, moving
 /// or activating it there as needed.
 ///
+/// A workspace that's the only one of another monitor is only moved if
+/// a workspace can be activated there in its place. Otherwise it stays
+/// on that monitor, which must never be left without a workspace.
+///
 /// Returns `None` if no workspace of that name is in the config.
 fn ensure_workspace(
   name: &str,
@@ -580,14 +655,28 @@ fn ensure_workspace(
   config: &UserConfig,
 ) -> anyhow::Result<Option<Workspace>> {
   if let Some(workspace) = state.workspace_by_name(name) {
-    let is_elsewhere = workspace
-      .monitor()
-      .is_none_or(|other| other.id() != monitor.id());
+    let origin = workspace.monitor().context("No monitor.")?;
 
-    if is_elsewhere {
-      move_workspace_to_monitor(&workspace, monitor, state, config)?;
+    if origin.id() == monitor.id() {
+      return Ok(Some(workspace));
     }
 
+    // Activated before the move, so that a move never happens unless the
+    // origin keeps a workspace.
+    if origin.child_count() == 1 {
+      if let Err(err) =
+        activate_workspace(None, Some(origin.clone()), state, config)
+      {
+        info!(
+          "Restoring workspace {name} on {origin}, which has no other \
+           workspace to display: {err}"
+        );
+
+        return Ok(Some(workspace));
+      }
+    }
+
+    move_workspace_to_monitor(&workspace, monitor, state, config)?;
     return Ok(Some(workspace));
   }
 
@@ -723,7 +812,10 @@ fn restore_hidden_window(
   window_id: Uuid,
   restorer: &mut Restorer,
 ) -> Option<NonTilingWindow> {
-  let is_floating = !matches!(saved.state, SavedWindowState::Tiling);
+  // Hidden scratchpads are always floating. Any other state (only in an
+  // edited file) would make the window impossible to place or describe.
+  let is_floating =
+    matches!(saved.state, SavedWindowState::Floating { .. });
 
   if saved.id != window_id || !is_floating || !restorer.claim_window(saved)
   {
@@ -739,14 +831,78 @@ fn restore_hidden_window(
   Some(window)
 }
 
+/// Gives every monitor without a workspace one, in case a restore step
+/// failed halfway: a newly activated one if a configured workspace is
+/// inactive, or else a hidden one (preferably empty) of a monitor that
+/// has several.
+pub(super) fn ensure_monitors_have_workspace(
+  state: &mut WmState,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  for monitor in state.monitors() {
+    if monitor.child_count() > 0
+      || activate_workspace(None, Some(monitor.clone()), state, config)
+        .is_ok()
+    {
+      continue;
+    }
+
+    let workspace = state
+      .workspaces()
+      .into_iter()
+      .filter(|workspace| {
+        !workspace.is_displayed()
+          && workspace
+            .monitor()
+            .is_some_and(|other| other.child_count() > 1)
+      })
+      .min_by_key(CommonGetters::has_children)
+      .with_context(|| format!("No workspace to give {monitor}."))?;
+
+    info!("Moving workspace {workspace} to {monitor}, which has none.");
+
+    move_container_within_tree(
+      &workspace.clone().into(),
+      &monitor.clone().into(),
+      0,
+      state,
+    )?;
+
+    let workspace_rect = workspace.to_rect()?;
+
+    for window in workspace
+      .descendants()
+      .filter_map(|descendant| descendant.as_window_container().ok())
+    {
+      window.set_has_pending_dpi_adjustment(true);
+      window.set_floating_placement(
+        window
+          .floating_placement()
+          .translate_to_center(&workspace_rect),
+      );
+    }
+
+    sort_workspaces(&monitor, config)?;
+    state.pending_sync.queue_container_to_redraw(workspace);
+  }
+
+  Ok(())
+}
+
 /// Deactivates the workspaces that are empty, not displayed and not
 /// `keep_alive`, e.g. the ones activated on startup before the saved
-/// workspaces took their place.
+/// workspaces took their place. A monitor's only workspace is never
+/// deactivated.
 fn deactivate_unused_workspaces(state: &WmState) -> anyhow::Result<()> {
   for workspace in state.workspaces() {
+    let is_only_workspace = workspace
+      .monitor()
+      .is_none_or(|monitor| monitor.child_count() <= 1);
+
     if !workspace.config().keep_alive
       && !workspace.has_children()
       && !workspace.is_displayed()
+      && !is_only_workspace
     {
       deactivate_workspace(workspace, state)?;
     }

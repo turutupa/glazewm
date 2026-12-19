@@ -110,6 +110,15 @@ pub fn check_is_manageable(
     return Ok(None);
   }
 
+  manageable_properties(native_window)
+}
+
+/// Same as `check_is_manageable`, but also accepts a window that isn't
+/// visible, e.g. one that a previous run of the WM hid and that is
+/// restored with the session.
+pub fn manageable_properties(
+  native_window: &NativeWindow,
+) -> anyhow::Result<Option<NativeWindowProperties>> {
   #[cfg(target_os = "macos")]
   {
     use wm_platform::NativeWindowExtMacOs;

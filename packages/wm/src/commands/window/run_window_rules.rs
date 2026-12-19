@@ -1,5 +1,5 @@
 use tracing::info;
-use wm_common::WindowRuleEvent;
+use wm_common::{WindowRuleConfig, WindowRuleEvent};
 
 use crate::{
   models::WindowContainer,
@@ -17,6 +17,21 @@ pub fn run_window_rules(
   state: &mut WmState,
   config: &mut UserConfig,
 ) -> anyhow::Result<Option<WindowContainer>> {
+  run_window_rules_where(window, event_type, state, config, &|_| true)
+}
+
+/// Same as `run_window_rules`, but only runs the rules that `include`
+/// accepts.
+///
+/// Returns the window (if it's still attached) after running the window
+/// rules.
+pub fn run_window_rules_where(
+  window: WindowContainer,
+  event_type: &WindowRuleEvent,
+  state: &mut WmState,
+  config: &mut UserConfig,
+  include: &dyn Fn(&WindowRuleConfig) -> bool,
+) -> anyhow::Result<Option<WindowContainer>> {
   // Window rules don't apply to scratchpad windows, whose placement comes
   // from the scratchpad. E.g. a rule that moves every terminal to a
   // workspace would otherwise move a scratchpad terminal away.
@@ -24,8 +39,11 @@ pub fn run_window_rules(
     return Ok(Some(window));
   }
 
-  let pending_window_rules =
-    config.pending_window_rules(&window, event_type);
+  let pending_window_rules = config
+    .pending_window_rules(&window, event_type)
+    .into_iter()
+    .filter(|rule| include(rule))
+    .collect::<Vec<_>>();
 
   let mut subject_window = window;
 

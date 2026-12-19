@@ -7,13 +7,20 @@ use anyhow::Context;
 use tokio::sync::mpsc::{self};
 use tracing::warn;
 use uuid::Uuid;
-use wm_common::{BindingModeConfig, HideCorner, WindowState, WmEvent};
+#[cfg(target_os = "windows")]
+use wm_common::HideMethod;
+use wm_common::{
+  BindingModeConfig, HideCorner, WindowRuleConfig, WindowRuleEvent,
+  WindowState, WmEvent,
+};
 use wm_platform::{
   Direction, Dispatcher, Display, NativeWindow, Point, Rect,
 };
 #[cfg(target_os = "windows")]
 use wm_platform::{NativeWindowWindowsExt, OpacityValue};
 
+#[cfg(target_os = "windows")]
+use crate::commands::window::manageable_properties;
 use crate::{
   animations::{ScratchpadReveal, WindowAnimations, WorkspaceSlide},
   commands::{
@@ -21,7 +28,10 @@ use crate::{
     general::{platform_sync, PendingLaunch},
     monitor::{add_monitor, move_bounded_workspaces_to_new_monitor},
     scratchpad::hide_restored_scratchpad,
-    window::{check_is_manageable, manage_window, unmanage_window},
+    window::{
+      check_is_manageable, manage_window, run_window_rules_where,
+      unmanage_window,
+    },
   },
   cursor::CursorState,
   drag_preview::DragPreview,
@@ -33,12 +43,26 @@ use crate::{
   pending_sync::PendingSync,
   scratchpads::{ScratchpadEntry, Scratchpads},
   session::{
-    capture_snapshot, handle_of, restore_snapshot, LiveWindow,
-    SessionPersistence, SessionSnapshot,
+    capture_snapshot, handle_of, restore_snapshot, CaptureContext,
+    LiveWindow, SessionPersistence, SessionSnapshot,
   },
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
 };
+
+/// What `WmState::restore_session` restored, for `populate` to finish.
+struct RestoredSession {
+  /// ID of the window that was focused, to focus it again once every
+  /// window is managed.
+  focused_window_id: Option<Uuid>,
+
+  /// IDs of the restored windows.
+  window_ids: HashSet<Uuid>,
+
+  /// Fingerprints of the manage rules when the snapshot was taken (see
+  /// `SessionSnapshot::manage_rules`).
+  manage_rules: Option<HashSet<String>>,
+}
 
 pub struct WmState {
   /// Root node of the container tree. Monitors are the children of the
@@ -209,7 +233,7 @@ impl WmState {
 
     // Restore the previous session's windows (`general.restore_session`).
     self.session.configure(config);
-    let saved_focus_id = self.session.load().and_then(|snapshot| {
+    let restored = self.session.load().map(|snapshot| {
       self.restore_session(snapshot, &visible_windows, config)
     });
 
@@ -237,7 +261,19 @@ impl WmState {
       }
     }
 
-    let container_to_focus = saved_focus_id
+    // Unknown for an older snapshot, whose windows run no rules.
+    if let Some(restored) = &restored {
+      if let Some(saved_rules) = &restored.manage_rules {
+        self.run_new_manage_rules(
+          &restored.window_ids,
+          saved_rules,
+          config,
+        );
+      }
+    }
+
+    let container_to_focus = restored
+      .and_then(|restored| restored.focused_window_id)
       .and_then(|id| self.container_by_id(id))
       .filter(|container| container.as_window_container().is_ok())
       .or_else(|| {
@@ -274,16 +310,15 @@ impl WmState {
   /// their saved state is the result of those rules plus whatever the
   /// user changed since, which running them again would undo (and a
   /// `run_once` rule would run twice). Rules they already ran stay done,
-  /// unless they were changed in the config meanwhile.
-  ///
-  /// Returns the ID of the window that was focused, to focus it again
-  /// once every window is managed.
+  /// unless they were changed in the config meanwhile. Manage rules that
+  /// are new or changed since the snapshot do run, once every window is
+  /// managed (see `run_new_manage_rules`).
   fn restore_session(
     &mut self,
     snapshot: SessionSnapshot,
     visible_windows: &[NativeWindow],
     config: &UserConfig,
-  ) -> Option<Uuid> {
+  ) -> RestoredSession {
     let mut live_windows = HashMap::new();
 
     for native in visible_windows {
@@ -305,11 +340,19 @@ impl WmState {
           native: native.clone(),
           properties,
           process_id,
+          is_hidden: false,
         },
       );
     }
 
+    #[cfg(target_os = "windows")]
+    Self::add_hidden_saved_windows(&snapshot, &mut live_windows, config);
+
     let focused_window_id = snapshot.focused_window_id;
+    let manage_rules = snapshot
+      .manage_rules
+      .clone()
+      .map(|rules| rules.into_iter().collect());
 
     let fallback_monitor = self
       .dispatcher
@@ -317,7 +360,7 @@ impl WmState {
       .ok()
       .and_then(|display| self.monitor_from_native(&display));
 
-    restore_snapshot(
+    let window_ids = restore_snapshot(
       snapshot,
       &mut live_windows,
       fallback_monitor,
@@ -342,7 +385,9 @@ impl WmState {
     }
 
     // Scratchpads that were hidden are hidden again. They were shown when
-    // the WM exited (or by the watcher, if it crashed).
+    // the WM exited (or by the watcher, if it crashed). Should the WM die
+    // before its watcher runs, the next start still finds them (see
+    // `add_hidden_saved_windows`).
     let hidden_scratchpads = self
       .scratchpads
       .entries()
@@ -360,28 +405,155 @@ impl WmState {
       hidden_scratchpads.len()
     );
 
-    focused_window_id
+    RestoredSession {
+      focused_window_id,
+      window_ids,
+      manage_rules,
+    }
+  }
+
+  /// Adds the saved windows that are hidden to the live windows, so that
+  /// they're restored too: `visible_windows` leaves them out. A previous
+  /// run of the WM hid them (on a workspace that wasn't displayed, or as
+  /// hidden scratchpads) and couldn't show them again, e.g. because it
+  /// was killed along with its watcher.
+  ///
+  /// Only windows hidden the way the WM hides windows (`hide_method`)
+  /// are added, and like any live window, they're only restored if their
+  /// process and class still match. A window hidden by its own app (e.g.
+  /// to the tray) is left alone, unless the WM hides by hiding.
+  #[cfg(target_os = "windows")]
+  fn add_hidden_saved_windows(
+    snapshot: &SessionSnapshot,
+    live_windows: &mut HashMap<i64, LiveWindow>,
+    config: &UserConfig,
+  ) {
+    for handle in snapshot.window_handles() {
+      if live_windows.contains_key(&handle) {
+        continue;
+      }
+
+      let Ok(raw_handle) = isize::try_from(handle) else {
+        continue;
+      };
+
+      let native = NativeWindow::from_handle(raw_handle);
+
+      if !native.is_valid() {
+        continue;
+      }
+
+      let is_hidden = match config.value.general.hide_method {
+        HideMethod::Cloak => native.is_cloaked().unwrap_or(false),
+        HideMethod::Hide => native.is_visible().is_ok_and(|v| !v),
+        HideMethod::PlaceInCorner => false,
+      };
+
+      if !is_hidden {
+        continue;
+      }
+
+      let Ok(Some(properties)) = manageable_properties(&native) else {
+        continue;
+      };
+
+      let Ok(process_id) = native.process_id() else {
+        continue;
+      };
+
+      live_windows.insert(
+        handle,
+        LiveWindow {
+          native,
+          properties,
+          process_id,
+          is_hidden: true,
+        },
+      );
+    }
+  }
+
+  /// Runs the `on: manage` window rules that are new or changed since
+  /// the snapshot on the windows restored in the tree, e.g. a new
+  /// `ignore` rule. The others already ran (see `restore_session`).
+  ///
+  /// `saved_rules` are the fingerprints of the manage rules when the
+  /// snapshot was taken (see `SessionSnapshot::manage_rules`).
+  pub(crate) fn run_new_manage_rules(
+    &mut self,
+    window_ids: &HashSet<Uuid>,
+    saved_rules: &HashSet<String>,
+    config: &mut UserConfig,
+  ) {
+    let rules = self.session.rules();
+    let is_new = |rule: &WindowRuleConfig| {
+      rules
+        .of(rule)
+        .is_none_or(|fingerprint| !saved_rules.contains(&fingerprint))
+    };
+
+    for window in self.windows() {
+      if window.is_detached() || !window_ids.contains(&window.id()) {
+        continue;
+      }
+
+      if let Err(err) = run_window_rules_where(
+        window,
+        &WindowRuleEvent::Manage,
+        self,
+        config,
+        &is_new,
+      ) {
+        warn!(
+          "Failed to run new window rules on a restored window: {err:?}"
+        );
+      }
+    }
   }
 
   /// Saves the session if a debounced save is due (see `SaveSchedule`).
   pub fn save_session_if_due(&mut self) {
     if self.session.take_due(Instant::now()) {
-      self.save_session();
+      self.save_session(false);
     }
   }
 
-  /// Saves the session now. The snapshot is taken here, and written to
-  /// disk by the session writer thread.
-  pub fn save_session(&mut self) {
-    let Some(session_key) = self.session.session_key() else {
+  /// Saves the session now, unless nothing changed since the last save
+  /// and `force` is `false` (see `SessionPersistence::save`). The
+  /// snapshot is taken here, and written to disk by the session writer
+  /// thread.
+  pub fn save_session(&mut self, force: bool) {
+    let Some(session_key) =
+      self.session.session_key().map(ToString::to_string)
+    else {
       return;
     };
 
-    let snapshot = capture_snapshot(self, session_key, &|native| {
-      native.process_id().ok()
-    });
+    let rules = self.session.rules();
+    let cached_process_ids = self.session.take_process_ids();
+    let mut process_ids = HashMap::new();
 
-    self.session.save(snapshot);
+    let snapshot = capture_snapshot(
+      self,
+      &mut CaptureContext {
+        session_key: &session_key,
+        rules: &rules,
+        process_id_of: &mut |window| {
+          let process_id =
+            cached_process_ids
+              .get(&window.id())
+              .copied()
+              .or_else(|| window.native().process_id().ok())?;
+
+          process_ids.insert(window.id(), process_id);
+          Some(process_id)
+        },
+      },
+    );
+
+    // Only the windows of this snapshot stay cached.
+    self.session.set_process_ids(process_ids);
+    self.session.save(snapshot, force);
   }
 
   pub fn monitors(&self) -> Vec<Monitor> {

@@ -472,6 +472,10 @@ pub fn update_floating_window_position(
   window.set_floating_placement(frame_position);
   window.set_has_custom_floating_placement(true);
 
+  // Nothing is redrawn for it, so the new placement isn't noted by the
+  // sync.
+  state.session.mark_dirty();
+
   let monitor = window.monitor().context("No monitor.")?;
 
   // Update the window's workspace if it goes out of bounds of its

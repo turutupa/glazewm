@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wm_common::{
   FloatingStateConfig, FullscreenStateConfig, TilingDirection,
-  TilingLayout, WindowState,
+  TilingLayout, WindowRuleConfig, WindowRuleEvent, WindowState,
 };
-use wm_platform::{LengthValue, NativeWindow, Rect, RectDelta, WindowId};
+use wm_platform::{LengthValue, Rect, RectDelta, WindowId};
 
 use crate::{
   models::{Container, MonitorIdentity, WindowContainer},
@@ -49,6 +49,73 @@ pub struct SessionSnapshot {
 
   /// Scratchpads, including their hidden windows.
   pub scratchpads: SavedScratchpads,
+
+  /// Fingerprints (see `rule_fingerprint`) of the config's `on: manage`
+  /// window rules when the snapshot was taken. Restored windows run the
+  /// manage rules that aren't among them, i.e. that are new or changed.
+  ///
+  /// `None` in a snapshot taken before they were saved, whose windows
+  /// run no manage rules, since it's unknown which ones are new.
+  #[serde(default)]
+  pub manage_rules: Option<Vec<String>>,
+}
+
+impl SessionSnapshot {
+  /// Gets the native handles of all saved windows, in the tree and
+  /// hidden.
+  pub fn window_handles(&self) -> Vec<i64> {
+    /// Adds the handles of the windows among the given nodes.
+    fn add_handles(nodes: &[SavedNode], handles: &mut Vec<i64>) {
+      for node in nodes {
+        match node {
+          SavedNode::Split(split) => add_handles(&split.children, handles),
+          SavedNode::Window(window) => handles.push(window.window.handle),
+        }
+      }
+    }
+
+    let mut handles = Vec::new();
+
+    for workspace in
+      self.monitors.iter().flat_map(|monitor| &monitor.workspaces)
+    {
+      add_handles(&workspace.children, &mut handles);
+    }
+
+    handles.extend(
+      self
+        .scratchpads
+        .entries
+        .iter()
+        .filter_map(|entry| entry.hidden_window.as_ref())
+        .map(|window| window.handle),
+    );
+
+    handles
+  }
+}
+
+/// Deserializes an `f32` that may be `null`, which `serde_json` writes
+/// for values that aren't finite. `null` is read as `NaN`, which the
+/// restore treats as invalid.
+pub fn deserialize_lenient_f32<'de, D>(
+  deserializer: D,
+) -> Result<f32, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  Option::<f32>::deserialize(deserializer)
+    .map(|value| value.unwrap_or(f32::NAN))
+}
+
+/// Gets a tiling size to save: non-finite sizes are saved as 0, which the
+/// restore treats as invalid and replaces.
+fn finite_tiling_size(tiling_size: f32) -> f32 {
+  if tiling_size.is_finite() {
+    tiling_size
+  } else {
+    0.0
+  }
 }
 
 /// A monitor and its workspaces.
@@ -153,6 +220,7 @@ pub struct SavedSplit {
   pub focus_rank: usize,
 
   /// Tiling size of the split container.
+  #[serde(deserialize_with = "deserialize_lenient_f32")]
   pub tiling_size: f32,
 
   /// Tiling direction of the split container.
@@ -413,22 +481,71 @@ pub fn handle_of(window_id: WindowId) -> Option<i64> {
 /// Gets how a window rule is identified in a snapshot: its JSON
 /// serialization. A rule that was changed in the config since no longer
 /// matches it, and so counts as not done.
-pub fn rule_fingerprint(
-  rule: &wm_common::WindowRuleConfig,
-) -> Option<String> {
+pub fn rule_fingerprint(rule: &WindowRuleConfig) -> Option<String> {
   serde_json::to_string(rule).ok()
 }
 
+/// Fingerprints of the config's window rules (see `rule_fingerprint`),
+/// computed once per config so that saving doesn't serialize rules.
+#[derive(Debug, Default)]
+pub struct RuleFingerprints {
+  rules: Vec<(WindowRuleConfig, String)>,
+}
+
+impl RuleFingerprints {
+  /// Computes the fingerprints of the given rules.
+  pub fn new(rules: &[WindowRuleConfig]) -> Self {
+    Self {
+      rules: rules
+        .iter()
+        .filter_map(|rule| {
+          rule_fingerprint(rule)
+            .map(|fingerprint| (rule.clone(), fingerprint))
+        })
+        .collect(),
+    }
+  }
+
+  /// Gets the fingerprint of a rule. Rules of the config are looked up;
+  /// others (e.g. of a previous config) are serialized.
+  pub fn of(&self, rule: &WindowRuleConfig) -> Option<String> {
+    self
+      .rules
+      .iter()
+      .find(|(other, _)| other == rule)
+      .map(|(_, fingerprint)| fingerprint.clone())
+      .or_else(|| rule_fingerprint(rule))
+  }
+
+  /// Gets the fingerprints of the rules that run on `manage`.
+  pub fn manage_rules(&self) -> Vec<String> {
+    self
+      .rules
+      .iter()
+      .filter(|(rule, _)| rule.on.contains(&WindowRuleEvent::Manage))
+      .map(|(_, fingerprint)| fingerprint.clone())
+      .collect()
+  }
+}
+
+/// What taking a snapshot needs besides the state.
+pub struct CaptureContext<'a> {
+  /// ID of the current login session.
+  pub session_key: &'a str,
+
+  /// Fingerprints of the config's window rules.
+  pub rules: &'a RuleFingerprints,
+
+  /// Gets the ID of the process that owns a window. A window it returns
+  /// `None` for (e.g. because it was just closed) is left out, which the
+  /// restore handles like a window that no longer exists.
+  pub process_id_of: &'a mut dyn FnMut(&WindowContainer) -> Option<u32>,
+}
+
 /// Takes a snapshot of the state.
-///
-/// `process_id_of` gets the ID of the process that owns a window. A
-/// window it returns `None` for (e.g. because it was just closed) is
-/// left out, which the restore handles like a window that no longer
-/// exists.
 pub fn capture_snapshot(
   state: &WmState,
-  session_key: &str,
-  process_id_of: &dyn Fn(&NativeWindow) -> Option<u32>,
+  context: &mut CaptureContext,
 ) -> SessionSnapshot {
   let monitors = state
     .monitors()
@@ -449,10 +566,7 @@ pub fn capture_snapshot(
             window_id: zoom.window_id,
             maximized: zoom.maximized,
           }),
-          children: save_children(
-            &workspace.clone().into(),
-            process_id_of,
-          ),
+          children: save_children(&workspace.clone().into(), context),
         })
         .collect(),
     })
@@ -471,7 +585,7 @@ pub fn capture_snapshot(
       // A hidden window that can't be saved is left out with its entry.
       let hidden_window = match &entry.stashed {
         Some(window) => {
-          Some(save_window(&window.clone().into(), process_id_of)?)
+          Some(save_window(&window.clone().into(), context)?)
         }
         None => None,
       };
@@ -487,7 +601,7 @@ pub fn capture_snapshot(
 
   SessionSnapshot {
     version: SNAPSHOT_VERSION,
-    session_key: session_key.to_string(),
+    session_key: context.session_key.to_string(),
     monitors,
     focused_window_id,
     recent_workspace_name: state.recent_workspace_name.clone(),
@@ -495,13 +609,14 @@ pub fn capture_snapshot(
       entries,
       memory: state.scratchpads.memory(),
     },
+    manage_rules: Some(context.rules.manage_rules()),
   }
 }
 
 /// Saves the children of a workspace or split container.
 fn save_children(
   parent: &Container,
-  process_id_of: &dyn Fn(&NativeWindow) -> Option<u32>,
+  context: &mut CaptureContext,
 ) -> Vec<SavedNode> {
   parent
     .children()
@@ -509,22 +624,22 @@ fn save_children(
     .filter_map(|child| match &child {
       Container::Split(split) => Some(SavedNode::Split(SavedSplit {
         focus_rank: split.focus_index(),
-        tiling_size: split.tiling_size(),
+        tiling_size: finite_tiling_size(split.tiling_size()),
         tiling_direction: split.tiling_direction(),
         tiling_layout: split.tiling_layout(),
-        children: save_children(&child, process_id_of),
+        children: save_children(&child, context),
       })),
       Container::TilingWindow(window) => {
-        save_window(&window.clone().into(), process_id_of).map(|saved| {
+        save_window(&window.clone().into(), context).map(|saved| {
           SavedNode::Window(SavedTreeWindow {
             focus_rank: window.focus_index(),
-            tiling_size: Some(window.tiling_size()),
+            tiling_size: Some(finite_tiling_size(window.tiling_size())),
             window: saved,
           })
         })
       }
       Container::NonTilingWindow(window) => {
-        save_window(&window.clone().into(), process_id_of).map(|saved| {
+        save_window(&window.clone().into(), context).map(|saved| {
           SavedNode::Window(SavedTreeWindow {
             focus_rank: window.focus_index(),
             tiling_size: None,
@@ -542,11 +657,10 @@ fn save_children(
 /// Returns `None` if the ID of its process can't be read.
 fn save_window(
   window: &WindowContainer,
-  process_id_of: &dyn Fn(&NativeWindow) -> Option<u32>,
+  context: &mut CaptureContext,
 ) -> Option<SavedWindow> {
-  let native = window.native().clone();
-  let handle = handle_of(native.id())?;
-  let process_id = process_id_of(&native)?;
+  let handle = handle_of(window.native().id())?;
+  let process_id = (context.process_id_of)(window)?;
   let properties = window.native_properties_ref();
 
   #[cfg(target_os = "windows")]
@@ -573,7 +687,7 @@ fn save_window(
     done_window_rules: window
       .done_window_rules_ref()
       .iter()
-      .filter_map(rule_fingerprint)
+      .filter_map(|rule| context.rules.of(rule))
       .collect(),
   })
 }

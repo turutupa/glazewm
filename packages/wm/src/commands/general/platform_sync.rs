@@ -96,6 +96,12 @@ pub fn platform_sync(
       card_swap,
     });
 
+  // Every change to the tree or to a window's state queues a redraw,
+  // while a change of focus alone only reorders workspaces (or redraws
+  // an accordion, whose shown child changes).
+  let has_layout_changes =
+    !state.pending_sync.containers_to_redraw().is_empty();
+
   if !state.pending_sync.containers_to_redraw().is_empty()
     || !state.pending_sync.workspaces_to_reorder().is_empty()
   {
@@ -191,9 +197,12 @@ pub fn platform_sync(
 
   state.pending_sync.clear();
 
-  // Whatever was synced is saved with the session soon. This is the only
-  // cost per sync: nothing at all while a save is already pending.
-  state.session.mark_dirty();
+  // Changes that are saved with the session are saved soon. This is the
+  // only cost per sync: nothing at all while a save is already pending.
+  let scratchpad_revision = state.scratchpads.revision();
+  state
+    .session
+    .note_changes(has_layout_changes, scratchpad_revision);
 
   Ok(())
 }

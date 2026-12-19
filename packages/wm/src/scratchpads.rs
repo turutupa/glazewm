@@ -10,7 +10,7 @@ use wm_common::{
 };
 use wm_platform::{Direction, LengthValue, NativeWindow, Rect, WindowId};
 
-use crate::models::NonTilingWindow;
+use crate::{models::NonTilingWindow, session::deserialize_lenient_f32};
 
 /// How long after a scratchpad's `launch` command runs that a new
 /// matching window still becomes that scratchpad. Desktop apps built on
@@ -103,13 +103,26 @@ pub enum PlacementKey {
 /// it fits workspaces of other sizes (e.g. on another monitor).
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RelativePlacement {
+  #[serde(deserialize_with = "deserialize_lenient_f32")]
   x: f32,
+  #[serde(deserialize_with = "deserialize_lenient_f32")]
   y: f32,
+  #[serde(deserialize_with = "deserialize_lenient_f32")]
   width: f32,
+  #[serde(deserialize_with = "deserialize_lenient_f32")]
   height: f32,
 }
 
 impl RelativePlacement {
+  /// Whether every fraction is finite, so the placement can be used and
+  /// saved.
+  #[must_use]
+  pub fn is_finite(&self) -> bool {
+    [self.x, self.y, self.width, self.height]
+      .iter()
+      .all(|fraction| fraction.is_finite())
+  }
+
   /// Gets the placement of `rect` relative to `area`.
   ///
   /// Returns `None` if `area` is empty.
@@ -169,6 +182,16 @@ pub struct ResizedSize {
 }
 
 impl ResizedSize {
+  /// Whether the fractions it has are finite, so it can be used and
+  /// saved.
+  #[must_use]
+  pub fn is_finite(&self) -> bool {
+    [self.width, self.height]
+      .iter()
+      .flatten()
+      .all(|fraction| fraction.is_finite())
+  }
+
   /// Gets the size of `rect` relative to `inner` (the workspace minus
   /// margins), along the axes that a resize at `anchor` changes.
   ///
@@ -655,9 +678,25 @@ pub struct Scratchpads {
   /// (see `release_scratchpad`). They aren't adopted by named scratchpads
   /// again, so that the user's window stays where they put it.
   released: HashSet<Uuid>,
+
+  /// Counts changes to what's saved with the session (see `revision`).
+  revision: u64,
 }
 
 impl Scratchpads {
+  /// Gets a number that changes whenever something that's saved with
+  /// the session changes (entries, the stash's order and current window,
+  /// and what's remembered), so that a change can be told apart from no
+  /// change without comparing everything.
+  pub fn revision(&self) -> u64 {
+    self.revision
+  }
+
+  /// Records a change to what's saved with the session.
+  fn touch(&mut self) {
+    self.revision = self.revision.wrapping_add(1);
+  }
+
   /// Records the real size of a window that `resize-scratchpad` is about
   /// to resize.
   ///
@@ -733,6 +772,7 @@ impl Scratchpads {
     &mut self,
     entry: ScratchpadEntry,
   ) -> Option<ScratchpadEntry> {
+    self.touch();
     let window_id = entry.window_id;
     self.released.remove(&window_id);
 
@@ -809,6 +849,7 @@ impl Scratchpads {
   /// stash.
   pub fn set_stash_current(&mut self, window_id: Uuid) {
     if self.stash_ids().any(|id| id == window_id) {
+      self.touch();
       self.current = Some(window_id);
     }
   }
@@ -863,6 +904,7 @@ impl Scratchpads {
       return false;
     };
 
+    self.touch();
     self.entries.swap(index, neighbor);
     self.current = Some(current);
     true
@@ -908,6 +950,7 @@ impl Scratchpads {
       .iter()
       .position(|entry| entry.window_id == window_id)?;
 
+    self.touch();
     let entry = self.entries.remove(index);
 
     if self.current == Some(window_id) {
@@ -920,6 +963,7 @@ impl Scratchpads {
   /// Records that the window stopped being a scratchpad because the user
   /// placed it.
   pub fn mark_released(&mut self, window_id: Uuid) {
+    self.touch();
     self.released.insert(window_id);
   }
 
@@ -938,7 +982,12 @@ impl Scratchpads {
   /// Forgets released windows for which `is_valid` returns `false`, e.g.
   /// windows that are no longer managed.
   pub fn retain_released(&mut self, is_valid: impl Fn(Uuid) -> bool) {
+    let count = self.released.len();
     self.released.retain(|window_id| is_valid(*window_id));
+
+    if self.released.len() != count {
+      self.touch();
+    }
   }
 
   /// Sets the container to focus when the given scratchpad is hidden.
@@ -952,7 +1001,11 @@ impl Scratchpads {
       .iter_mut()
       .find(|entry| entry.window_id == window_id)
     {
-      entry.prev_focus_id = focus_id;
+      if entry.prev_focus_id != focus_id {
+        entry.prev_focus_id = focus_id;
+        // Not `touch`, since `entry` borrows `self.entries`.
+        self.revision = self.revision.wrapping_add(1);
+      }
     }
   }
 
@@ -970,6 +1023,7 @@ impl Scratchpads {
     key: PlacementKey,
     placement: RelativePlacement,
   ) {
+    self.touch();
     self.placements.insert(key, placement);
   }
 
@@ -991,6 +1045,7 @@ impl Scratchpads {
 
   /// Records that the given scratchpad is docked to an edge.
   pub fn set_dock(&mut self, key: PlacementKey, dock: Dock) {
+    self.touch();
     self.docks.insert(key, dock);
   }
 
@@ -998,7 +1053,13 @@ impl Scratchpads {
   ///
   /// Returns the dock it had, if any.
   pub fn undock(&mut self, key: &PlacementKey) -> Option<Dock> {
-    self.docks.remove(key)
+    let dock = self.docks.remove(key);
+
+    if dock.is_some() {
+      self.touch();
+    }
+
+    dock
   }
 
   /// Gets the size the given scratchpad was resized to at a position, if
@@ -1024,6 +1085,7 @@ impl Scratchpads {
       .resized_size(&key, position)
       .map_or(size, |previous| previous.merged(size));
 
+    self.touch();
     self.sizes.insert((key, position), size);
   }
 
@@ -1032,6 +1094,7 @@ impl Scratchpads {
   ///
   /// Returns whether a placement was remembered.
   pub fn forget_placement(&mut self, key: &PlacementKey) -> bool {
+    self.touch();
     self.docks.remove(key);
     self.sizes.retain(|(sized_key, _), _| sized_key != key);
     self.placements.remove(key).is_some()
@@ -1040,6 +1103,7 @@ impl Scratchpads {
   /// Forgets all remembered placements, docks and sizes, e.g. when the
   /// config is reloaded.
   pub fn forget_all_placements(&mut self) {
+    self.touch();
     self.placements.clear();
     self.docks.clear();
     self.sizes.clear();
@@ -1052,6 +1116,7 @@ impl Scratchpads {
     let mut placements = self
       .placements
       .iter()
+      .filter(|(_, placement)| placement.is_finite())
       .map(|(key, placement)| (key.clone(), *placement))
       .collect::<Vec<_>>();
     placements.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -1066,6 +1131,7 @@ impl Scratchpads {
     let mut sizes = self
       .sizes
       .iter()
+      .filter(|(_, size)| size.is_finite())
       .map(|((key, position), size)| (key.clone(), *position, *size))
       .collect::<Vec<_>>();
     sizes.sort_by(|(key_a, position_a, _), (key_b, position_b, _)| {
@@ -1103,8 +1169,12 @@ impl Scratchpads {
       PlacementKey::Window(window_id) => has_window(*window_id),
     };
 
+    self.touch();
+
+    // Non-finite values (e.g. from a hand-edited file) are dropped, so
+    // that they can't break the layout.
     for (key, placement) in memory.placements {
-      if keeps(&key) {
+      if keeps(&key) && placement.is_finite() {
         self.placements.insert(key, placement);
       }
     }
@@ -1116,7 +1186,7 @@ impl Scratchpads {
     }
 
     for (key, position, size) in memory.sizes {
-      if keeps(&key) {
+      if keeps(&key) && size.is_finite() {
         self.sizes.insert((key, position), size);
       }
     }
@@ -1137,11 +1207,17 @@ impl Scratchpads {
     &mut self,
     window_id: Uuid,
   ) -> Option<NonTilingWindow> {
-    self
+    let window = self
       .entries
       .iter_mut()
       .find(|entry| entry.window_id == window_id)
-      .and_then(|entry| entry.stashed.take())
+      .and_then(|entry| entry.stashed.take());
+
+    if window.is_some() {
+      self.touch();
+    }
+
+    window
   }
 
   /// Stores the hidden window of the given entry. It keeps its place in
@@ -1153,6 +1229,8 @@ impl Scratchpads {
       .find(|entry| entry.window_id == window_id)
     {
       entry.stashed = Some(window);
+      // Not `touch`, since `entry` borrows `self.entries`.
+      self.revision = self.revision.wrapping_add(1);
     }
   }
 
@@ -1177,6 +1255,7 @@ impl Scratchpads {
 
   /// Takes all hidden windows, e.g. to restore them on exit.
   pub fn take_all_stashed(&mut self) -> Vec<NonTilingWindow> {
+    self.touch();
     self
       .entries
       .iter_mut()

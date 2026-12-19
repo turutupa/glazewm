@@ -310,9 +310,10 @@ impl WindowManager {
       Self::run_hooks(state, config)?;
     }
 
-    // Commands can change what's saved with the session without anything
-    // to sync (e.g. a scratchpad's remembered placement).
-    state.session.mark_dirty();
+    // Commands can change the scratchpads without anything to sync (e.g.
+    // a remembered placement). Other changes are noted by the sync.
+    let scratchpad_revision = state.scratchpads.revision();
+    state.session.note_changes(false, scratchpad_revision);
 
     if state.pending_sync.has_changes() {
       platform_sync(state, config)?;
@@ -1100,7 +1101,7 @@ impl WindowManager {
 
     // Save the session as it is now, before the windows are shown on
     // drop, and wait until it's written.
-    self.state.save_session();
+    self.state.save_session(true);
     self.state.session.finish();
 
     // Emit remaining WM events before exiting.
