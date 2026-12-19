@@ -70,7 +70,24 @@ app uses the generic one.
   The mail is found by the toast's subject, sender and time in the inbox
   and the folders under it; if Outlook has not synced it yet, it is looked
   for again for a minute. Needs classic Outlook installed with the same
-  mailbox; works alongside the new Outlook.
+  mailbox; works alongside the new Outlook. Mails written in HTML keep
+  their headings, lists, bold text and link text (no colours, pictures or
+  layout); plain-text mails, and HTML too deeply nested to read quickly,
+  show their text with long links shortened.
+- **Today** (a column to the right of the conversation when the window is
+  at least 960 px wide): with **Today from Outlook** on (menu or the
+  column's *Show my calendar*, saved as `outlook_today`; off by default)
+  it lists today's and tomorrow's meetings from the classic Outlook
+  calendar, recurring ones included and declined or cancelled ones left
+  out: all-day ones on top, past ones dimmed, a line at the current time,
+  the meeting under way and the next one marked with how long until they
+  end or start, tentative ones striped and free time muted. Meetings with
+  an online link (Teams, Zoom, Google Meet, Webex, Chime) get a *Join*
+  button, highlighted from 15 minutes before. The calendar is read when
+  the panel is shown (at most every 2 minutes) and again after midnight.
+  Narrower windows show a strip under the bar with the meeting under way
+  or the next one today. With the option off, the column lists Outlook's
+  reminder toasts.
 - **Your names** (menu, saved as `my_names`): mentions of them are
   highlighted, marked on the message and shown as `@` on the conversation.
 
@@ -207,12 +224,16 @@ skipped (logged).
 - Full emails from Outlook: only when turned on, and only for the
   conversation on screen. Classic Outlook runs in the background (without
   a window) while they are in use and is let go after 10 idle minutes,
-  when they are turned off and when the app closes, so an Outlook the app
-  started exits again. While it runs, classic Outlook
+  when both Outlook options are off and when the app closes, so an
+  Outlook the app started exits again. While it runs, classic Outlook
   may show its own new-mail alerts; turn those off in its options (Mail >
   Message arrival) if they double the new Outlook's. Mail text is kept in
   memory only (the last 12 conversations, and only while their
   notifications exist) and never logged.
+- Today from Outlook: the same classic Outlook connection, kept while
+  either option is on. Meetings' titles, places and join links are kept
+  in memory only (today's and tomorrow's, at most 60) and never logged;
+  the rest of a meeting's text is read only to find its join link.
 
 ## Limits
 

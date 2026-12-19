@@ -5,12 +5,14 @@ use anyhow::{bail, Context};
 use windows::{
   core::{BSTR, GUID, HSTRING, PCWSTR},
   Win32::{
-    Foundation::{FILETIME, SYSTEMTIME, VARIANT_FALSE},
+    Foundation::{FILETIME, SYSTEMTIME, VARIANT_FALSE, VARIANT_TRUE},
     System::{
       Com::{
         CLSIDFromProgID, CoCreateInstance, IDispatch, CLSCTX_LOCAL_SERVER,
-        DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPPARAMS,
+        DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET,
+        DISPATCH_PROPERTYPUT, DISPPARAMS,
       },
+      Ole::DISPID_PROPERTYPUT,
       Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime},
       Variant::{
         VariantClear, VariantTimeToSystemTime, VARENUM, VARIANT, VT_BOOL,
@@ -65,6 +67,19 @@ impl Value {
       let inner = &mut *variant.Anonymous.Anonymous;
       inner.vt = VT_I4;
       inner.Anonymous.lVal = number;
+    }
+    Self(variant)
+  }
+
+  /// A boolean argument.
+  pub fn bool_arg(value: bool) -> Self {
+    let mut variant = VARIANT::default();
+    // SAFETY: Sets the tag and the matching field of a zeroed variant.
+    unsafe {
+      let inner = &mut *variant.Anonymous.Anonymous;
+      inner.vt = VT_BOOL;
+      inner.Anonymous.boolVal =
+        if value { VARIANT_TRUE } else { VARIANT_FALSE };
     }
     Self(variant)
   }
@@ -143,23 +158,29 @@ impl Value {
     }
     // SAFETY: The tag says the date field is set.
     let date = unsafe { self.0.Anonymous.Anonymous.Anonymous.date };
-    ole_local_date_to_unix_ms(date)
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: Writes only to the given out-parameter.
+    if unsafe { VariantTimeToSystemTime(date, &raw mut local) } == 0 {
+      bail!("Invalid date.");
+    }
+    local_time_to_unix_ms(&local)
   }
 }
 
-/// Converts an automation date in local time to milliseconds since the
-/// Unix epoch.
-fn ole_local_date_to_unix_ms(date: f64) -> anyhow::Result<i64> {
-  let mut local = SYSTEMTIME::default();
+/// Converts a local date and time (in the current time zone) to
+/// milliseconds since the Unix epoch.
+pub fn local_time_to_unix_ms(local: &SYSTEMTIME) -> anyhow::Result<i64> {
   let mut utc = SYSTEMTIME::default();
   let mut file_time = FILETIME::default();
 
-  // SAFETY: Each call writes only to the given out-parameter.
+  // SAFETY: Each call reads `local` or the previous result and writes
+  // only to the given out-parameter.
   unsafe {
-    if VariantTimeToSystemTime(date, &raw mut local) == 0 {
-      bail!("Invalid date.");
-    }
-    TzSpecificLocalTimeToSystemTime(None, &raw const local, &raw mut utc)?;
+    TzSpecificLocalTimeToSystemTime(
+      None,
+      &raw const *local,
+      &raw mut utc,
+    )?;
     SystemTimeToFileTime(&raw const utc, &raw mut file_time)?;
   }
 
@@ -219,15 +240,23 @@ impl Object {
       .rev()
       .map(|value| unsafe { std::mem::transmute_copy(&value.0) })
       .collect();
+    // A property's new value is passed as the named "put" argument.
+    let mut put = [DISPID_PROPERTYPUT];
+    let putting = flags == DISPATCH_PROPERTYPUT;
     let params = DISPPARAMS {
       rgvarg: reversed.as_mut_ptr(),
-      rgdispidNamedArgs: std::ptr::null_mut(),
+      rgdispidNamedArgs: if putting {
+        put.as_mut_ptr()
+      } else {
+        std::ptr::null_mut()
+      },
       cArgs: u32::try_from(reversed.len())?,
-      cNamedArgs: 0,
+      cNamedArgs: u32::from(putting),
     };
 
     let mut result = Value(VARIANT::default());
-    // SAFETY: `params` points at `reversed`, which outlives the call;
+    // SAFETY: `params` points at `reversed` and `put`, which outlive the
+    // call;
     // the result is owned by `result`.
     unsafe {
       self.0.Invoke(
@@ -254,6 +283,11 @@ impl Object {
   /// Reads a property.
   pub fn get(&self, name: &str) -> anyhow::Result<Value> {
     self.invoke(name, DISPATCH_PROPERTYGET, &[])
+  }
+
+  /// Sets a property.
+  pub fn set(&self, name: &str, value: Value) -> anyhow::Result<()> {
+    self.invoke(name, DISPATCH_PROPERTYPUT, &[value]).map(drop)
   }
 
   /// Reads a property that holds an object.

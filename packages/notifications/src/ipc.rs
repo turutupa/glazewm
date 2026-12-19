@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-  mail::ThreadState, settings::ViewMode, themes::ThemeInfo,
-  view::GroupView,
+  agenda::AgendaState, mail::ThreadState, settings::ViewMode,
+  themes::ThemeInfo, view::GroupView,
 };
 
 /// A message posted by the page with `window.ipc.postMessage`.
@@ -54,6 +54,14 @@ pub enum PageMessage {
     /// Notification ID.
     id: u32,
   },
+  /// Turn the Today panel's meetings (read from the classic Outlook
+  /// calendar) on or off.
+  SetOutlookToday {
+    /// Whether to read them.
+    on: bool,
+  },
+  /// Read the day's meetings again (after a failed read).
+  LoadAgenda,
   /// Save the names the user goes by, highlighted when mentioned.
   SetMyNames {
     /// Names, e.g. a first name and a full name.
@@ -167,6 +175,12 @@ pub struct PageState<'a> {
   /// Whole conversations read for Outlook mail notifications, by
   /// notification ID.
   pub threads: BTreeMap<u32, &'a ThreadState>,
+  /// Whether the Today panel shows the day's meetings from Outlook.
+  pub outlook_today: bool,
+  /// The day's meetings as last read, if they were.
+  pub agenda: Option<&'a AgendaState>,
+  /// Whether the meetings are being read.
+  pub agenda_loading: bool,
   /// Names the user goes by, highlighted when mentioned.
   pub my_names: &'a [String],
 }
@@ -213,6 +227,15 @@ mod tests {
         .expect("thread"),
       PageMessage::LoadThread { id: 7 }
     );
+    assert_eq!(
+      PageMessage::parse(r#"{"type":"setOutlookToday","on":true}"#)
+        .expect("today"),
+      PageMessage::SetOutlookToday { on: true }
+    );
+    assert_eq!(
+      PageMessage::parse(r#"{"type":"loadAgenda"}"#).expect("agenda"),
+      PageMessage::LoadAgenda
+    );
     assert!(PageMessage::parse(r#"{"type":"format","disk":"C"}"#).is_err());
   }
 
@@ -234,12 +257,16 @@ mod tests {
       clear_read_in_slack: true,
       outlook_full_mail: false,
       threads: BTreeMap::from([(7, &ThreadState::Loading)]),
+      outlook_today: true,
+      agenda: None,
+      agenda_loading: true,
       my_names: &[],
     };
     let script = state.to_script().expect("script");
     assert!(script.starts_with("window.glzn && window.glzn.update({"));
     assert!(script.contains("\"view\":\"grouped\""));
     assert!(script.contains("\"threads\":{\"7\":{\"state\":\"loading\"}}"));
+    assert!(script.contains("\"agenda\":null,\"agendaLoading\":true"));
     assert!(script.ends_with(");"));
   }
 }

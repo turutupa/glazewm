@@ -53,6 +53,9 @@ pub struct Settings {
   /// Whether Outlook mails are shown in full, with their whole
   /// conversation, read from classic Outlook (off by default).
   pub outlook_full_mail: bool,
+  /// Whether the Today panel shows the day's meetings, read from the
+  /// classic Outlook calendar (off by default).
+  pub outlook_today: bool,
   /// Names the user goes by, highlighted when a message mentions them.
   pub my_names: Vec<String>,
 }
@@ -70,6 +73,7 @@ impl Default for Settings {
       slack_photos: false,
       clear_read_in_slack: true,
       outlook_full_mail: false,
+      outlook_today: false,
       my_names: Vec::new(),
     }
   }
@@ -219,6 +223,7 @@ mod tests {
       slack_photos: true,
       clear_read_in_slack: false,
       outlook_full_mail: true,
+      outlook_today: true,
       my_names: vec!["Sam".to_string()],
     };
     let text = toml::to_string(&settings).expect("encode");

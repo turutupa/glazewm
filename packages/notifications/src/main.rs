@@ -4,6 +4,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod activator;
+mod agenda;
 mod badges;
 mod classify;
 mod demo;

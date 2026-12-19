@@ -23,11 +23,13 @@
       <label class="mopt" title="Loads senders&#39; pictures from Slack: the only network request the viewer makes"><input id="opt-photos" type="checkbox"> Slack photos</label>
       <label class="mopt" title="Clears a Slack conversation once you have it open in Slack for a couple of seconds"><input id="opt-slackread" type="checkbox"> Clear when read in Slack</label>
       <label class="mopt" title="Shows Outlook emails in full, with the whole conversation, read from classic Outlook on this PC (runs it in the background while in use)"><input id="opt-outlook" type="checkbox"> Full emails from Outlook</label>
+      <label class="mopt" title="Shows today&#39;s and tomorrow&#39;s meetings beside your notifications, read from the classic Outlook calendar on this PC (runs it in the background while in use)"><input id="opt-today" type="checkbox"> Today from Outlook</label>
       <label class="mopt col">Your names <input id="opt-names" type="text" placeholder="e.g. Sam, Sam Lee" spellcheck="false" autocomplete="off"></label>
     </div>
   </div>
   <span id="status" class="status"></span>
 </header>
+<div id="nextbar" class="nextbar" hidden></div>
 <main id="main"></main>
 <footer class="hints"><kbd>j</kbd> <kbd>k</kbd> move &nbsp; <kbd>Enter</kbd> open &nbsp; <kbd>x</kbd> dismiss &nbsp; <kbd>c</kbd> copy &nbsp; <kbd>m</kbd> message &nbsp; <kbd>/</kbd> search &nbsp; <kbd>t</kbd> grouped / timeline &nbsp; <kbd>p</kbd> pin app &nbsp; <kbd>e</kbd> expand &nbsp; <kbd>Esc</kbd> hide</footer>
 <script src="plugins.js"></script>

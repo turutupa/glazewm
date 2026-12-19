@@ -6,6 +6,7 @@ use std::{collections::HashMap, path::PathBuf};
 use url::Url;
 
 use crate::{
+  agenda::AgendaState,
   badges::BadgeTracker,
   classify::{
     is_outlook_reminder, launch_uri, outlook_sender, slack_user,
@@ -45,12 +46,19 @@ pub enum Action {
   /// Read a mail's whole conversation from the mail app; the answer
   /// comes back through `Panel::set_thread`.
   LoadMail(MailQuery),
-  /// Let the mail app go (full mails were turned off).
-  ReleaseMail,
+  /// Read the day's meetings from the calendar; the answer comes back
+  /// through `Panel::set_agenda`.
+  LoadAgenda,
+  /// Let Outlook go (the options that read from it were turned off).
+  ReleaseOutlook,
 }
 
 /// Most conversations kept in memory.
 const MAX_THREADS: usize = 12;
+
+/// How long the day's meetings are shown as read before showing the
+/// panel reads them again, in milliseconds.
+const AGENDA_FRESH_MS: i64 = 2 * 60 * 1000;
 
 /// Returns a link from a message if it is a plain web link
 /// (`http`/`https` with a host), the only kind the page may open.
@@ -59,6 +67,14 @@ pub fn web_link(url: &str) -> Option<Url> {
   let url = Url::parse(url.trim()).ok()?;
   (matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
     .then_some(url)
+}
+
+/// Adds a render to `actions` unless they already end with one.
+fn with_render(mut actions: Vec<Action>) -> Vec<Action> {
+  if actions.last() != Some(&Action::Render) {
+    actions.push(Action::Render);
+  }
+  actions
 }
 
 /// Parses a `#rrggbb` colour.
@@ -93,6 +109,10 @@ pub struct Panel {
   /// Whole conversations of Outlook mail notifications, by notification
   /// ID, least recently asked for first; kept in memory only.
   threads: Vec<(u32, ThreadState)>,
+  /// The day's meetings as last read, while the Today panel is on.
+  agenda: Option<AgendaState>,
+  /// Whether the meetings are being read.
+  agenda_loading: bool,
 }
 
 impl Panel {
@@ -131,7 +151,51 @@ impl Panel {
       default_names: Vec::new(),
       app_icons: Vec::new(),
       threads: Vec::new(),
+      agenda: None,
+      agenda_loading: false,
     }
+  }
+
+  /// Asks for the day's meetings when the Today panel is on and they
+  /// were not read in the last `AGENDA_FRESH_MS` (or the last read
+  /// failed); called when the panel is shown.
+  pub fn refresh_agenda(&mut self, now_ms: i64) -> Vec<Action> {
+    let fresh = matches!(
+      &self.agenda,
+      Some(AgendaState::Ready { read_ms, .. })
+        if (0..AGENDA_FRESH_MS).contains(&(now_ms - read_ms))
+    );
+    if fresh {
+      return Vec::new();
+    }
+    self.load_agenda()
+  }
+
+  /// Asks for the day's meetings unless they are being read or the
+  /// Today panel is off.
+  fn load_agenda(&mut self) -> Vec<Action> {
+    if !self.settings.outlook_today || self.agenda_loading {
+      return Vec::new();
+    }
+    self.agenda_loading = true;
+    vec![Action::LoadAgenda, Action::Render]
+  }
+
+  /// Records what was read of the day's meetings; dropped when the
+  /// Today panel was turned off meanwhile.
+  pub fn set_agenda(&mut self, state: AgendaState) -> Vec<Action> {
+    if !self.settings.outlook_today {
+      return Vec::new();
+    }
+    self.agenda_loading = false;
+    self.agenda = Some(state);
+    vec![Action::Render]
+  }
+
+  /// Lets Outlook go once neither option reads from it.
+  fn release_outlook(&self) -> Option<Action> {
+    (!self.settings.outlook_full_mail && !self.settings.outlook_today)
+      .then_some(Action::ReleaseOutlook)
   }
 
   /// Asks for the whole conversation of an Outlook mail notification,
@@ -323,10 +387,41 @@ impl Panel {
     }
   }
 
+  /// Turns full Outlook mails on or off; off forgets the conversations
+  /// read.
+  fn set_full_mail(&mut self, on: bool) -> Vec<Action> {
+    self.settings.outlook_full_mail = on;
+    self.save();
+    if !on {
+      self.threads.clear();
+    }
+    with_render(self.release_outlook().into_iter().collect())
+  }
+
+  /// Turns the Today panel's meetings on (reading them) or off
+  /// (forgetting them).
+  fn set_today(&mut self, on: bool) -> Vec<Action> {
+    self.settings.outlook_today = on;
+    self.save();
+    if on {
+      return with_render(self.load_agenda());
+    }
+    self.agenda = None;
+    self.agenda_loading = false;
+    with_render(self.release_outlook().into_iter().collect())
+  }
+
   /// Applies a page message and returns what the platform must do.
   pub fn handle(&mut self, message: PageMessage) -> Vec<Action> {
     match message {
-      PageMessage::Ready => vec![Action::Render],
+      PageMessage::Ready => {
+        let actions = if self.agenda.is_none() {
+          self.load_agenda()
+        } else {
+          Vec::new()
+        };
+        with_render(actions)
+      }
       PageMessage::Open { id, clear } => self.open(id, clear),
       PageMessage::MessageSender { id } => self.message_sender(id),
       PageMessage::OpenLink { url } => match web_link(&url) {
@@ -351,17 +446,10 @@ impl Panel {
         self.save();
         vec![Action::Render]
       }
-      PageMessage::SetOutlookFullMail { on } => {
-        self.settings.outlook_full_mail = on;
-        self.save();
-        if on {
-          vec![Action::Render]
-        } else {
-          self.threads.clear();
-          vec![Action::ReleaseMail, Action::Render]
-        }
-      }
+      PageMessage::SetOutlookFullMail { on } => self.set_full_mail(on),
       PageMessage::LoadThread { id } => self.load_thread(id),
+      PageMessage::SetOutlookToday { on } => self.set_today(on),
+      PageMessage::LoadAgenda => self.load_agenda(),
       PageMessage::SetMyNames { names } => {
         self.settings.set_my_names(names);
         self.save();
@@ -463,6 +551,9 @@ impl Panel {
         .iter()
         .map(|(id, state)| (*id, state))
         .collect(),
+      outlook_today: self.settings.outlook_today,
+      agenda: self.agenda.as_ref(),
+      agenda_loading: self.agenda_loading,
       my_names: self.my_names(),
     }
     .to_script()
@@ -643,12 +734,95 @@ mod tests {
 
     assert_eq!(
       panel.handle(PageMessage::SetOutlookFullMail { on: false }),
-      [Action::ReleaseMail, Action::Render]
+      [Action::ReleaseOutlook, Action::Render]
     );
     assert_eq!(
       panel.set_thread(14, ThreadState::Missing),
       [],
       "dropped when off"
+    );
+  }
+
+  #[test]
+  fn the_agenda_is_opt_in_and_read_when_stale() {
+    let mut panel = panel();
+    let minute = 60_000;
+    assert_eq!(panel.refresh_agenda(0), [], "off");
+    assert_eq!(panel.handle(PageMessage::LoadAgenda), [], "off");
+
+    assert_eq!(
+      panel.handle(PageMessage::SetOutlookToday { on: true }),
+      [Action::LoadAgenda, Action::Render]
+    );
+    assert!(panel.settings().outlook_today);
+    assert_eq!(panel.refresh_agenda(0), [], "being read");
+    assert!(panel
+      .render_script()
+      .expect("script")
+      .contains("\"agenda\":null,\"agendaLoading\":true"));
+
+    let ready = AgendaState::Ready {
+      meetings: Vec::new(),
+      read_ms: 10 * minute,
+    };
+    assert_eq!(panel.set_agenda(ready), [Action::Render]);
+    assert_eq!(panel.refresh_agenda(11 * minute), [], "fresh");
+    assert_eq!(
+      panel.refresh_agenda(10 * minute + AGENDA_FRESH_MS),
+      [Action::LoadAgenda, Action::Render],
+      "stale"
+    );
+    panel.set_agenda(AgendaState::Failed {
+      reason: "Closed".to_string(),
+    });
+    assert_eq!(panel.refresh_agenda(0).len(), 2, "failed reads retry");
+    panel.set_agenda(AgendaState::Ready {
+      meetings: Vec::new(),
+      read_ms: 20 * minute,
+    });
+    assert_eq!(
+      panel.refresh_agenda(19 * minute).len(),
+      2,
+      "a clock that went back reads again"
+    );
+
+    // Off: dropped, and a late answer is ignored.
+    assert_eq!(
+      panel.handle(PageMessage::SetOutlookToday { on: false }),
+      [Action::ReleaseOutlook, Action::Render]
+    );
+    assert_eq!(
+      panel.set_agenda(AgendaState::Failed {
+        reason: "late".to_string()
+      }),
+      []
+    );
+    assert!(panel
+      .render_script()
+      .expect("script")
+      .contains("\"agenda\":null,\"agendaLoading\":false"));
+  }
+
+  #[test]
+  fn outlook_is_released_only_when_nothing_reads_from_it() {
+    let mut panel = panel();
+    panel.handle(PageMessage::SetOutlookFullMail { on: true });
+    panel.handle(PageMessage::SetOutlookToday { on: true });
+
+    assert_eq!(
+      panel.handle(PageMessage::SetOutlookToday { on: false }),
+      [Action::Render],
+      "full mails still read"
+    );
+    panel.handle(PageMessage::SetOutlookToday { on: true });
+    assert_eq!(
+      panel.handle(PageMessage::SetOutlookFullMail { on: false }),
+      [Action::Render],
+      "the agenda still reads"
+    );
+    assert_eq!(
+      panel.handle(PageMessage::SetOutlookToday { on: false }),
+      [Action::ReleaseOutlook, Action::Render]
     );
   }
 

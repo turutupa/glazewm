@@ -1,27 +1,45 @@
-//! Reads whole mail conversations from classic Outlook, through its
-//! automation object model, for the opt-in full-mail view.
+//! Reads whole mail conversations and the day's meetings from classic
+//! Outlook, through its automation object model, for the opt-in
+//! full-mail view and Today panel.
 //!
 //! Runs on a thread of its own. Outlook is started (without a window)
 //! on the first request and released after `IDLE` without requests, when
-//! full mails are turned off and when the app closes, so an Outlook this
-//! worker started exits again. Mail content is never logged.
+//! both options are turned off and when the app closes, so an Outlook
+//! this worker started exits again. Mail and meeting content is never
+//! logged.
 
 use std::{
   sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
   thread,
-  time::{Duration, Instant},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::Context;
-use windows::Win32::System::Com::{
-  CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
-  COINIT_DISABLE_OLE1DDE,
+use anyhow::{bail, Context};
+use windows::{
+  core::PCWSTR,
+  Win32::{
+    Foundation::SYSTEMTIME,
+    Globalization::{GetDateFormatEx, DATE_SHORTDATE},
+    System::{
+      Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        COINIT_DISABLE_OLE1DDE,
+      },
+      SystemInformation::GetLocalTime,
+    },
+  },
 };
 
-use super::dispatch::{Object, Value};
-use crate::mail::{
-  best_match, order_thread, thread_subject, MailMessage, MailQuery,
-  ThreadState,
+use super::dispatch::{local_time_to_unix_ms, Object, Value};
+use crate::{
+  agenda::{
+    clean_location, clean_title, join_link, order_agenda, AgendaState,
+    Date, Meeting, AGENDA_DAYS,
+  },
+  mail::{
+    best_match, order_thread, thread_subject, MailMessage, MailQuery,
+    ThreadState,
+  },
 };
 
 /// How long Outlook is kept after the last request.
@@ -52,14 +70,46 @@ const MAIL_ITEM: i32 = 0;
 /// `olUserItems`, a table's items (not hidden ones).
 const USER_ITEMS: i32 = 0;
 
+/// `olFolderCalendar`.
+const FOLDER_CALENDAR: i32 = 9;
+
+/// Most calendar items read for the agenda (recurring meetings come as
+/// one item per occurrence).
+const MAX_CALENDAR_ITEMS: usize = 150;
+
+/// `olFree`, a meeting's busy status that leaves the user free.
+const BUSY_FREE: i32 = 0;
+
+/// `olTentative`, a tentative busy status.
+const BUSY_TENTATIVE: i32 = 1;
+
+/// `olResponseTentative`.
+const RESPONSE_TENTATIVE: i32 = 2;
+
+/// `olResponseDeclined`.
+const RESPONSE_DECLINED: i32 = 4;
+
+/// `olMeetingCanceled` and `olMeetingReceivedAndCanceled`.
+const MEETING_CANCELED: [i32; 2] = [5, 7];
+
 /// What the worker is asked to do.
 enum Request {
   /// Read a mail's conversation.
   Load(MailQuery),
-  /// Let Outlook go now (full mails were turned off).
+  /// Read today's and tomorrow's meetings.
+  Agenda,
+  /// Let Outlook go now (the options that use it were turned off).
   Release,
   /// Let Outlook go and end.
   Stop,
+}
+
+/// An answer from the worker.
+pub enum OutlookEvent {
+  /// A mail's conversation, by notification ID.
+  Thread(u32, ThreadState),
+  /// The day's meetings.
+  Agenda(AgendaState),
 }
 
 /// The running worker.
@@ -77,6 +127,14 @@ impl OutlookReader {
   /// Returns `false` when the worker is gone.
   pub fn load(&self, query: MailQuery) -> bool {
     self.requests.send(Request::Load(query)).is_ok()
+  }
+
+  /// Asks for today's and tomorrow's meetings; the answer comes through
+  /// the callback given to `spawn`.
+  ///
+  /// Returns `false` when the worker is gone.
+  pub fn load_agenda(&self) -> bool {
+    self.requests.send(Request::Agenda).is_ok()
   }
 
   /// Lets Outlook go now, so an Outlook the worker started exits; it is
@@ -103,10 +161,10 @@ impl OutlookReader {
 
 /// Starts the worker on a thread of its own.
 ///
-/// Each lookup is answered once through `on_thread`, on the worker's
+/// Each request is answered once through `on_event`, on the worker's
 /// thread. Returns `None` when the thread cannot start.
 pub fn spawn(
-  on_thread: impl Fn(u32, ThreadState) + Send + 'static,
+  on_event: impl Fn(OutlookEvent) + Send + 'static,
 ) -> Option<OutlookReader> {
   let (requests, receiver) = mpsc::channel();
   let (ended_sender, ended) = mpsc::channel::<()>();
@@ -128,20 +186,24 @@ pub fn spawn(
         };
 
         if init.is_ok() {
-          Worker::new(&on_thread).serve(&receiver);
+          Worker::new(&on_event).serve(&receiver);
           // SAFETY: Balances the successful `CoInitializeEx` above; every
           // COM object was dropped with the worker.
           unsafe { CoUninitialize() };
         } else {
           tracing::warn!("Cannot start COM for Outlook: {init:?}");
+          let reason = || "Outlook cannot be reached.".to_string();
           while let Ok(request) = receiver.recv() {
             match request {
-              Request::Load(query) => on_thread(
+              Request::Load(query) => on_event(OutlookEvent::Thread(
                 query.id,
-                ThreadState::Failed {
-                  reason: "Outlook cannot be reached.".to_string(),
-                },
-              ),
+                ThreadState::Failed { reason: reason() },
+              )),
+              Request::Agenda => {
+                on_event(OutlookEvent::Agenda(AgendaState::Failed {
+                  reason: reason(),
+                }));
+              }
               Request::Release => {}
               Request::Stop => break,
             }
@@ -171,7 +233,7 @@ struct Retry {
 /// The worker's state, on its thread.
 struct Worker<'a> {
   /// Called with each answer.
-  on_thread: &'a dyn Fn(u32, ThreadState),
+  on_event: &'a dyn Fn(OutlookEvent),
   /// The open connection to Outlook, if any.
   session: Option<Session>,
   /// Lookups waiting for Outlook to sync.
@@ -182,9 +244,9 @@ struct Worker<'a> {
 
 impl<'a> Worker<'a> {
   /// Creates an idle worker.
-  fn new(on_thread: &'a dyn Fn(u32, ThreadState)) -> Self {
+  fn new(on_event: &'a dyn Fn(OutlookEvent)) -> Self {
     Self {
-      on_thread,
+      on_event,
       session: None,
       retries: Vec::new(),
       last_used: Instant::now(),
@@ -216,7 +278,8 @@ impl<'a> Worker<'a> {
           self.retries.retain(|retry| retry.query.id != query.id);
           self.look_up(query, 0);
         }
-        Ok(Request::Release) => self.release("full mails turned off"),
+        Ok(Request::Agenda) => self.read_agenda(),
+        Ok(Request::Release) => self.release("no longer used"),
         Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => {
           self.release("closing");
           break;
@@ -272,14 +335,49 @@ impl<'a> Worker<'a> {
       }
       ThreadState::Failed { .. } | ThreadState::Loading => {}
     }
-    (self.on_thread)(query.id, state);
+    (self.on_event)(OutlookEvent::Thread(query.id, state));
   }
 
   /// Reads the conversation of the toast's mail.
+  fn load(&mut self, query: &MailQuery) -> ThreadState {
+    match self.with_session(|session| session.conversation(query)) {
+      Ok(Some(messages)) => ThreadState::Ready { messages },
+      Ok(None) => ThreadState::Missing,
+      Err(reason) => ThreadState::Failed { reason },
+    }
+  }
+
+  /// Reads today's and tomorrow's meetings and answers.
+  fn read_agenda(&mut self) {
+    self.last_used = Instant::now();
+    let started = Instant::now();
+
+    let state = match self.with_session(Session::agenda) {
+      Ok(meetings) => {
+        tracing::info!(
+          "Read {} meetings in {} ms.",
+          meetings.len(),
+          started.elapsed().as_millis()
+        );
+        AgendaState::Ready {
+          meetings,
+          read_ms: now_ms(),
+        }
+      }
+      Err(reason) => AgendaState::Failed { reason },
+    };
+    (self.on_event)(OutlookEvent::Agenda(state));
+  }
+
+  /// Runs `read` on the connection to Outlook, opening one if needed.
   ///
   /// A connection Outlook dropped (the user closed it) fails once, so a
-  /// failed read is tried again on a new connection.
-  fn load(&mut self, query: &MailQuery) -> ThreadState {
+  /// failed read is tried again on a new connection. Returns the reason
+  /// for the user when it fails.
+  fn with_session<T>(
+    &mut self,
+    read: impl Fn(&Session) -> anyhow::Result<T>,
+  ) -> Result<T, String> {
     let mut last_error = None;
 
     for _ in 0..2 {
@@ -289,21 +387,15 @@ impl<'a> Worker<'a> {
           Ok(session) => session,
           Err(err) => {
             tracing::warn!("Cannot open Outlook: {err:#}");
-            return ThreadState::Failed {
-              reason: err.to_string(),
-            };
+            return Err(err.to_string());
           }
         },
       };
 
-      match session.conversation(query) {
-        Ok(Some(messages)) => {
+      match read(&session) {
+        Ok(value) => {
           self.session = Some(session);
-          return ThreadState::Ready { messages };
-        }
-        Ok(None) => {
-          self.session = Some(session);
-          return ThreadState::Missing;
+          return Ok(value);
         }
         Err(err) => {
           tracing::warn!("Cannot read from Outlook: {err:#}");
@@ -312,13 +404,77 @@ impl<'a> Worker<'a> {
       }
     }
 
-    ThreadState::Failed {
-      reason: last_error.map_or_else(
-        || "Outlook cannot be read.".to_string(),
-        |err| format!("Outlook cannot be read: {err}"),
-      ),
-    }
+    Err(last_error.map_or_else(
+      || "Outlook cannot be read.".to_string(),
+      |err| format!("Outlook cannot be read: {err}"),
+    ))
   }
+}
+
+/// Current time in milliseconds since the Unix epoch.
+fn now_ms() -> i64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |elapsed| {
+      i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+    })
+}
+
+/// Today in local time.
+fn local_today() -> Date {
+  // SAFETY: Takes no arguments and returns the local time.
+  let now = unsafe { GetLocalTime() };
+  Date {
+    year: i32::from(now.wYear),
+    month: u32::from(now.wMonth),
+    day: u32::from(now.wDay),
+  }
+}
+
+/// A day as a `SYSTEMTIME` at midnight.
+fn midnight(day: Date) -> anyhow::Result<SYSTEMTIME> {
+  Ok(SYSTEMTIME {
+    wYear: u16::try_from(day.year)?,
+    wMonth: u16::try_from(day.month)?,
+    wDay: u16::try_from(day.day)?,
+    ..SYSTEMTIME::default()
+  })
+}
+
+/// A day in the user's short date form ("18/12/2026", "12/18/2026"),
+/// which Outlook's item filters read.
+fn short_date(day: Date) -> anyhow::Result<String> {
+  let time = midnight(day)?;
+  let mut buffer = [0u16; 128];
+  // SAFETY: Reads `time` and writes at most the buffer's length; the
+  // null locale, format and calendar mean the user's defaults.
+  let written = unsafe {
+    GetDateFormatEx(
+      PCWSTR::null(),
+      DATE_SHORTDATE,
+      Some(&raw const time),
+      PCWSTR::null(),
+      Some(&mut buffer),
+      PCWSTR::null(),
+    )
+  };
+  let length = usize::try_from(written)?;
+  if length == 0 {
+    bail!("Cannot format a date.");
+  }
+  Ok(String::from_utf16_lossy(&buffer[..length - 1]))
+}
+
+/// A day in the US form ("12/18/2026"), which Outlook also reads.
+fn us_date(day: Date) -> String {
+  format!("{}/{}/{}", day.month, day.day, day.year)
+}
+
+/// Builds an Outlook item filter (Jet) for items that overlap the days
+/// from `from` up to `to` (dates written as Outlook reads them).
+fn overlap_filter(from: &str, to: &str) -> String {
+  let quote = |text: &str| text.replace('\'', "''");
+  format!("[Start] < '{}' AND [End] > '{}'", quote(to), quote(from))
 }
 
 /// A connection to Outlook's mail store.
@@ -447,6 +603,59 @@ impl Session {
     }))
   }
 
+  /// Reads today's and tomorrow's meetings from the default calendar,
+  /// recurring ones included, without declined or cancelled ones.
+  fn agenda(&self) -> anyhow::Result<Vec<Meeting>> {
+    let today = local_today();
+    let after = today.add_days(AGENDA_DAYS);
+    let from_ms = local_time_to_unix_ms(&midnight(today)?)?;
+    let to_ms = local_time_to_unix_ms(&midnight(after)?)?;
+
+    let items = self
+      .namespace
+      .call_object("GetDefaultFolder", &[Value::int_arg(FOLDER_CALENDAR)])?
+      .context("Outlook has no calendar.")?
+      .get_object("Items")?;
+    // Recurring meetings come as one item per occurrence only when the
+    // items are sorted by start first.
+    items.call("Sort", &[Value::text_arg("[Start]")])?;
+    items.set("IncludeRecurrences", Value::bool_arg(true))?;
+
+    // Filters take dates in the user's short form; the US form is the
+    // fallback for a short form Outlook does not read.
+    let local = overlap_filter(&short_date(today)?, &short_date(after)?);
+    let us = overlap_filter(&us_date(today), &us_date(after));
+    let found =
+      match items.call_object("Restrict", &[Value::text_arg(&local)]) {
+        Ok(found) => found,
+        Err(err) => {
+          tracing::info!(
+            "Calendar filter in the short date form failed: {err:#}"
+          );
+          items.call_object("Restrict", &[Value::text_arg(&us)])?
+        }
+      }
+      .context("The calendar cannot be filtered.")?;
+
+    let mut meetings = Vec::new();
+    let mut next = found.call_object("GetFirst", &[])?;
+    let mut read = 0;
+    while let Some(item) = next {
+      if read == MAX_CALENDAR_ITEMS {
+        break;
+      }
+      read += 1;
+      match meeting(&item) {
+        Ok(meeting) => meetings.extend(meeting),
+        Err(err) => tracing::info!("Skipped a calendar item: {err:#}"),
+      }
+      next = found.call_object("GetNext", &[])?;
+    }
+
+    // The filter's dates are read by Outlook; the times here are exact.
+    Ok(order_agenda(meetings, from_ms, to_ms))
+  }
+
   /// Finds the toast's mail: in the inbox, then in the folders under it;
   /// by exact subject, then by subject without reply prefixes.
   fn find(&self, query: &MailQuery) -> anyhow::Result<Option<Object>> {
@@ -510,6 +719,36 @@ impl Session {
       None => Ok(None),
     }
   }
+}
+
+/// Reads a calendar item; `None` for a declined or cancelled meeting.
+fn meeting(item: &Object) -> anyhow::Result<Option<Meeting>> {
+  // Appointments without attendees have no meeting or response status.
+  let number = |name: &str| item.get(name).and_then(|value| value.int());
+  if number("MeetingStatus").is_ok_and(|s| MEETING_CANCELED.contains(&s)) {
+    return Ok(None);
+  }
+  let response = number("ResponseStatus").unwrap_or(0);
+  if response == RESPONSE_DECLINED {
+    return Ok(None);
+  }
+  let busy = number("BusyStatus").unwrap_or(-1);
+
+  let location = item.get("Location")?.text()?;
+  // A meeting's text can be long; only its join link is kept.
+  let body = item.get("Body").and_then(|body| body.text());
+  let join_url = join_link(&location, body.as_deref().unwrap_or_default());
+
+  Ok(Some(Meeting {
+    title: clean_title(&item.get("Subject")?.text()?),
+    start_ms: item.get("Start")?.local_time_ms()?,
+    end_ms: item.get("End")?.local_time_ms()?,
+    location: clean_location(&location),
+    join_url,
+    all_day: item.get("AllDayEvent")?.bool()?,
+    tentative: response == RESPONSE_TENTATIVE || busy == BUSY_TENTATIVE,
+    free: busy == BUSY_FREE,
+  }))
 }
 
 /// A mail with the toast's subject.
@@ -629,6 +868,37 @@ mod tests {
       dasl_equals("urn:schemas:httpmail:subject", " Sam's plan "),
       "@SQL=\"urn:schemas:httpmail:subject\" = 'Sam''s plan'"
     );
+    let day = Date {
+      year: 2026,
+      month: 3,
+      day: 9,
+    };
+    assert_eq!(
+      overlap_filter(&us_date(day), &us_date(day.add_days(2))),
+      "[Start] < '3/11/2026' AND [End] > '3/9/2026'"
+    );
+    assert_eq!(
+      overlap_filter("a'b", "c"),
+      "[Start] < 'c' AND [End] > 'a''b'"
+    );
+  }
+
+  #[test]
+  fn formats_dates_the_way_the_user_reads_them() {
+    let date = short_date(Date {
+      year: 2026,
+      month: 3,
+      day: 9,
+    })
+    .expect("date");
+    assert!(date.contains("2026") || date.contains("26"), "{date}");
+    assert!(date.contains('3') && date.contains('9'), "{date}");
+    assert!(short_date(Date {
+      year: -1,
+      month: 1,
+      day: 1
+    })
+    .is_err());
   }
 
   /// Hex length of a conversation index that starts a conversation; a
@@ -685,16 +955,18 @@ mod tests {
   fn reads_a_conversation_from_outlook() {
     let query = newest_inbox_mail().expect("newest inbox mail");
     let (sender, receiver) = mpsc::channel();
-    let worker = spawn(move |id, state| {
-      let _ = sender.send((id, state));
+    let worker = spawn(move |event| {
+      let _ = sender.send(event);
     })
     .expect("worker");
 
     let started = Instant::now();
     assert!(worker.load(query), "worker running");
-    let (id, state) = receiver
-      .recv_timeout(Duration::from_secs(180))
-      .expect("answer");
+    let Ok(OutlookEvent::Thread(id, state)) =
+      receiver.recv_timeout(Duration::from_secs(180))
+    else {
+      panic!("no conversation came back");
+    };
 
     assert_eq!(id, 1);
     match state {
@@ -711,6 +983,58 @@ mod tests {
         assert_ne!(messages, Vec::new());
       }
       other => panic!("unexpected {other:?}"),
+    }
+
+    assert!(worker.stop(Duration::from_secs(30)), "the worker ends");
+  }
+
+  /// Reads today's and tomorrow's meetings from the real classic
+  /// Outlook, through the worker. Prints counts only.
+  ///
+  /// Needs classic Outlook with a calendar: `cargo test -p notifications
+  /// -- --ignored reads_the_agenda_from_outlook --nocapture`.
+  #[test]
+  #[ignore = "needs classic Outlook and a calendar"]
+  fn reads_the_agenda_from_outlook() {
+    let (sender, receiver) = mpsc::channel();
+    let worker = spawn(move |event| {
+      let _ = sender.send(event);
+    })
+    .expect("worker");
+
+    let started = Instant::now();
+    assert!(worker.load_agenda(), "worker running");
+    let Ok(OutlookEvent::Agenda(state)) =
+      receiver.recv_timeout(Duration::from_secs(180))
+    else {
+      panic!("no agenda came back");
+    };
+
+    match state {
+      AgendaState::Ready { meetings, .. } => {
+        let today = local_today();
+        let from = local_time_to_unix_ms(&midnight(today).expect("day"))
+          .expect("ms");
+        let to = local_time_to_unix_ms(
+          &midnight(today.add_days(AGENDA_DAYS)).expect("day"),
+        )
+        .expect("ms");
+        println!(
+          "{} meetings ({} all day, {} with a join link, {} tentative), {} ms",
+          meetings.len(),
+          meetings.iter().filter(|m| m.all_day).count(),
+          meetings.iter().filter(|m| m.join_url.is_some()).count(),
+          meetings.iter().filter(|m| m.tentative).count(),
+          started.elapsed().as_millis()
+        );
+        assert!(meetings.iter().all(
+          |m| m.start_ms < to && (m.end_ms > from || m.start_ms >= from)
+        ));
+        assert!(meetings
+          .windows(2)
+          .all(|w| w[0].start_ms <= w[1].start_ms));
+      }
+      AgendaState::Failed { reason } => panic!("failed: {reason}"),
     }
 
     assert!(worker.stop(Duration::from_secs(30)), "the worker ends");

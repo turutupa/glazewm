@@ -1,6 +1,7 @@
 //! Fake notifications for `--demo` mode. Nothing here is real data.
 
 use crate::{
+  agenda::{AgendaState, Meeting},
   classify::SLACK_AUMID,
   mail::{MailMessage, MailQuery, ThreadState},
   model::RawNotification,
@@ -272,6 +273,47 @@ pub fn thread(query: &MailQuery) -> ThreadState {
       )
       .with_html(&html),
     ],
+  }
+}
+
+/// Builds a fake day of meetings around `now_ms`: one over, one under
+/// way, one about to start with a join link, one later, one all day and
+/// one tomorrow.
+#[must_use]
+pub fn agenda(now_ms: i64) -> AgendaState {
+  let minute = 60 * 1000;
+  let at = |minutes: i64| now_ms + minutes * minute;
+  let meeting = |title: &str, start_ms: i64, end_ms: i64| Meeting {
+    title: title.to_string(),
+    start_ms,
+    end_ms,
+    location: String::new(),
+    join_url: None,
+    all_day: false,
+    tentative: false,
+    free: false,
+  };
+
+  let mut standup = meeting("Team standup", at(-120), at(-105));
+  standup.location = "Room 4".to_string();
+  let mut review = meeting("Design review", at(-20), at(10));
+  review.join_url =
+    Some("https://teams.microsoft.com/l/meetup-join/demo".to_string());
+  let mut sync = meeting("Offsite planning", at(25), at(55));
+  sync.join_url = Some("https://meet.google.com/abc-defg-hij".to_string());
+  sync.location = "Microsoft Teams Meeting".to_string();
+  let mut focus = meeting("Focus time", at(90), at(180));
+  focus.free = true;
+  let mut demo = meeting("Demo prep", at(200), at(230));
+  demo.tentative = true;
+  let mut holiday = meeting("Priya out of office", at(-600), at(600));
+  holiday.all_day = true;
+  let tomorrow =
+    meeting("1:1 with Ann Example", at(24 * 60), at(24 * 60 + 30));
+
+  AgendaState::Ready {
+    meetings: vec![holiday, standup, review, sync, focus, demo, tomorrow],
+    read_ms: now_ms,
   }
 }
 

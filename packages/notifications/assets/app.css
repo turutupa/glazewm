@@ -313,3 +313,45 @@ a.lnk.chiplink:hover{background:color-mix(in srgb,var(--ac) 26%,transparent)}
 .acc .mails .mail.mine{background:color-mix(in srgb,var(--ac) 10%,transparent)}
 #toast{position:fixed;left:50%;bottom:44px;transform:translate(-50%,8px);background:var(--surf2);color:var(--tx);padding:6px 14px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .15s,transform .15s}
 #toast.show{opacity:1;transform:translate(-50%,0)}
+
+/* Today: a column of the day's meetings beside the conversation (wide
+   windows), else a one-line strip under the bar. */
+.today{width:264px;flex:none;background:var(--side);padding:14px 12px 12px;overflow:auto;border-radius:14px 0 0 0}
+.tdh{display:flex;align-items:baseline;gap:8px;padding:0 4px 10px}
+.tdh b{font-size:16px;font-weight:650}
+.tdh span{color:var(--mu);font-size:13px}
+.tdl{width:7px;height:7px;border-radius:50%;background:var(--ac);align-self:center;animation:pulse 1s ease-in-out infinite alternate}
+.today .tnote{padding:2px 4px 10px}
+.tsub{color:var(--mu);font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;padding:14px 4px 6px}
+.tsub span{text-transform:none;letter-spacing:0;font-weight:500;margin-left:4px}
+.allday{background:var(--surf);border-radius:8px;padding:3px 10px;margin:0 0 6px;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ev{display:flex;gap:10px;align-items:flex-start;padding:8px 8px 8px 10px;border-radius:10px;margin-bottom:2px;box-shadow:inset 3px 0 0 var(--sb)}
+.ev.live{background:var(--acbg);box-shadow:inset 3px 0 0 var(--ac)}
+.ev.next{background:var(--surf);box-shadow:inset 3px 0 0 var(--ac)}
+.ev.past{opacity:.5}
+.ev.tent{box-shadow:inset 3px 0 0 transparent;background-image:linear-gradient(var(--sb) 50%,transparent 0);background-size:3px 6px;background-repeat:repeat-y}
+.ev.tent.next,.ev.tent.live{background-color:var(--surf)}
+.ev.free .evn{color:var(--mu);font-weight:500}
+.ev.rem{cursor:pointer;box-shadow:inset 3px 0 0 color-mix(in srgb,#7b83eb 60%,transparent)}
+.ev.rem:hover{background:var(--surf)}
+.evt{width:52px;flex:none;display:flex;flex-direction:column;font-size:13px;font-variant-numeric:tabular-nums;line-height:1.35}
+.evt small{color:var(--mu);font-size:12px}
+.evb{flex:1;min-width:0}
+.evn{font-size:14px;font-weight:600;line-height:1.35;overflow-wrap:anywhere}
+.evm{color:var(--mu);font-size:12.5px;line-height:1.4;margin-top:1px;overflow-wrap:anywhere}
+.rel{color:var(--ac);font-weight:600}
+.evnone{color:var(--mu);font-size:13px;padding:6px 10px}
+.nowline{position:relative;height:0;border-top:1.5px solid var(--ac);margin:9px 0 9px 4px}
+.nowline::before{content:"";position:absolute;left:-4px;top:-5px;width:8px;height:8px;border-radius:50%;background:var(--ac)}
+.nowline span{position:absolute;right:0;top:-9px;font-size:11px;line-height:16px;padding:0 6px;border-radius:8px;background:var(--side);color:var(--ac);font-variant-numeric:tabular-nums}
+.evs.tmr .ev{padding-top:6px;padding-bottom:6px}
+.join{flex:none;align-self:center;border:0;border-radius:8px;padding:4px 10px;font-family:inherit;font-size:12px;font-weight:600;line-height:1.4;cursor:pointer;background:var(--surf2);color:var(--tx)}
+.join:hover{filter:brightness(1.15)}
+.join.pri{background:var(--ac);color:var(--win)}
+.nextbar{display:flex;align-items:center;gap:8px;margin:0 16px 8px;padding:6px 8px 6px 12px;border-radius:10px;background:var(--surf);font-size:13px;flex:none;white-space:nowrap;min-width:0}
+.nextbar[hidden]{display:none}
+.nbl{color:var(--ac);font-weight:650;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+.nbt{color:var(--mu);font-variant-numeric:tabular-nums}
+.nbn{font-weight:600;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
+.nextbar .rel{margin-right:auto}
+@media (prefers-reduced-motion:reduce){.tdl,.tnote.loading::before{animation:none}}

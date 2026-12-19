@@ -25,6 +25,7 @@ use super::{
   outlook, slack_window, system,
 };
 use crate::{
+  agenda::AgendaState,
   images,
   ipc::{PageMessage, SystemColors},
   mail::ThreadState,
@@ -91,6 +92,8 @@ enum UserEvent {
   SlackRead(SlackView),
   /// A mail's whole conversation was read (or not) from Outlook.
   MailThread(u32, ThreadState),
+  /// The day's meetings were read (or not) from Outlook.
+  Agenda(AgendaState),
 }
 
 /// Where notifications come from.
@@ -165,10 +168,15 @@ fn start_feed(
     let _ = slack_proxy.send_event(UserEvent::SlackRead(view));
   });
 
-  // Idle until full mails are turned on and a mail is shown.
+  // Idle until full mails or the Today panel are turned on.
   let outlook_proxy = proxy.clone();
-  let outlook = outlook::spawn(move |id, state| {
-    let _ = outlook_proxy.send_event(UserEvent::MailThread(id, state));
+  let outlook = outlook::spawn(move |event| {
+    let _ = outlook_proxy.send_event(match event {
+      outlook::OutlookEvent::Thread(id, state) => {
+        UserEvent::MailThread(id, state)
+      }
+      outlook::OutlookEvent::Agenda(state) => UserEvent::Agenda(state),
+    });
   });
 
   Feed::Live { listener, outlook }
@@ -210,6 +218,7 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
   }
 
   let feed = start_feed(args, &mut panel, &images, &proxy);
+  let shared = Served { images, app_icons };
   let mut focused = false;
   tracing::info!("Event loop starting.");
 
@@ -230,48 +239,24 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
             panel.mark_shown();
             render(&webview, &panel);
           }
+          // Shown (or come back to): the day's meetings may have moved.
+          if !focused && now_focused {
+            for action in panel.refresh_agenda(now_ms()) {
+              perform(action, &window, &webview, &panel, &feed, &proxy);
+            }
+          }
           focused = now_focused;
         }
         _ => {}
       },
-      Event::UserEvent(event) => match event {
-        UserEvent::Listener(ListenerEvent::Snapshot(notifications)) => {
-          panel.set_notifications(notifications);
-          share_images(&images, &panel);
-          render(&webview, &panel);
+      Event::UserEvent(UserEvent::HideFallback) => {
+        window.set_minimized(true);
+      }
+      Event::UserEvent(event) => {
+        for action in apply(event, &mut panel, &shared) {
+          perform(action, &window, &webview, &panel, &feed, &proxy);
         }
-        UserEvent::Listener(ListenerEvent::Status { text, problem }) => {
-          panel.set_status(text, problem);
-          render(&webview, &panel);
-        }
-        UserEvent::Listener(ListenerEvent::AppIcon { aumid, bytes }) => {
-          let id = panel.add_app_icon(&aumid);
-          if let Ok(mut icons) = app_icons.lock() {
-            icons.insert(id, bytes);
-          }
-          render(&webview, &panel);
-        }
-        UserEvent::Colors(colors) => {
-          panel.set_system_colors(colors);
-          render(&webview, &panel);
-        }
-        UserEvent::HideFallback => window.set_minimized(true),
-        UserEvent::SlackRead(view) => {
-          for action in panel.read_in_slack(&view) {
-            perform(action, &window, &webview, &panel, &feed, &proxy);
-          }
-        }
-        UserEvent::MailThread(id, state) => {
-          for action in panel.set_thread(id, state) {
-            perform(action, &window, &webview, &panel, &feed, &proxy);
-          }
-        }
-        UserEvent::Page(message) => {
-          for action in panel.handle(message) {
-            perform(action, &window, &webview, &panel, &feed, &proxy);
-          }
-        }
-      },
+      }
       // Lets go of Outlook before the process ends, so an Outlook the
       // reader started exits now rather than minutes later.
       Event::LoopDestroyed => {
@@ -288,6 +273,43 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
       _ => {}
     }
   })
+}
+
+/// Applies an event from the listener, the page or a reader to the
+/// panel and returns what the platform must do (`HideFallback` is the
+/// window's own).
+fn apply(
+  event: UserEvent,
+  panel: &mut Panel,
+  served: &Served,
+) -> Vec<Action> {
+  match event {
+    UserEvent::Listener(ListenerEvent::Snapshot(notifications)) => {
+      panel.set_notifications(notifications);
+      share_images(&served.images, panel);
+      vec![Action::Render]
+    }
+    UserEvent::Listener(ListenerEvent::Status { text, problem }) => {
+      panel.set_status(text, problem);
+      vec![Action::Render]
+    }
+    UserEvent::Listener(ListenerEvent::AppIcon { aumid, bytes }) => {
+      let id = panel.add_app_icon(&aumid);
+      if let Ok(mut icons) = served.app_icons.lock() {
+        icons.insert(id, bytes);
+      }
+      vec![Action::Render]
+    }
+    UserEvent::Colors(colors) => {
+      panel.set_system_colors(colors);
+      vec![Action::Render]
+    }
+    UserEvent::HideFallback => Vec::new(),
+    UserEvent::SlackRead(view) => panel.read_in_slack(&view),
+    UserEvent::MailThread(id, state) => panel.set_thread(id, state),
+    UserEvent::Agenda(state) => panel.set_agenda(state),
+    UserEvent::Page(message) => panel.handle(message),
+  }
 }
 
 /// Longest wait for the Outlook reader to let go of Outlook on exit.
@@ -311,6 +333,10 @@ fn log_event(event: &Event<UserEvent>) {
     // `ThreadState`'s `Debug` form leaves names and text out.
     Event::UserEvent(UserEvent::MailThread(id, state)) => {
       tracing::info!("Event: mail thread {id}: {state:?}.");
+    }
+    // `AgendaState`'s `Debug` form shows counts only.
+    Event::UserEvent(UserEvent::Agenda(state)) => {
+      tracing::info!("Event: agenda {state:?}.");
     }
     Event::UserEvent(UserEvent::Listener(ListenerEvent::AppIcon {
       ..
@@ -391,7 +417,27 @@ fn perform(
         let _ = proxy.send_event(UserEvent::MailThread(id, state));
       }
     }
-    Action::ReleaseMail => {
+    Action::LoadAgenda => {
+      let sent = match feed {
+        Feed::Live {
+          outlook: Some(outlook),
+          ..
+        } => outlook.load_agenda(),
+        Feed::Live { outlook: None, .. } => false,
+        Feed::Demo => {
+          let state = crate::demo::agenda(now_ms());
+          let _ = proxy.send_event(UserEvent::Agenda(state));
+          true
+        }
+      };
+      if !sent {
+        let state = AgendaState::Failed {
+          reason: "The Outlook reader is not running.".to_string(),
+        };
+        let _ = proxy.send_event(UserEvent::Agenda(state));
+      }
+    }
+    Action::ReleaseOutlook => {
       if let Feed::Live {
         outlook: Some(outlook),
         ..

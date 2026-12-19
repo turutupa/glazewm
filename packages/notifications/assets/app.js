@@ -495,6 +495,200 @@
     }).join("");
   }
 
+  // ---- Today panel ----------------------------------------------------
+  // A column beside the conversation (wide windows) with the day's
+  // meetings, read from the Outlook calendar when that is on (else
+  // Outlook's reminder toasts); narrower windows get a one-line strip
+  // with the meeting under way or the next one.
+
+  /** Narrowest window that shows the Today column. */
+  var TODAY_MIN_WIDTH = 960;
+
+  /** How soon before a meeting its Join button stands out. */
+  var JOIN_SOON_MS = 15 * 60000;
+
+  /** Whether the window shows the Today column. */
+  function todayColumn() { return layout() === "sidebar" && window.innerWidth >= TODAY_MIN_WIDTH; }
+
+  /** A time of day, e.g. "14:30" or "2:30 PM" as the system writes it. */
+  function clock(ms) { return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); }
+
+  /** Local midnight `days` days after the day of `ms`. */
+  function midnightOf(ms, days) {
+    var d = new Date(ms);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate() + (days || 0)).getTime();
+  }
+
+  /** Time until `ms`, e.g. "25 min" or "2 h 5 min". */
+  function until(ms, now) {
+    var min = Math.max(1, Math.round((ms - now) / 60000));
+    if (min < 60) { return min + " min"; }
+    return Math.floor(min / 60) + " h" + (min % 60 ? " " + (min % 60) + " min" : "");
+  }
+
+  /** The meetings read from the calendar, or null. */
+  function agendaMeetings() {
+    var a = state.agenda;
+    return state.outlookToday && a && a.state === "ready" ? a.meetings : null;
+  }
+
+  /** A day's meetings (those overlapping `from`..`to`): all-day ones and
+   *  timed ones, by start. */
+  function dayOf(meetings, from, to) {
+    var inDay = meetings.filter(function (m) {
+      return m.startMs < to && (m.endMs > from || (m.endMs <= m.startMs && m.startMs >= from));
+    });
+    return {
+      allDay: inDay.filter(function (m) { return m.allDay; }),
+      timed: inDay.filter(function (m) { return !m.allDay; })
+    };
+  }
+
+  /** Today's meeting under way (latest started first) and the next one,
+   *  leaving out time marked free. */
+  function nowAndNext(meetings, now) {
+    var today = dayOf(meetings, midnightOf(now), midnightOf(now, 1)).timed.filter(function (m) { return !m.free; });
+    var live = today.filter(function (m) { return m.startMs <= now && now < m.endMs; }).reverse();
+    var next = today.filter(function (m) { return m.startMs > now; })[0] || null;
+    return { live: live[0] || null, next: next };
+  }
+
+  /** A meeting's Join button, standing out when it is about to start. */
+  function joinButton(m, strong) {
+    if (!m.joinUrl) { return ""; }
+    return '<button class="join' + (strong ? " pri" : "") + '" data-url="' + esc(m.joinUrl) + '" title="Join online">Join</button>';
+  }
+
+  /** Places that only name the meeting app say nothing the button doesn't. */
+  var APP_PLACE = /^(microsoft teams meeting|zoom meeting|google meet|webex meeting)$/i;
+
+  /** One meeting: its times, title, place and Join button; past ones are
+   *  dimmed, the one under way and the next one stand out. */
+  function eventHtml(m, now, next) {
+    var past = m.endMs <= now, live = m.startMs <= now && now < m.endMs, isNext = m === next;
+    var meta = [];
+    if (live) { meta.push('<span class="rel">Now · ends in ' + until(m.endMs, now) + "</span>"); }
+    else if (isNext && m.startMs - now < 3 * 3600000) { meta.push('<span class="rel">in ' + until(m.startMs, now) + "</span>"); }
+    if (m.location && !APP_PLACE.test(m.location)) { meta.push(esc(m.location)); }
+    if (m.tentative) { meta.push("Tentative"); }
+    if (m.free) { meta.push("Free"); }
+    var cls = "ev" + (past ? " past" : "") + (live ? " live" : "") + (isNext ? " next" : "") +
+      (m.tentative ? " tent" : "") + (m.free ? " free" : "");
+    return '<div class="' + cls + '"><div class="evt"><span>' + esc(clock(m.startMs)) + "</span><small>" + esc(clock(m.endMs)) + "</small></div>" +
+      '<div class="evb"><div class="evn">' + esc(m.title || "Busy") + "</div>" +
+      (meta.length ? '<div class="evm">' + meta.join(" · ") + "</div>" : "") + "</div>" +
+      (past ? "" : joinButton(m, live || m.startMs - now <= JOIN_SOON_MS)) + "</div>";
+  }
+
+  /** The line that marks the current time. */
+  function nowLine(now) { return '<div class="nowline"><span>' + esc(clock(now)) + "</span></div>"; }
+
+  /** A day's meetings: all-day ones as chips, then the timed ones; today
+   *  has the current time marked among them. */
+  function dayHtml(day, now, next, isToday) {
+    var h = day.allDay.map(function (m) {
+      return '<div class="allday" title="All day">' + esc(m.title || "Busy") + "</div>";
+    }).join("");
+    var marked = !isToday;
+    day.timed.forEach(function (m) {
+      if (!marked && m.startMs > now) { h += nowLine(now); marked = true; }
+      h += eventHtml(m, now, next);
+    });
+    if (!marked) {
+      h += nowLine(now);
+      if (day.timed.length) { h += '<div class="evnone">Nothing else today</div>'; }
+    }
+    if (!day.timed.length && !day.allDay.length) { h += '<div class="evnone">' + (isToday ? "No meetings today" : "No meetings") + "</div>"; }
+    return h;
+  }
+
+  /** Outlook's reminder toasts, the fallback while the calendar is off. */
+  function remindersHtml() {
+    var groups = state.groups.filter(function (g) { return g.source === "outlook" && g.sub === "Reminders"; });
+    if (!groups.length) { return ""; }
+    return '<div class="tsub">Reminders</div>' + groups.map(function (g) {
+      return '<div class="ev rem" data-key="g' + esc(g.key) + '"><div class="evb"><div class="evn">' + esc(g.title) + "</div>" +
+        '<div class="evm">' + previewHtml(g, newestItem(g), g.title) + "</div></div></div>";
+    }).join("");
+  }
+
+  /** The Today column's content. */
+  function todayHtml() {
+    var now = Date.now();
+    var head = '<div class="tdh"><b>Today</b><span>' + esc(new Date(now).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })) + "</span>" +
+      (state.agendaLoading && agendaMeetings() ? '<span class="tdl" title="Updating from Outlook"></span>' : "") + "</div>";
+    if (!state.outlookToday) {
+      return head + remindersHtml() + '<div class="tnote">See your whole day here, from your Outlook calendar. ' +
+        '<button class="linkbtn" data-today-on>Show my calendar</button></div>';
+    }
+    var a = state.agenda, meetings = agendaMeetings();
+    if (!meetings) {
+      if (a && a.state === "failed" && !state.agendaLoading) {
+        return head + '<div class="tnote failed">' + esc(a.reason) + ' <button class="linkbtn" data-agenda-retry>Try again</button></div>';
+      }
+      return head + '<div class="tnote loading">Reading your calendar from Outlook…</div>';
+    }
+    var next = nowAndNext(meetings, now).next;
+    var tomorrow = dayOf(meetings, midnightOf(now, 1), midnightOf(now, 2));
+    var tomorrowName = new Date(midnightOf(now, 1)).toLocaleDateString([], { weekday: "short" });
+    return head + '<div class="evs">' + dayHtml(dayOf(meetings, midnightOf(now), midnightOf(now, 1)), now, next, true) + "</div>" +
+      (tomorrow.timed.length || tomorrow.allDay.length
+        ? '<div class="tsub">Tomorrow <span>' + esc(tomorrowName) + '</span></div><div class="evs tmr">' + dayHtml(tomorrow, now, null, false) + "</div>"
+        : "");
+  }
+
+  /** The strip narrow windows show: the meeting under way, else the next
+   *  one today. */
+  function nextBarHtml() {
+    var meetings = agendaMeetings();
+    if (!meetings) { return ""; }
+    var now = Date.now(), found = nowAndNext(meetings, now), m = found.live || found.next;
+    if (!m) { return ""; }
+    var live = m === found.live;
+    return '<span class="nbl">' + (live ? "Now" : "Next") + '</span><span class="nbt">' + esc(clock(m.startMs)) + "</span>" +
+      '<span class="nbn">' + esc(m.title || "Busy") + '</span><span class="rel">' + (live ? "ends in " + until(m.endMs, now) : "in " + until(m.startMs, now)) + "</span>" +
+      joinButton(m, live || m.startMs - now <= JOIN_SOON_MS);
+  }
+
+  /** The day the meetings were last asked for again after midnight. */
+  var agendaDayAsked = 0;
+
+  /** Once the day has changed, the meetings read are yesterday's: read
+   *  them again (once a day). */
+  function checkAgendaDay() {
+    var a = state.agenda;
+    if (!state.outlookToday || !a || a.state !== "ready" || state.agendaLoading) { return; }
+    var today = midnightOf(Date.now());
+    if (midnightOf(a.readMs) < today && agendaDayAsked !== today) {
+      agendaDayAsked = today;
+      post({ type: "loadAgenda" });
+    }
+  }
+
+  /** Renders the Today column or the strip, keeping the column's scroll
+   *  position. */
+  function drawToday() {
+    var col = $("today"), bar = $("nextbar");
+    if (col) {
+      var top = col.scrollTop;
+      col.innerHTML = todayHtml();
+      col.scrollTop = top;
+    }
+    var strip = col ? "" : nextBarHtml();
+    bar.innerHTML = strip;
+    bar.hidden = !strip;
+    checkAgendaDay();
+  }
+
+  /** Turns the Today panel's calendar on or off (also from the menu). */
+  function setToday(on) {
+    state.outlookToday = on;
+    state.agendaLoading = on;
+    if (!on) { state.agenda = null; }
+    post({ type: "setOutlookToday", on: on });
+    draw();
+  }
+
   function renderSidebar(entries, idx) {
     var cur = entries[idx];
     var side = "";
@@ -520,7 +714,8 @@
     // A re-render of the same conversation (a new notification, a thread
     // read) keeps the reader's place in it.
     var old = $("stage-body"), keep = old && main.getAttribute("data-stage") === stageKey ? old.scrollTop : null;
-    main.innerHTML = '<nav class="side" id="list">' + side + '</nav><section class="stage">' + stage + "</section>";
+    main.innerHTML = '<nav class="side" id="list">' + side + '</nav><section class="stage">' + stage + "</section>" +
+      (todayColumn() ? '<aside class="today" id="today"></aside>' : "");
     main.setAttribute("data-stage", stageKey);
     var body = $("stage-body"), hl = body && body.querySelector(".hl");
     if (keep !== null && body) { body.scrollTop = keep; }
@@ -634,6 +829,7 @@
     $("opt-photos").checked = !!state.slackPhotos;
     $("opt-slackread").checked = !!state.clearReadInSlack;
     $("opt-outlook").checked = !!state.outlookFullMail;
+    $("opt-today").checked = !!state.outlookToday;
     var names = $("opt-names");
     if (document.activeElement !== names) { names.value = (state.myNames || []).join(", "); }
     // Routine status is a quiet dot with a tooltip; a problem is spelled
@@ -659,11 +855,14 @@
     var idx = selected(entries);
     var mode = layout();
     var old = $("list"), top = old ? old.scrollTop : 0, left = old ? old.scrollLeft : 0;
+    var oldToday = $("today"), todayTop = oldToday ? oldToday.scrollTop : 0;
     var sameMode = document.body.getAttribute("data-layout") === mode;
     document.body.setAttribute("data-layout", mode);
     if (mode === "accordion") { renderAccordion(entries, idx); }
     else if (mode === "columns") { renderColumns(entries, idx); }
     else { renderSidebar(entries, idx); }
+    drawToday();
+    if ($("today")) { $("today").scrollTop = todayTop; }
     var list = $("list"), sel = list && list.querySelector(".sel");
     if (list && sameMode) { list.scrollTop = top; list.scrollLeft = left; }
     if (!noScroll && sel && sel.scrollIntoView) { sel.scrollIntoView({ block: "nearest", inline: "nearest" }); }
@@ -890,6 +1089,16 @@
   $("opt-outlook").addEventListener("change", function (ev) {
     setFullMail(ev.target.checked);
   });
+  $("opt-today").addEventListener("change", function (ev) {
+    setToday(ev.target.checked);
+  });
+  // The strip's Join button.
+  $("nextbar").addEventListener("click", function (ev) {
+    var link = ev.target.closest("[data-url]");
+    if (link) { post({ type: "openLink", url: link.getAttribute("data-url") }); }
+  });
+  // Times and "in N min" move on while the window stays open.
+  setInterval(drawToday, 30000);
   /** Saves the names typed in the menu (comma separated). */
   function saveNames() {
     var names = $("opt-names").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
@@ -979,6 +1188,8 @@
     var retry = t.closest("[data-retry-thread]");
     if (retry) { retryThread(Number(retry.getAttribute("data-retry-thread"))); return; }
     if (t.closest("[data-full-mail]")) { setFullMail(true); return; }
+    if (t.closest("[data-today-on]")) { setToday(true); return; }
+    if (t.closest("[data-agenda-retry]")) { state.agendaLoading = true; drawToday(); post({ type: "loadAgenda" }); return; }
     // A full mail is for reading: clicks in it neither open nor select.
     if (t.closest(".acc.sel .mail, .stage .mail")) { return; }
     // Don't open a message when the click ends a text selection.
