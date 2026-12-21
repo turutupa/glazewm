@@ -17,7 +17,9 @@ use wm_platform::{
   Direction, Dispatcher, Display, NativeWindow, Point, Rect,
 };
 #[cfg(target_os = "windows")]
-use wm_platform::{NativeWindowWindowsExt, OpacityValue};
+use wm_platform::{
+  DispatcherExtWindows, NativeWindowWindowsExt, OpacityValue,
+};
 
 #[cfg(target_os = "windows")]
 use crate::commands::window::manageable_properties;
@@ -237,6 +239,13 @@ impl WmState {
       self.restore_session(snapshot, &visible_windows, config)
     });
 
+    #[cfg(target_os = "windows")]
+    let visible_windows = {
+      let mut visible_windows = visible_windows;
+      visible_windows.extend(self.recover_cloaked_windows());
+      visible_windows
+    };
+
     // Manage the other windows in reverse z-order (bottom to top). This
     // helps to preserve the original stacking order.
     for native_window in visible_windows.into_iter().rev() {
@@ -410,6 +419,47 @@ impl WmState {
       window_ids,
       manage_rules,
     }
+  }
+
+  /// Uncloaks the windows that an earlier run of the WM cloaked and left
+  /// cloaked (e.g. it was killed, or it crashed along with its watcher),
+  /// and that the restored session didn't claim.
+  ///
+  /// Left cloaked, they'd be invisible and never managed, since cloaked
+  /// windows aren't managed: their apps would seem closed, and e.g.
+  /// `focus-or-launch` would launch them again.
+  ///
+  /// Returns the uncloaked windows that are visible now, to be managed.
+  #[cfg(target_os = "windows")]
+  fn recover_cloaked_windows(&self) -> Vec<NativeWindow> {
+    let cloaked_windows = match self.dispatcher.wm_cloaked_windows() {
+      Ok(windows) => windows,
+      Err(err) => {
+        tracing::warn!("Failed to get cloaked windows: {err}");
+        return Vec::new();
+      }
+    };
+
+    cloaked_windows
+      .into_iter()
+      .filter(|native| {
+        self.window_from_native(native).is_none()
+          && self.scratchpads.stashed_by_native(native).is_none()
+      })
+      .filter(|native| {
+        tracing::info!(
+          "Uncloaking window left cloaked by an earlier run: {:?}",
+          native.id()
+        );
+
+        if let Err(err) = native.set_cloaked(false) {
+          tracing::warn!("Failed to uncloak window: {err}");
+          return false;
+        }
+
+        native.is_visible().unwrap_or(false)
+      })
+      .collect()
   }
 
   /// Adds the saved windows that are hidden to the live windows, so that

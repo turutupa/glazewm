@@ -178,12 +178,25 @@ pub trait DispatcherExtWindows {
     directory: &Path,
     hide_window: bool,
   ) -> crate::Result<()>;
+
+  /// Gets all top-level windows that the WM cloaked and that are still
+  /// cloaked, including ones cloaked by an earlier run of the WM (see
+  /// `NativeWindowWindowsExt::is_cloaked_by_wm`).
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn wm_cloaked_windows(&self) -> crate::Result<Vec<NativeWindow>>;
 }
 
 #[cfg(target_os = "windows")]
 impl DispatcherExtWindows for Dispatcher {
   fn message_window_handle(&self) -> isize {
     self.source.as_ref().unwrap().message_window_handle
+  }
+
+  fn wm_cloaked_windows(&self) -> crate::Result<Vec<NativeWindow>> {
+    platform_impl::wm_cloaked_windows(self)
   }
 
   fn register_wndproc_callback(

@@ -302,6 +302,18 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn is_cloaked(&self) -> crate::Result<bool>;
 
+  /// Whether the window is cloaked because the WM cloaked it, by this or
+  /// an earlier run of the WM.
+  ///
+  /// `set_cloaked` marks the windows it cloaks with a window property and
+  /// unmarks them when it uncloaks them, so the marker outlives a WM that
+  /// was killed or crashed.
+  ///
+  /// # Platform-specific
+  ///
+  /// This method is only available on Windows.
+  fn is_cloaked_by_wm(&self) -> bool;
+
   /// Marks the window as fullscreen.
   ///
   /// Causes the native Windows taskbar to be moved to the bottom of the
@@ -484,6 +496,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn is_cloaked(&self) -> crate::Result<bool> {
     self.inner.is_cloaked()
+  }
+
+  fn is_cloaked_by_wm(&self) -> bool {
+    self.inner.is_cloaked_by_wm()
   }
 
   fn mark_fullscreen(&self, fullscreen: bool) -> crate::Result<()> {

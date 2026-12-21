@@ -3,9 +3,9 @@ use std::time::Duration;
 use tokio::task;
 use tracing::warn;
 use windows::{
-  core::PWSTR,
+  core::{w, PCWSTR, PWSTR},
   Win32::{
-    Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT},
+    Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT},
     Graphics::{
       Dwm::{
         DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
@@ -30,13 +30,14 @@ use windows::{
       WindowsAndMessaging::{
         EnumWindows, GetAncestor, GetClassNameW, GetClientRect,
         GetDesktopWindow, GetForegroundWindow, GetLayeredWindowAttributes,
-        GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, IsZoomed, SendNotifyMessageW,
-        SetForegroundWindow, SetLayeredWindowAttributes,
-        SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-        ShowWindowAsync, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
-        GW_OWNER, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+        GetPropW, GetShellWindow, GetWindow, GetWindowLongPtrW,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindow, IsWindowVisible, IsZoomed, RemovePropW,
+        SendNotifyMessageW, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW,
+        SetWindowPlacement, SetWindowPos, ShowWindowAsync,
+        WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+        HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
         LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
         SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
@@ -55,6 +56,9 @@ use crate::{
   Color, CornerStyle, Delta, Dispatcher, LengthValue, OpacityValue, Point,
   Rect, RectDelta, WindowId, WindowZOrder,
 };
+
+/// Name of the window property that marks a window as cloaked by the WM.
+const WM_CLOAK_MARKER: PCWSTR = w!("GlazeWM.Cloaked");
 
 /// Magic number used to identify programmatic mouse inputs from our own
 /// process.
@@ -577,7 +581,40 @@ impl NativeWindow {
             crate::Error::Platform("Failed to cloak window.".to_string())
           })
       })
-    })
+    })?;
+
+    self.set_wm_cloak_marker(cloaked);
+    Ok(())
+  }
+
+  /// Marks or unmarks the window as cloaked by the WM.
+  ///
+  /// The marker is a window property, so it outlives the WM process: a
+  /// later run can find windows that an earlier run cloaked and couldn't
+  /// uncloak (see `wm_cloaked_windows`). The shell cloaks windows the
+  /// same way (e.g. suspended UWP apps), so the cloak state alone can't
+  /// tell them apart.
+  fn set_wm_cloak_marker(&self, cloaked: bool) {
+    // SAFETY: `WM_CLOAK_MARKER` is a valid null-terminated string, and an
+    // invalid window handle only makes the calls fail.
+    let res = if cloaked {
+      unsafe { SetPropW(self.hwnd(), WM_CLOAK_MARKER, HANDLE(1)) }
+    } else {
+      unsafe { RemovePropW(self.hwnd(), WM_CLOAK_MARKER) }.map(|_| ())
+    };
+
+    // Fails for windows that are gone, and for windows of elevated
+    // processes when the WM isn't elevated.
+    if let Err(err) = res {
+      tracing::debug!("Failed to update cloak marker: {err}");
+    }
+  }
+
+  /// Implements [`NativeWindowWindowsExt::is_cloaked_by_wm`].
+  pub(crate) fn is_cloaked_by_wm(&self) -> bool {
+    // SAFETY: `WM_CLOAK_MARKER` is a valid null-terminated string.
+    let marker = unsafe { GetPropW(self.hwnd(), WM_CLOAK_MARKER) };
+    !marker.is_invalid() && self.is_cloaked().unwrap_or(false)
   }
 
   /// Implements [`NativeWindowWindowsExt::mark_fullscreen`].
@@ -922,6 +959,41 @@ pub(crate) fn visible_windows(
       .into_iter()
       .map(NativeWindow::new)
       .filter(|window| window.is_visible().unwrap_or(false))
+      .map(Into::into)
+      .collect(),
+  )
+}
+
+/// Implements [`DispatcherExtWindows::wm_cloaked_windows`].
+pub(crate) fn wm_cloaked_windows(
+  _: &Dispatcher,
+) -> crate::Result<Vec<crate::NativeWindow>> {
+  let mut handles: Vec<isize> = Vec::new();
+
+  #[allow(clippy::items_after_statements)]
+  extern "system" fn wm_cloaked_windows_proc(
+    handle: HWND,
+    data: LPARAM,
+  ) -> BOOL {
+    let handles = data.0 as *mut Vec<isize>;
+    unsafe { (*handles).push(handle.0) };
+    true.into()
+  }
+
+  // SAFETY: The callback only runs during `EnumWindows`, while `handles`
+  // is alive.
+  unsafe {
+    EnumWindows(
+      Some(wm_cloaked_windows_proc),
+      LPARAM(std::ptr::from_mut(&mut handles) as _),
+    )
+  }?;
+
+  Ok(
+    handles
+      .into_iter()
+      .map(NativeWindow::new)
+      .filter(NativeWindow::is_cloaked_by_wm)
       .map(Into::into)
       .collect(),
   )

@@ -1,5 +1,7 @@
 use anyhow::Context;
 use wm_common::{WindowState, WmEvent};
+#[cfg(target_os = "windows")]
+use wm_platform::NativeWindowWindowsExt;
 
 use crate::{
   commands::container::{
@@ -41,6 +43,17 @@ pub fn unmanage_window(
 
   detach_container(window.clone().into())?;
   state.scratchpads.remove(window.id());
+
+  // A window on a hidden workspace is cloaked. If its app hides it (e.g.
+  // to the tray) and shows it again later, it would stay cloaked: shown
+  // by its app but invisible, and never managed again, since cloaked
+  // windows aren't managed.
+  #[cfg(target_os = "windows")]
+  if window.native().is_cloaked_by_wm() {
+    if let Err(err) = window.native().set_cloaked(false) {
+      tracing::warn!("Failed to uncloak unmanaged window: {err}");
+    }
+  }
   state.cursor.forget_position(window.id());
   state.screen_filling_windows.remove(&window.id());
 
